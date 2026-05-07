@@ -183,6 +183,10 @@ MeshBlock::MeshBlock(const std::string& meshFileName) {
 void MeshBlock::clear() {
     vertsPos.clear();
     cellVerts.clear();
+    blockId = 0;
+    coreCellCount = 0;
+    globalVertIds.clear();
+    globalCellIds.clear();
     edgeVerts.clear();
     faceEdges.clear();
     cellFaces.clear();
@@ -287,6 +291,15 @@ void MeshBlock::buildFromHexes(std::vector<Vec3> verts, std::vector<Hex> hexes) 
     clear();
     vertsPos = std::move(verts);
     cellVerts = std::move(hexes);
+    coreCellCount = static_cast<uint32_t>(cellVerts.size());
+    globalVertIds.resize(vertsPos.size());
+    for (uint32_t v = 0; v < globalVertIds.size(); ++v) {
+        globalVertIds[v] = v;
+    }
+    globalCellIds.resize(cellVerts.size());
+    for (uint32_t c = 0; c < globalCellIds.size(); ++c) {
+        globalCellIds[c] = c;
+    }
 
     std::unordered_map<EdgeKey, uint32_t, EdgeKeyHash> edgeMap;
     std::unordered_map<FaceKey, FaceRecord, FaceKeyHash> faceMap;
@@ -466,6 +479,8 @@ MeshBlockStats MeshBlock::stats() const {
     s.duplicateCellVerts = duplicateCellVerts;
     s.invalidFaceOrientation = invalidFaceOrientation;
     s.sharedFaceOrientationConflicts = sharedFaceOrientationConflicts;
+    s.coreCells = coreCellCount;
+    s.ribbonCells = s.numCells >= coreCellCount ? s.numCells - coreCellCount : 0;
     return s;
 }
 
@@ -476,6 +491,8 @@ void MeshBlock::printSummary() const {
     std::cout << "  edges:    " << s.numEdges << '\n';
     std::cout << "  faces:    " << s.numFaces << '\n';
     std::cout << "  cells:    " << s.numCells << '\n';
+    std::cout << "  core cells:   " << s.coreCells << '\n';
+    std::cout << "  ribbon cells: " << s.ribbonCells << '\n';
     std::cout << "  faceEdges nnz: " << faceEdges.size() << '\n';
     std::cout << "  cellFaces nnz: " << cellFaces.size() << '\n';
     std::cout << "  vertEdges nnz: " << vertEdges.size() << '\n';

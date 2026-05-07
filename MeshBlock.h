@@ -24,6 +24,8 @@ struct MeshBlockStats {
     uint32_t duplicateCellVerts = 0;
     uint32_t invalidFaceOrientation = 0;
     uint32_t sharedFaceOrientationConflicts = 0;
+    uint32_t coreCells = 0;
+    uint32_t ribbonCells = 0;
 };
 
 class MeshBlock {
@@ -56,6 +58,12 @@ public:
 
     // Original block cells. For the initial version the full mesh is one block.
     std::vector<Hex> cellVerts;
+
+    // Block metadata. Cells are ordered as owned/core cells first, then ribbon cells.
+    Index blockId = 0;
+    Index coreCellCount = 0;
+    std::vector<Index> globalVertIds;
+    std::vector<Index> globalCellIds;
 
     // TCSR: top-down boundary operators.
     std::vector<EdgeVerts> edgeVerts;

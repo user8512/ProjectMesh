@@ -19,6 +19,10 @@ endif()
 add_library(meshblock
     MeshBlock.cpp
     MeshBlock.h
+    Mesh.cpp
+    Mesh.h
+    clustering.cpp
+    clustering.h
 )
 
 target_include_directories(meshblock
