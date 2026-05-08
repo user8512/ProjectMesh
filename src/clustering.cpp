@@ -65,6 +65,11 @@ struct TransferCandidate {
     double score = 0.0;
 };
 
+struct LabelComponent {
+    uint32_t label = 0;
+    std::vector<uint32_t> cells;
+};
+
 Vec3 computeHexCentroid(const std::vector<Vec3>& verts, const MeshBlock::Hex& cell) {
     Vec3 centroid = Vec3::Zero();
     for (uint32_t v : cell) {
@@ -117,6 +122,111 @@ std::vector<std::vector<uint32_t>> buildCellFaceAdjacency(
     return adjacency;
 }
 
+std::vector<uint32_t> enforceConnectedLabels(
+    std::vector<uint32_t> labels,
+    const std::vector<std::vector<uint32_t>>& adjacency,
+    uint32_t clusterCount) {
+    if (labels.empty() || clusterCount <= 1) {
+        return labels;
+    }
+
+    const uint32_t maxIterations = std::max<uint32_t>(
+        1,
+        std::min<uint32_t>(64, static_cast<uint32_t>(labels.size())));
+
+    for (uint32_t iter = 0; iter < maxIterations; ++iter) {
+        std::vector<uint8_t> visited(labels.size(), 0);
+        std::vector<LabelComponent> detached;
+
+        for (uint32_t label = 0; label < clusterCount; ++label) {
+            std::vector<std::vector<uint32_t>> components;
+
+            for (uint32_t start = 0; start < labels.size(); ++start) {
+                if (visited[start] || labels[start] != label) {
+                    continue;
+                }
+
+                components.emplace_back();
+                std::deque<uint32_t> queue;
+                queue.push_back(start);
+                visited[start] = 1;
+
+                while (!queue.empty()) {
+                    const uint32_t cell = queue.front();
+                    queue.pop_front();
+                    components.back().push_back(cell);
+
+                    for (uint32_t nb : adjacency[cell]) {
+                        if (!visited[nb] && labels[nb] == label) {
+                            visited[nb] = 1;
+                            queue.push_back(nb);
+                        }
+                    }
+                }
+            }
+
+            if (components.size() <= 1) {
+                continue;
+            }
+
+            std::size_t largest = 0;
+            for (std::size_t i = 1; i < components.size(); ++i) {
+                if (components[i].size() > components[largest].size()) {
+                    largest = i;
+                }
+            }
+
+            for (std::size_t i = 0; i < components.size(); ++i) {
+                if (i != largest) {
+                    detached.push_back(LabelComponent{label, std::move(components[i])});
+                }
+            }
+        }
+
+        if (detached.empty()) {
+            return labels;
+        }
+
+        bool changed = false;
+        for (const LabelComponent& component : detached) {
+            std::vector<uint32_t> contactCounts(clusterCount, 0);
+
+            for (uint32_t cell : component.cells) {
+                for (uint32_t nb : adjacency[cell]) {
+                    const uint32_t nbLabel = labels[nb];
+                    if (nbLabel < clusterCount && nbLabel != component.label) {
+                        ++contactCounts[nbLabel];
+                    }
+                }
+            }
+
+            uint32_t bestLabel = component.label;
+            uint32_t bestContact = 0;
+            for (uint32_t label = 0; label < clusterCount; ++label) {
+                if (contactCounts[label] > bestContact) {
+                    bestContact = contactCounts[label];
+                    bestLabel = label;
+                }
+            }
+
+            if (bestLabel == component.label || bestContact == 0) {
+                continue;
+            }
+
+            for (uint32_t cell : component.cells) {
+                labels[cell] = bestLabel;
+            }
+            changed = true;
+        }
+
+        if (!changed) {
+            break;
+        }
+    }
+
+    return labels;
+}
+
 std::vector<std::vector<uint32_t>> buildVertexCells(
     uint32_t vertexCount,
     const std::vector<MeshBlock::Hex>& cells) {
@@ -146,9 +256,21 @@ KMeansResult runKMeansOnCentroids(const std::vector<Vec3>& centroids,
 
     result.labels.assign(centroids.size(), 0);
     result.centers.resize(k);
-    for (uint32_t i = 0; i < k; ++i) {
-        const uint32_t sample = static_cast<uint32_t>((uint64_t(i) * centroids.size()) / k);
-        result.centers[i] = centroids[sample];
+
+    std::vector<double> nearestCenterDist(centroids.size(), std::numeric_limits<double>::max());
+    result.centers[0] = centroids[0];
+    for (uint32_t center = 1; center < k; ++center) {
+        uint32_t farthest = 0;
+        double farthestDist = -1.0;
+        for (uint32_t c = 0; c < centroids.size(); ++c) {
+            const double dist = (centroids[c] - result.centers[center - 1]).squaredNorm();
+            nearestCenterDist[c] = std::min(nearestCenterDist[c], dist);
+            if (nearestCenterDist[c] > farthestDist) {
+                farthestDist = nearestCenterDist[c];
+                farthest = c;
+            }
+        }
+        result.centers[center] = centroids[farthest];
     }
 
     std::vector<uint32_t> counts(k, 0);
@@ -304,6 +426,88 @@ double candidateScore(uint32_t cell,
         + params.beta * boundaryPenalty
         + params.gamma * tipPenalty
         + params.lambda * bboxPenalty;
+}
+
+void splitAabbNode(std::vector<uint32_t>& cellIds,
+                   uint32_t begin,
+                   uint32_t end,
+                   uint32_t labelBegin,
+                   uint32_t leafCount,
+                   const std::vector<Vec3>& centroids,
+                   std::vector<uint32_t>& labels) {
+    if (leafCount <= 1 || end - begin <= 1) {
+        for (uint32_t i = begin; i < end; ++i) {
+            labels[cellIds[i]] = labelBegin;
+        }
+        return;
+    }
+
+    Vec3 minCorner = centroids[cellIds[begin]];
+    Vec3 maxCorner = minCorner;
+    for (uint32_t i = begin + 1; i < end; ++i) {
+        minCorner = minCorner.cwiseMin(centroids[cellIds[i]]);
+        maxCorner = maxCorner.cwiseMax(centroids[cellIds[i]]);
+    }
+
+    const Vec3 extent = maxCorner - minCorner;
+    int axis = 0;
+    if (extent[1] > extent[axis]) {
+        axis = 1;
+    }
+    if (extent[2] > extent[axis]) {
+        axis = 2;
+    }
+
+    const uint32_t leftLeafCount = leafCount / 2;
+    const uint32_t rightLeafCount = leafCount - leftLeafCount;
+    const uint32_t count = end - begin;
+    uint32_t split = begin + static_cast<uint32_t>(
+        (uint64_t(count) * leftLeafCount) / leafCount);
+    split = std::max<uint32_t>(begin + 1, std::min<uint32_t>(split, end - 1));
+
+    auto mid = cellIds.begin() + split;
+    std::nth_element(
+        cellIds.begin() + begin,
+        mid,
+        cellIds.begin() + end,
+        [&](uint32_t a, uint32_t b) {
+            const double av = centroids[a][axis];
+            const double bv = centroids[b][axis];
+            if (av != bv) {
+                return av < bv;
+            }
+            return a < b;
+        });
+
+    splitAabbNode(cellIds, begin, split, labelBegin, leftLeafCount, centroids, labels);
+    splitAabbNode(cellIds, split, end, labelBegin + leftLeafCount, rightLeafCount, centroids, labels);
+}
+
+std::vector<uint32_t> aabbTreePartitionCentroids(const std::vector<Vec3>& centroids,
+                                                 const ClusteringParams& params) {
+    if (centroids.empty()) {
+        return {};
+    }
+
+    const uint32_t k = std::max<uint32_t>(
+        1,
+        std::min<uint32_t>(params.clusterCount, static_cast<uint32_t>(centroids.size())));
+
+    std::vector<uint32_t> cellIds(centroids.size());
+    for (uint32_t i = 0; i < cellIds.size(); ++i) {
+        cellIds[i] = i;
+    }
+
+    std::vector<uint32_t> labels(centroids.size(), 0);
+    splitAabbNode(
+        cellIds,
+        0,
+        static_cast<uint32_t>(cellIds.size()),
+        0,
+        k,
+        centroids,
+        labels);
+    return labels;
 }
 
 std::vector<uint32_t> connectedRegionGrowing(
@@ -666,7 +870,7 @@ std::vector<uint32_t> kMeansClusterHexCentroids(
     return runKMeansOnCentroids(centroids, params).labels;
 }
 
-std::vector<uint32_t> constrainedGrowthClusterHexes(
+std::vector<uint32_t> aabbTreePartitionHexes(
     const std::vector<Vec3>& verts,
     const std::vector<MeshBlock::Hex>& cells,
     const ClusteringParams& params) {
@@ -675,9 +879,34 @@ std::vector<uint32_t> constrainedGrowthClusterHexes(
     }
 
     const std::vector<Vec3> centroids = computeCellCentroids(verts, cells);
+    std::vector<uint32_t> labels = aabbTreePartitionCentroids(centroids, params);
+    const std::vector<std::vector<uint32_t>> adjacency = buildCellFaceAdjacency(cells);
+    const uint32_t clusterCount = std::max<uint32_t>(
+        1,
+        std::min<uint32_t>(params.clusterCount, static_cast<uint32_t>(cells.size())));
+    return enforceConnectedLabels(std::move(labels), adjacency, clusterCount);
+}
+
+std::vector<uint32_t> constrainedGrowthClusterHexes(
+    const std::vector<Vec3>& verts,
+    const std::vector<MeshBlock::Hex>& cells,
+    const ClusteringParams& params) {
+    if (cells.empty()) {
+        return {};
+    }
+
+    if (params.partitionMethod == PartitionMethod::AabbTree) {
+        return aabbTreePartitionHexes(verts, cells, params);
+    }
+
+    const std::vector<Vec3> centroids = computeCellCentroids(verts, cells);
     const std::vector<std::vector<uint32_t>> adjacency = buildCellFaceAdjacency(cells);
     const std::vector<uint32_t> seeds = chooseSeedCellsWithKMeans(centroids, params);
-    return connectedRegionGrowing(centroids, adjacency, seeds, params);
+    std::vector<uint32_t> labels = connectedRegionGrowing(centroids, adjacency, seeds, params);
+    return enforceConnectedLabels(
+        std::move(labels),
+        adjacency,
+        static_cast<uint32_t>(seeds.size()));
 }
 
 std::vector<MeshBlock> buildClusteredMeshBlocks(
