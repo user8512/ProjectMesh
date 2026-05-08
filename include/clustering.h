@@ -19,6 +19,15 @@ struct ClusteringParams {
     double eta = 1.3;    // dynamic centroid distance
     double lambda = 0.0; // size balance
     double mu = 0.0;     // bounding-box growth
+    double lowerCapacityRatio = 0.85;
+    double upperCapacityRatio = 1.15;
+    bool enablePostBalance = true;
+    uint32_t maxPostBalanceIterations = 8;
+    uint32_t maxConnectivityCheckVisits = 2048;
+    double postBalanceTransferRatio = 0.02;
+    uint32_t minTransferTargetContact = 2;
+    double maxTransferAspectRatio = 4.0;
+    double transferContactWeight = 3.0;
 };
 
 std::vector<MeshBlock> buildClusteredMeshBlocks(

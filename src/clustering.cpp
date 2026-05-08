@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <deque>
 #include <limits>
 #include <queue>
 #include <stdexcept>
+#include <unordered_set>
 #include <unordered_map>
 
 namespace meshblock {
@@ -54,6 +56,13 @@ struct FrontierEntry {
         }
         return cell > other.cell;
     }
+};
+
+struct TransferCandidate {
+    uint32_t cell = 0;
+    uint32_t from = 0;
+    uint32_t to = 0;
+    double score = 0.0;
 };
 
 Vec3 computeHexCentroid(const std::vector<Vec3>& verts, const MeshBlock::Hex& cell) {
@@ -341,7 +350,10 @@ std::vector<uint32_t> connectedRegionGrowing(
         }
     };
 
-    auto chooseBestCluster = [&](bool underfullOnly) {
+    const double lowerCapacity = targetSize * params.lowerCapacityRatio;
+    const double upperCapacity = targetSize * params.upperCapacityRatio;
+
+    auto chooseBestCluster = [&](double capacityLimit) {
         uint32_t bestCluster = std::numeric_limits<uint32_t>::max();
         double bestAdjustedScore = std::numeric_limits<double>::max();
 
@@ -350,7 +362,7 @@ std::vector<uint32_t> connectedRegionGrowing(
             if (frontiers[cluster].empty()) {
                 continue;
             }
-            if (underfullOnly && static_cast<double>(clusterCounts[cluster]) >= targetSize) {
+            if (capacityLimit > 0.0 && static_cast<double>(clusterCounts[cluster]) >= capacityLimit) {
                 continue;
             }
 
@@ -370,9 +382,12 @@ std::vector<uint32_t> connectedRegionGrowing(
 
     uint32_t assignedCount = k;
     while (assignedCount < numCells) {
-        uint32_t bestCluster = chooseBestCluster(true);
+        uint32_t bestCluster = chooseBestCluster(lowerCapacity);
         if (bestCluster == std::numeric_limits<uint32_t>::max()) {
-            bestCluster = chooseBestCluster(false);
+            bestCluster = chooseBestCluster(upperCapacity);
+        }
+        if (bestCluster == std::numeric_limits<uint32_t>::max()) {
+            bestCluster = chooseBestCluster(0.0);
         }
 
         if (bestCluster == std::numeric_limits<uint32_t>::max()) {
@@ -398,6 +413,184 @@ std::vector<uint32_t> connectedRegionGrowing(
         for (uint32_t nb : adjacency[bestCell]) {
             if (labels[nb] == -1) {
                 pushFrontier(nb, bestCluster);
+            }
+        }
+    }
+
+    if (params.enablePostBalance) {
+        const uint32_t maxIterations = params.maxPostBalanceIterations;
+        const uint32_t maxCheckVisits = params.maxConnectivityCheckVisits;
+
+        auto donorRemainsLocallyConnected = [&](uint32_t cell, uint32_t donor) {
+            std::vector<uint32_t> donorNeighbors;
+            for (uint32_t nb : adjacency[cell]) {
+                if (labels[nb] == static_cast<int32_t>(donor)) {
+                    donorNeighbors.push_back(nb);
+                }
+            }
+
+            if (donorNeighbors.size() <= 1) {
+                return true;
+            }
+
+            std::unordered_set<uint32_t> targets(donorNeighbors.begin(), donorNeighbors.end());
+            std::unordered_set<uint32_t> visited;
+            std::deque<uint32_t> queue;
+            queue.push_back(donorNeighbors[0]);
+            visited.insert(donorNeighbors[0]);
+
+            uint32_t visits = 0;
+            while (!queue.empty() && visits < maxCheckVisits) {
+                const uint32_t current = queue.front();
+                queue.pop_front();
+                ++visits;
+
+                targets.erase(current);
+                if (targets.empty()) {
+                    return true;
+                }
+
+                for (uint32_t nb : adjacency[current]) {
+                    if (nb == cell || labels[nb] != static_cast<int32_t>(donor)) {
+                        continue;
+                    }
+                    if (visited.insert(nb).second) {
+                        queue.push_back(nb);
+                    }
+                }
+            }
+
+            return false;
+        };
+
+        auto bboxAspectRatio = [](const Vec3& minCorner, const Vec3& maxCorner) {
+            const Vec3 extent = maxCorner - minCorner;
+            const double maxExtent = extent.maxCoeff();
+            if (maxExtent <= 1e-12) {
+                return 1.0;
+            }
+
+            double minPositiveExtent = std::numeric_limits<double>::max();
+            for (int axis = 0; axis < 3; ++axis) {
+                if (extent[axis] > 1e-12) {
+                    minPositiveExtent = std::min(minPositiveExtent, extent[axis]);
+                }
+            }
+
+            if (minPositiveExtent == std::numeric_limits<double>::max()) {
+                return 1.0;
+            }
+            return maxExtent / minPositiveExtent;
+        };
+
+        auto chooseTransferCandidate = [&](uint32_t underfull,
+                                           const std::unordered_set<uint32_t>& rejectedCells) {
+            TransferCandidate best;
+            best.cell = std::numeric_limits<uint32_t>::max();
+            best.score = std::numeric_limits<double>::max();
+
+            for (uint32_t cell = 0; cell < numCells; ++cell) {
+                if (labels[cell] != static_cast<int32_t>(underfull)) {
+                    continue;
+                }
+
+                for (uint32_t nb : adjacency[cell]) {
+                    if (rejectedCells.find(nb) != rejectedCells.end()) {
+                        continue;
+                    }
+                    const int32_t donorLabel = labels[nb];
+                    if (donorLabel < 0 || donorLabel == static_cast<int32_t>(underfull)) {
+                        continue;
+                    }
+                    const uint32_t donor = static_cast<uint32_t>(donorLabel);
+                    if (static_cast<double>(clusterCounts[donor] - 1) < lowerCapacity) {
+                        continue;
+                    }
+
+                    uint32_t contact = 0;
+                    for (uint32_t candidateNb : adjacency[nb]) {
+                        if (labels[candidateNb] == static_cast<int32_t>(underfull)) {
+                            ++contact;
+                        }
+                    }
+                    if (contact < params.minTransferTargetContact) {
+                        continue;
+                    }
+
+                    const Vec3 newMin = bboxMin[underfull].cwiseMin(centroids[nb]);
+                    const Vec3 newMax = bboxMax[underfull].cwiseMax(centroids[nb]);
+                    if (bboxAspectRatio(newMin, newMax) > params.maxTransferAspectRatio) {
+                        continue;
+                    }
+
+                    const double distance = (centroids[nb] - clusterCentroids[underfull]).norm();
+                    const double score = distance - params.transferContactWeight * static_cast<double>(contact);
+
+                    if (score < best.score) {
+                        best = TransferCandidate{nb, donor, underfull, score};
+                    }
+                }
+            }
+
+            return best;
+        };
+
+        for (uint32_t iter = 0; iter < maxIterations; ++iter) {
+            bool changed = false;
+            std::vector<uint32_t> underfullClusters;
+            for (uint32_t cluster = 0; cluster < k; ++cluster) {
+                if (static_cast<double>(clusterCounts[cluster]) < lowerCapacity) {
+                    underfullClusters.push_back(cluster);
+                }
+            }
+
+            std::sort(underfullClusters.begin(), underfullClusters.end(), [&](uint32_t a, uint32_t b) {
+                if (clusterCounts[a] != clusterCounts[b]) {
+                    return clusterCounts[a] < clusterCounts[b];
+                }
+                return a < b;
+            });
+
+            for (uint32_t underfull : underfullClusters) {
+                const uint32_t targetTransfers = static_cast<uint32_t>(
+                    std::max<double>(1.0, std::ceil(params.postBalanceTransferRatio * targetSize)));
+                uint32_t transfers = 0;
+                std::unordered_set<uint32_t> rejectedCells;
+
+                while (static_cast<double>(clusterCounts[underfull]) < lowerCapacity &&
+                       transfers < targetTransfers) {
+                    const TransferCandidate candidate = chooseTransferCandidate(underfull, rejectedCells);
+                    if (candidate.cell == std::numeric_limits<uint32_t>::max()) {
+                        break;
+                    }
+                    if (!donorRemainsLocallyConnected(candidate.cell, candidate.from)) {
+                        rejectedCells.insert(candidate.cell);
+                        continue;
+                    }
+
+                    labels[candidate.cell] = static_cast<int32_t>(candidate.to);
+
+                    clusterSums[candidate.from] -= centroids[candidate.cell];
+                    --clusterCounts[candidate.from];
+                    if (clusterCounts[candidate.from] > 0) {
+                        clusterCentroids[candidate.from] =
+                            clusterSums[candidate.from] / static_cast<double>(clusterCounts[candidate.from]);
+                    }
+
+                    clusterSums[candidate.to] += centroids[candidate.cell];
+                    ++clusterCounts[candidate.to];
+                    clusterCentroids[candidate.to] =
+                        clusterSums[candidate.to] / static_cast<double>(clusterCounts[candidate.to]);
+                    bboxMin[candidate.to] = bboxMin[candidate.to].cwiseMin(centroids[candidate.cell]);
+                    bboxMax[candidate.to] = bboxMax[candidate.to].cwiseMax(centroids[candidate.cell]);
+
+                    ++transfers;
+                    changed = true;
+                }
+            }
+
+            if (!changed) {
+                break;
             }
         }
     }
