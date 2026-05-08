@@ -245,12 +245,35 @@ std::vector<uint32_t> chooseSeedCellsWithKMeans(const std::vector<Vec3>& centroi
     return seeds;
 }
 
+double bboxAspectRatio(const Vec3& minCorner, const Vec3& maxCorner) {
+    const Vec3 extent = maxCorner - minCorner;
+    const double maxExtent = extent.maxCoeff();
+    if (maxExtent <= 1e-12) {
+        return 1.0;
+    }
+
+    double minPositiveExtent = std::numeric_limits<double>::max();
+    for (int axis = 0; axis < 3; ++axis) {
+        if (extent[axis] > 1e-12) {
+            minPositiveExtent = std::min(minPositiveExtent, extent[axis]);
+        }
+    }
+
+    if (minPositiveExtent == std::numeric_limits<double>::max()) {
+        return 1.0;
+    }
+    return maxExtent / minPositiveExtent;
+}
+
 double candidateScore(uint32_t cell,
                       uint32_t cluster,
                       const std::vector<Vec3>& centroids,
                       const std::vector<uint32_t>& seeds,
                       const std::vector<std::vector<uint32_t>>& adjacency,
                       const std::vector<int32_t>& labels,
+                      const std::vector<Vec3>& bboxMin,
+                      const std::vector<Vec3>& bboxMax,
+                      double globalDiag,
                       const ClusteringParams& params) {
     const double distSeed = (centroids[cell] - centroids[seeds[cluster]]).norm();
 
@@ -265,10 +288,22 @@ double candidateScore(uint32_t cell,
 
     const double boundaryPenalty = static_cast<double>(deg - 2 * nIn);
     const double tipPenalty = 1.0 / (static_cast<double>(nIn) + 1e-6);
+    const double oldDiag = (bboxMax[cluster] - bboxMin[cluster]).norm();
+    const double oldAspect = bboxAspectRatio(bboxMin[cluster], bboxMax[cluster]);
+    const Vec3 newMin = bboxMin[cluster].cwiseMin(centroids[cell]);
+    const Vec3 newMax = bboxMax[cluster].cwiseMax(centroids[cell]);
+    const double newDiag = (newMax - newMin).norm();
+    const double newAspect = bboxAspectRatio(newMin, newMax);
+    const double normalizedDiagGrowth =
+        (newDiag - oldDiag) / std::max(globalDiag, 1e-12);
+    const double bboxPenalty =
+        normalizedDiagGrowth
+        + params.bboxAspectWeight * std::max(0.0, newAspect - oldAspect);
 
     return params.alpha * distSeed
         + params.beta * boundaryPenalty
-        + params.gamma * tipPenalty;
+        + params.gamma * tipPenalty
+        + params.lambda * bboxPenalty;
 }
 
 std::vector<uint32_t> connectedRegionGrowing(
@@ -279,6 +314,13 @@ std::vector<uint32_t> connectedRegionGrowing(
     const uint32_t numCells = static_cast<uint32_t>(centroids.size());
     const uint32_t k = static_cast<uint32_t>(seeds.size());
     const double targetSize = static_cast<double>(numCells) / static_cast<double>(k);
+    Vec3 globalMin = centroids[0];
+    Vec3 globalMax = centroids[0];
+    for (const Vec3& centroid : centroids) {
+        globalMin = globalMin.cwiseMin(centroid);
+        globalMax = globalMax.cwiseMax(centroid);
+    }
+    const double globalDiag = (globalMax - globalMin).norm();
 
     std::vector<int32_t> labels(numCells, -1);
     std::vector<std::priority_queue<FrontierEntry,
@@ -309,6 +351,9 @@ std::vector<uint32_t> connectedRegionGrowing(
             seeds,
             adjacency,
             labels,
+            bboxMin,
+            bboxMax,
+            globalDiag,
             params);
         frontiers[cluster].push(FrontierEntry{score, cell});
     };
@@ -486,26 +531,6 @@ std::vector<uint32_t> connectedRegionGrowing(
             }
 
             return false;
-        };
-
-        auto bboxAspectRatio = [](const Vec3& minCorner, const Vec3& maxCorner) {
-            const Vec3 extent = maxCorner - minCorner;
-            const double maxExtent = extent.maxCoeff();
-            if (maxExtent <= 1e-12) {
-                return 1.0;
-            }
-
-            double minPositiveExtent = std::numeric_limits<double>::max();
-            for (int axis = 0; axis < 3; ++axis) {
-                if (extent[axis] > 1e-12) {
-                    minPositiveExtent = std::min(minPositiveExtent, extent[axis]);
-                }
-            }
-
-            if (minPositiveExtent == std::numeric_limits<double>::max()) {
-                return 1.0;
-            }
-            return maxExtent / minPositiveExtent;
         };
 
         auto chooseTransferCandidate = [&](uint32_t underfull,

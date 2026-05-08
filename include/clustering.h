@@ -16,6 +16,8 @@ struct ClusteringParams {
     double alpha = 1.0;  // seed distance
     double beta = 5.0;   // boundary consistency
     double gamma = 3.0;  // tip penalty
+    double lambda = 50.0; // normalized bounding-box growth
+    double bboxAspectWeight = 0.5;
     double lowerCapacityRatio = 0.85;
     double upperCapacityRatio = 1.15;
     bool enableDeficitRoundRobin = true;
