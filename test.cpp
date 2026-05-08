@@ -1,8 +1,16 @@
 #include "Mesh.h"
 
+#include <cstdio>
 #include <exception>
 #include <iostream>
 #include <string>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -22,6 +30,41 @@ bool validateBlock(const meshblock::MeshBlock& block) {
         stats.sharedFaceOrientationConflicts == 0;
 }
 
+void clearPathIfExists(const std::string& path) {
+    if (path.empty()) {
+        return;
+    }
+
+#ifdef _WIN32
+    const DWORD attrs = GetFileAttributesA(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        return;
+    }
+
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        DeleteFileA(path.c_str());
+        return;
+    }
+
+    const std::string pattern = path + "\\*";
+    WIN32_FIND_DATAA findData;
+    HANDLE handle = FindFirstFileA(pattern.c_str(), &findData);
+    if (handle != INVALID_HANDLE_VALUE) {
+        do {
+            const std::string name = findData.cFileName;
+            if (name == "." || name == "..") {
+                continue;
+            }
+            clearPathIfExists(path + "\\" + name);
+        } while (FindNextFileA(handle, &findData));
+        FindClose(handle);
+    }
+    RemoveDirectoryA(path.c_str());
+#else
+    std::remove(path.c_str());
+#endif
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -35,12 +78,17 @@ int main(int argc, char** argv) {
         meshblock::Mesh mesh(meshPath, params);
         mesh.printSummary();
 
+        const std::string blockOutputDir = argc > 3 ? argv[3] : "output/blocks";
+        if (argc > 2) {
+            clearPathIfExists(argv[2]);
+        }
+        clearPathIfExists(blockOutputDir);
+
         if (argc > 2) {
             mesh.sourceBlock().saveMeshFile(argv[2]);
             std::cout << "  wrote: " << argv[2] << '\n';
         }
 
-        const std::string blockOutputDir = argc > 3 ? argv[3] : "output/blocks";
         mesh.saveBlocks(blockOutputDir);
         std::cout << "  wrote blocks: " << blockOutputDir << '\n';
 

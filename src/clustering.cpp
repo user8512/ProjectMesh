@@ -263,9 +263,9 @@ double candidateScore(uint32_t cell,
     const double tipPenalty = 1.0 / (static_cast<double>(nIn) + 1e-6);
     const double centroidPenalty = (centroids[cell] - clusterCentroids[cluster]).norm();
 
-    const double sizeRatio = static_cast<double>(clusterCounts[cluster]) / std::max(targetSize, 1.0);
-    const double sizeOverflow = std::max(0.0, sizeRatio - 1.0);
-    const double sizePenalty = sizeOverflow * sizeOverflow;
+    const double nextSizeRatio =
+        (static_cast<double>(clusterCounts[cluster]) + 1.0) / std::max(targetSize, 1.0);
+    const double sizePenalty = nextSizeRatio * nextSizeRatio;
 
     const double oldDiag = (bboxMax[cluster] - bboxMin[cluster]).norm();
     const Vec3 newMin = bboxMin[cluster].cwiseMin(centroids[cell]);
@@ -335,33 +335,51 @@ std::vector<uint32_t> connectedRegionGrowing(
         }
     }
 
-    uint32_t assignedCount = k;
-    while (assignedCount < numCells) {
+    auto cleanFrontier = [&](uint32_t cluster) {
+        while (!frontiers[cluster].empty() && labels[frontiers[cluster].top().cell] != -1) {
+            frontiers[cluster].pop();
+        }
+    };
+
+    auto chooseBestCluster = [&](bool underfullOnly) {
         uint32_t bestCluster = std::numeric_limits<uint32_t>::max();
-        uint32_t bestCell = std::numeric_limits<uint32_t>::max();
-        double bestScore = std::numeric_limits<double>::max();
+        double bestAdjustedScore = std::numeric_limits<double>::max();
 
         for (uint32_t cluster = 0; cluster < k; ++cluster) {
-            while (!frontiers[cluster].empty() && labels[frontiers[cluster].top().cell] != -1) {
-                frontiers[cluster].pop();
-            }
-
+            cleanFrontier(cluster);
             if (frontiers[cluster].empty()) {
                 continue;
             }
-
-            const FrontierEntry& entry = frontiers[cluster].top();
-            if (entry.score < bestScore) {
-                bestScore = entry.score;
-                bestCluster = cluster;
-                bestCell = entry.cell;
+            if (underfullOnly && static_cast<double>(clusterCounts[cluster]) >= targetSize) {
+                continue;
             }
+
+            const double fillRatio =
+                static_cast<double>(clusterCounts[cluster]) / std::max(targetSize, 1.0);
+            const double fairnessPenalty = params.lambda * fillRatio * fillRatio;
+            const double adjustedScore = frontiers[cluster].top().score + fairnessPenalty;
+
+            if (adjustedScore < bestAdjustedScore) {
+                bestAdjustedScore = adjustedScore;
+                bestCluster = cluster;
+            }
+        }
+
+        return bestCluster;
+    };
+
+    uint32_t assignedCount = k;
+    while (assignedCount < numCells) {
+        uint32_t bestCluster = chooseBestCluster(true);
+        if (bestCluster == std::numeric_limits<uint32_t>::max()) {
+            bestCluster = chooseBestCluster(false);
         }
 
         if (bestCluster == std::numeric_limits<uint32_t>::max()) {
             throw std::runtime_error("Constrained clustering failed: frontier is empty before all cells are assigned");
         }
 
+        const uint32_t bestCell = frontiers[bestCluster].top().cell;
         frontiers[bestCluster].pop();
         if (labels[bestCell] != -1) {
             continue;
