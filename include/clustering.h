@@ -14,13 +14,12 @@ struct ClusteringParams {
     uint32_t clusterCount = CLUSTERING_DEFAULT_CLUSTER_COUNT;
     uint32_t maxIterations = CLUSTERING_DEFAULT_MAX_ITERATIONS;
     double alpha = 1.0;  // seed distance
-    double beta = 6.0;   // boundary consistency
-    double gamma = 4.0;  // tip penalty
-    double eta = 1.3;    // dynamic centroid distance
-    double lambda = 0.0; // size balance
-    double mu = 0.0;     // bounding-box growth
+    double beta = 5.0;   // boundary consistency
+    double gamma = 3.0;  // tip penalty
     double lowerCapacityRatio = 0.85;
     double upperCapacityRatio = 1.15;
+    bool enableDeficitRoundRobin = true;
+    uint32_t deficitGrowBatch = 1;
     bool enablePostBalance = true;
     uint32_t maxPostBalanceIterations = 8;
     uint32_t maxConnectivityCheckVisits = 2048;

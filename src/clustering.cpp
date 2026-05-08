@@ -251,11 +251,6 @@ double candidateScore(uint32_t cell,
                       const std::vector<uint32_t>& seeds,
                       const std::vector<std::vector<uint32_t>>& adjacency,
                       const std::vector<int32_t>& labels,
-                      const std::vector<Vec3>& clusterCentroids,
-                      const std::vector<uint32_t>& clusterCounts,
-                      double targetSize,
-                      const std::vector<Vec3>& bboxMin,
-                      const std::vector<Vec3>& bboxMax,
                       const ClusteringParams& params) {
     const double distSeed = (centroids[cell] - centroids[seeds[cluster]]).norm();
 
@@ -270,23 +265,10 @@ double candidateScore(uint32_t cell,
 
     const double boundaryPenalty = static_cast<double>(deg - 2 * nIn);
     const double tipPenalty = 1.0 / (static_cast<double>(nIn) + 1e-6);
-    const double centroidPenalty = (centroids[cell] - clusterCentroids[cluster]).norm();
-
-    const double nextSizeRatio =
-        (static_cast<double>(clusterCounts[cluster]) + 1.0) / std::max(targetSize, 1.0);
-    const double sizePenalty = nextSizeRatio * nextSizeRatio;
-
-    const double oldDiag = (bboxMax[cluster] - bboxMin[cluster]).norm();
-    const Vec3 newMin = bboxMin[cluster].cwiseMin(centroids[cell]);
-    const Vec3 newMax = bboxMax[cluster].cwiseMax(centroids[cell]);
-    const double bboxGrowthPenalty = (newMax - newMin).norm() - oldDiag;
 
     return params.alpha * distSeed
         + params.beta * boundaryPenalty
-        + params.gamma * tipPenalty
-        + params.eta * centroidPenalty
-        + params.lambda * sizePenalty
-        + params.mu * bboxGrowthPenalty;
+        + params.gamma * tipPenalty;
 }
 
 std::vector<uint32_t> connectedRegionGrowing(
@@ -327,11 +309,6 @@ std::vector<uint32_t> connectedRegionGrowing(
             seeds,
             adjacency,
             labels,
-            clusterCentroids,
-            clusterCounts,
-            targetSize,
-            bboxMin,
-            bboxMax,
             params);
         frontiers[cluster].push(FrontierEntry{score, cell});
     };
@@ -353,6 +330,42 @@ std::vector<uint32_t> connectedRegionGrowing(
     const double lowerCapacity = targetSize * params.lowerCapacityRatio;
     const double upperCapacity = targetSize * params.upperCapacityRatio;
 
+    uint32_t assignedCount = k;
+
+    auto assignCellToCluster = [&](uint32_t cell, uint32_t cluster) {
+        labels[cell] = static_cast<int32_t>(cluster);
+        ++assignedCount;
+
+        clusterSums[cluster] += centroids[cell];
+        ++clusterCounts[cluster];
+        clusterCentroids[cluster] =
+            clusterSums[cluster] / static_cast<double>(clusterCounts[cluster]);
+        bboxMin[cluster] = bboxMin[cluster].cwiseMin(centroids[cell]);
+        bboxMax[cluster] = bboxMax[cluster].cwiseMax(centroids[cell]);
+
+        for (uint32_t nb : adjacency[cell]) {
+            if (labels[nb] == -1) {
+                pushFrontier(nb, cluster);
+            }
+        }
+    };
+
+    auto growOneCell = [&](uint32_t cluster) {
+        cleanFrontier(cluster);
+        if (frontiers[cluster].empty()) {
+            return false;
+        }
+
+        const uint32_t cell = frontiers[cluster].top().cell;
+        frontiers[cluster].pop();
+        if (labels[cell] != -1) {
+            return false;
+        }
+
+        assignCellToCluster(cell, cluster);
+        return true;
+    };
+
     auto chooseBestCluster = [&](double capacityLimit) {
         uint32_t bestCluster = std::numeric_limits<uint32_t>::max();
         double bestAdjustedScore = std::numeric_limits<double>::max();
@@ -366,10 +379,7 @@ std::vector<uint32_t> connectedRegionGrowing(
                 continue;
             }
 
-            const double fillRatio =
-                static_cast<double>(clusterCounts[cluster]) / std::max(targetSize, 1.0);
-            const double fairnessPenalty = params.lambda * fillRatio * fillRatio;
-            const double adjustedScore = frontiers[cluster].top().score + fairnessPenalty;
+            const double adjustedScore = frontiers[cluster].top().score;
 
             if (adjustedScore < bestAdjustedScore) {
                 bestAdjustedScore = adjustedScore;
@@ -380,12 +390,47 @@ std::vector<uint32_t> connectedRegionGrowing(
         return bestCluster;
     };
 
-    uint32_t assignedCount = k;
-    while (assignedCount < numCells) {
-        uint32_t bestCluster = chooseBestCluster(lowerCapacity);
-        if (bestCluster == std::numeric_limits<uint32_t>::max()) {
-            bestCluster = chooseBestCluster(upperCapacity);
+    if (params.enableDeficitRoundRobin) {
+        bool phaseProgress = true;
+        while (assignedCount < numCells && phaseProgress) {
+            phaseProgress = false;
+
+            std::vector<uint32_t> underfullClusters;
+            underfullClusters.reserve(k);
+            for (uint32_t cluster = 0; cluster < k; ++cluster) {
+                if (static_cast<double>(clusterCounts[cluster]) < lowerCapacity) {
+                    underfullClusters.push_back(cluster);
+                }
+            }
+
+            if (underfullClusters.empty()) {
+                break;
+            }
+
+            std::sort(underfullClusters.begin(), underfullClusters.end(), [&](uint32_t a, uint32_t b) {
+                if (clusterCounts[a] != clusterCounts[b]) {
+                    return clusterCounts[a] < clusterCounts[b];
+                }
+                return a < b;
+            });
+
+            const uint32_t growBatch = std::max<uint32_t>(1, params.deficitGrowBatch);
+            for (uint32_t cluster : underfullClusters) {
+                for (uint32_t step = 0; step < growBatch &&
+                                      assignedCount < numCells &&
+                                      static_cast<double>(clusterCounts[cluster]) < lowerCapacity; ++step) {
+                    if (growOneCell(cluster)) {
+                        phaseProgress = true;
+                    } else {
+                        break;
+                    }
+                }
+            }
         }
+    }
+
+    while (assignedCount < numCells) {
+        uint32_t bestCluster = chooseBestCluster(upperCapacity);
         if (bestCluster == std::numeric_limits<uint32_t>::max()) {
             bestCluster = chooseBestCluster(0.0);
         }
@@ -394,27 +439,7 @@ std::vector<uint32_t> connectedRegionGrowing(
             throw std::runtime_error("Constrained clustering failed: frontier is empty before all cells are assigned");
         }
 
-        const uint32_t bestCell = frontiers[bestCluster].top().cell;
-        frontiers[bestCluster].pop();
-        if (labels[bestCell] != -1) {
-            continue;
-        }
-
-        labels[bestCell] = static_cast<int32_t>(bestCluster);
-        ++assignedCount;
-
-        clusterSums[bestCluster] += centroids[bestCell];
-        ++clusterCounts[bestCluster];
-        clusterCentroids[bestCluster] =
-            clusterSums[bestCluster] / static_cast<double>(clusterCounts[bestCluster]);
-        bboxMin[bestCluster] = bboxMin[bestCluster].cwiseMin(centroids[bestCell]);
-        bboxMax[bestCluster] = bboxMax[bestCluster].cwiseMax(centroids[bestCell]);
-
-        for (uint32_t nb : adjacency[bestCell]) {
-            if (labels[nb] == -1) {
-                pushFrontier(nb, bestCluster);
-            }
-        }
+        growOneCell(bestCluster);
     }
 
     if (params.enablePostBalance) {
