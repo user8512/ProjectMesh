@@ -14,6 +14,8 @@ public:
     explicit Mesh(const std::string& meshFileName, const ClusteringParams& params = {});
 
     void loadMeshFile(const std::string& meshFileName, const ClusteringParams& params = {});
+    void saveBlocks(const std::string& outputDirectory,
+                    const std::string& prefix = "block") const;
     void clear();
     void printSummary() const;
 

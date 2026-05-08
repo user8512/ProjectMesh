@@ -40,6 +40,7 @@ public:
 
     void loadMeshFile(const std::string& meshFileName);
     void saveMeshFile(const std::string& meshFileName) const;
+    void saveCellLabelsFile(const std::string& labelFileName) const;
     void buildFromHexes(std::vector<Vec3> verts, std::vector<Hex> hexes);
     void clear();
 

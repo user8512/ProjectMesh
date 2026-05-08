@@ -36,6 +36,10 @@ int main(int argc, char** argv) {
             std::cout << "  wrote: " << argv[2] << '\n';
         }
 
+        const std::string blockOutputDir = argc > 3 ? argv[3] : "output/blocks";
+        mesh.saveBlocks(blockOutputDir);
+        std::cout << "  wrote blocks: " << blockOutputDir << '\n';
+
         bool ok = validateBlock(mesh.sourceBlock());
         std::size_t blockId = 0;
         for (const meshblock::MeshBlock& block : mesh.meshBlocks()) {

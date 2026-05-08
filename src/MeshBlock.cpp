@@ -287,6 +287,21 @@ void MeshBlock::saveMeshFile(const std::string& meshFileName) const {
     out << "End\n";
 }
 
+void MeshBlock::saveCellLabelsFile(const std::string& labelFileName) const {
+    std::ofstream out(labelFileName);
+    if (!out) {
+        throw std::runtime_error("Failed to open label file for writing: " + labelFileName);
+    }
+
+    out << "# local_cell_id global_cell_id label\n";
+    out << "# label: 1=core, 0=ribbon\n";
+    for (uint32_t c = 0; c < cellVerts.size(); ++c) {
+        const uint32_t globalCellId = c < globalCellIds.size() ? globalCellIds[c] : c;
+        const uint32_t label = c < coreCellCount ? 1u : 0u;
+        out << c << ' ' << globalCellId << ' ' << label << '\n';
+    }
+}
+
 void MeshBlock::buildFromHexes(std::vector<Vec3> verts, std::vector<Hex> hexes) {
     clear();
     vertsPos = std::move(verts);

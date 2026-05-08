@@ -17,17 +17,17 @@ if(NOT EXISTS "${EIGEN_INCLUDE_DIR}/Eigen/Core")
 endif()
 
 add_library(meshblock
-    MeshBlock.cpp
-    MeshBlock.h
-    Mesh.cpp
-    Mesh.h
-    clustering.cpp
-    clustering.h
+    src/MeshBlock.cpp
+    include/MeshBlock.h
+    src/Mesh.cpp
+    include/Mesh.h
+    src/clustering.cpp
+    include/clustering.h
 )
 
 target_include_directories(meshblock
     PUBLIC
-        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
         "${EIGEN_INCLUDE_DIR}"
 )
 
