@@ -2,6 +2,7 @@
 
 #include <exception>
 #include <iostream>
+#include <string>
 
 namespace {
 
@@ -28,6 +29,9 @@ int main(int argc, char** argv) {
 
     try {
         meshblock::ClusteringParams params;
+        if (argc > 4) {
+            params.clusterCount = static_cast<uint32_t>(std::stoul(argv[4]));
+        }
         meshblock::Mesh mesh(meshPath, params);
         mesh.printSummary();
 

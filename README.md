@@ -19,7 +19,7 @@
   - `vertOnSurf`
   - `edgeOnSurf`
   - `faceOnSurf`
-- 基于 hex 体心做 K-Means 聚类。
+- 基于 hex 体心做 K-Means seed 初始化，并在 cell 共享面邻接图上执行带拓扑约束的区域生长聚类。
 - 为每个 cluster 构建独立 `MeshBlock`：
   - core cells：当前块拥有的体单元。
   - ribbon cells：core cells 的所有顶点 incident 到的额外体单元。
@@ -302,6 +302,14 @@ include/clustering.h
 ```cpp
 inline constexpr uint32_t CLUSTERING_DEFAULT_CLUSTER_COUNT = 4;
 inline constexpr uint32_t CLUSTERING_DEFAULT_MAX_ITERATIONS = 25;
+
+// ClusteringParams 默认权重：
+alpha  = 1.0; // seed distance
+beta   = 6.0; // boundary consistency
+gamma  = 4.0; // tip penalty
+eta    = 1.3; // dynamic centroid distance
+lambda = 6.0; // size balance
+mu     = 0.0; // bounding-box growth
 ```
 
 后续可以直接修改默认值，或在代码中构造 `ClusteringParams`：
@@ -310,6 +318,7 @@ inline constexpr uint32_t CLUSTERING_DEFAULT_MAX_ITERATIONS = 25;
 meshblock::ClusteringParams params;
 params.clusterCount = 8;
 params.maxIterations = 30;
+params.lambda = 10.0;
 ```
 
 ## 当前假设与限制
@@ -320,7 +329,7 @@ params.maxIterations = 30;
   - `Hexahedra`
   - `End`
 - 默认输入 hex 顶点顺序与当前内部约定一致。
-- 当前分块算法是基于体心的 K-Means，不保证每个 cluster 拓扑连通。
+- 当前分块算法使用 K-Means 选择 seed，再进行拓扑约束区域生长；由于 cell 只从已有块的邻接 frontier 加入，正常连通网格上每个 cluster 会保持共享面意义下的连通性。
 - ribbon 规则是：core cells 的所有顶点 incident 到的体单元都会加入当前 block。
 - 可视化中 PyVista 对体网格显示的是可见表面，不是完整体渲染。
 
