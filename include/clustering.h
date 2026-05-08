@@ -17,7 +17,7 @@ struct ClusteringParams {
     double beta = 6.0;   // boundary consistency
     double gamma = 4.0;  // tip penalty
     double eta = 1.3;    // dynamic centroid distance
-    double lambda = 6.0; // size balance
+    double lambda = 0.0; // size balance
     double mu = 0.0;     // bounding-box growth
 };
 
