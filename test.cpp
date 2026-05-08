@@ -367,7 +367,7 @@ int main(int argc, char** argv) {
 
         const auto clusterBegin = std::chrono::steady_clock::now();
         const std::vector<uint32_t> labels =
-            meshblock::constrainedGrowthClusterHexes(verts, cells, params);
+            meshblock::aabbTreePartitionHexes(verts, cells, params);
         const auto clusterEnd = std::chrono::steady_clock::now();
 
         const auto tcsrBegin = std::chrono::steady_clock::now();
