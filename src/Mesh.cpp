@@ -16,6 +16,7 @@
 namespace meshblock {
 namespace {
 
+// 轻量目录创建工具，避免在旧 MinGW 环境中依赖 std::filesystem。
 void makeDirectory(const std::string& path) {
     if (path.empty()) {
         return;
@@ -32,6 +33,7 @@ void makeDirectory(const std::string& path) {
     }
 }
 
+// 递归创建输出目录，例如 output/blocks。
 void makeDirectories(const std::string& path) {
     std::string current;
     for (char ch : path) {
@@ -46,6 +48,7 @@ void makeDirectories(const std::string& path) {
     makeDirectory(current);
 }
 
+// 拼接目录和文件名，兼容目录末尾已经带分隔符的情况。
 std::string joinPath(const std::string& directory, const std::string& fileName) {
     if (directory.empty()) {
         return fileName;
@@ -57,6 +60,7 @@ std::string joinPath(const std::string& directory, const std::string& fileName) 
     return directory + "/" + fileName;
 }
 
+// 生成 block_000、block_001 这样的稳定文件名前缀。
 std::string blockBaseName(const std::string& prefix, std::size_t blockId) {
     std::ostringstream out;
     out << prefix << '_' << std::setw(3) << std::setfill('0') << blockId;
@@ -76,6 +80,8 @@ void Mesh::clear() {
 
 void Mesh::loadMeshFile(const std::string& meshFileName, const ClusteringParams& params) {
     clear();
+
+    // source 保存完整输入网格；blocks 保存 AABB 分割后的局部块。
     source.loadMeshFile(meshFileName);
     blocks = buildClusteredMeshBlocks(source.vertsPos, source.cellVerts, params);
 }
@@ -84,6 +90,7 @@ void Mesh::saveBlocks(const std::string& outputDirectory,
                       const std::string& prefix) const {
     makeDirectories(outputDirectory);
 
+    // 每个 block 输出一份局部 .mesh 和一份 core/ribbon 标签文件。
     for (std::size_t i = 0; i < blocks.size(); ++i) {
         const std::string base = blockBaseName(prefix, i);
         blocks[i].saveMeshFile(joinPath(outputDirectory, base + ".mesh"));
