@@ -117,7 +117,7 @@ Visual Studio 多配置生成器下通常运行：
 命令格式：
 
 ```powershell
-.\build\meshblock_test.exe <input.mesh> <output.mesh> <output_blocks_dir> <cluster_count>
+.\build\meshblock_test.exe <input.mesh> <output.mesh> <output_blocks_dir> <cluster_count> [enable_refine]
 ```
 
 示例：
@@ -125,6 +125,12 @@ Visual Studio 多配置生成器下通常运行：
 ```powershell
 .\build\meshblock_test.exe input\uu.mesh output\output.mesh output\blocks 8
 ```
+
+其中 `enable_refine` 是可选参数：
+
+- `1`：开启边界 refinement。
+- `0`：关闭边界 refinement。
+- 不传：使用 `ClusteringParams` 默认值，当前默认开启。
 
 程序会分阶段计时：
 
@@ -288,8 +294,13 @@ include/clustering.h
 ```cpp
 struct ClusteringParams {
     uint32_t clusterCount = 4;
+    bool enableBoundaryRefinement = true;
+    uint32_t boundaryRefinementIterations = 2;
+    double boundaryRefinementBalanceTolerance = 0.45;
 };
 ```
+
+`enableBoundaryRefinement` 控制 AABB 初始分割之后是否执行边界平滑。该步骤会尝试移动共享面边界上的少量 cell，以降低局部切边和 ribbon 冗余，同时保持 donor block 连通。它会增加一定聚类时间，必要时可以关闭。
 
 ## 当前假设与限制
 

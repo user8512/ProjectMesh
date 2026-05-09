@@ -46,6 +46,13 @@ struct LabelComponent {
     std::vector<uint32_t> cells;
 };
 
+struct BoundaryMove {
+    uint32_t cell = 0;
+    uint32_t from = 0;
+    uint32_t to = 0;
+    double score = 0.0;
+};
+
 // 六面体体心，用于 AABB 空间切分。
 Vec3 computeHexCentroid(const std::vector<Vec3>& verts, const MeshBlock::Hex& cell) {
     Vec3 centroid = Vec3::Zero();
@@ -232,6 +239,148 @@ std::vector<uint32_t> enforceConnectedLabels(
     return labels;
 }
 
+bool donorRemainsConnectedAfterRemoving(uint32_t cell,
+                                        uint32_t donor,
+                                        const std::vector<uint32_t>& labels,
+                                        const std::vector<std::vector<uint32_t>>& adjacency) {
+    std::vector<uint32_t> donorNeighbors;
+    for (uint32_t nb : adjacency[cell]) {
+        if (labels[nb] == donor) {
+            donorNeighbors.push_back(nb);
+        }
+    }
+
+    if (donorNeighbors.size() <= 1) {
+        return true;
+    }
+
+    std::vector<uint8_t> visited(labels.size(), 0);
+    std::deque<uint32_t> queue;
+    queue.push_back(donorNeighbors[0]);
+    visited[donorNeighbors[0]] = 1;
+
+    while (!queue.empty()) {
+        const uint32_t current = queue.front();
+        queue.pop_front();
+
+        for (uint32_t nb : adjacency[current]) {
+            if (nb == cell || visited[nb] || labels[nb] != donor) {
+                continue;
+            }
+            visited[nb] = 1;
+            queue.push_back(nb);
+        }
+    }
+
+    for (uint32_t nb : donorNeighbors) {
+        if (!visited[nb]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::vector<uint32_t> refineBoundaryLabels(
+    std::vector<uint32_t> labels,
+    const std::vector<std::vector<uint32_t>>& adjacency,
+    uint32_t clusterCount,
+    const ClusteringParams& params) {
+    if (!params.enableBoundaryRefinement ||
+        params.boundaryRefinementIterations == 0 ||
+        labels.empty() ||
+        clusterCount <= 1) {
+        return labels;
+    }
+
+    const double targetSize = static_cast<double>(labels.size()) / static_cast<double>(clusterCount);
+    const double minCount = std::max(1.0, targetSize * (1.0 - params.boundaryRefinementBalanceTolerance));
+    const double maxCount = targetSize * (1.0 + params.boundaryRefinementBalanceTolerance);
+
+    std::vector<uint32_t> counts(clusterCount, 0);
+
+    for (uint32_t iter = 0; iter < params.boundaryRefinementIterations; ++iter) {
+        std::fill(counts.begin(), counts.end(), 0);
+        for (uint32_t label : labels) {
+            if (label < clusterCount) {
+                ++counts[label];
+            }
+        }
+
+        bool changed = false;
+        for (uint32_t cell = 0; cell < labels.size(); ++cell) {
+            const uint32_t from = labels[cell];
+            if (from >= clusterCount || static_cast<double>(counts[from] - 1) < minCount) {
+                continue;
+            }
+
+            std::vector<uint32_t> contacts(clusterCount, 0);
+            uint32_t currentContact = 0;
+            for (uint32_t nb : adjacency[cell]) {
+                const uint32_t nbLabel = labels[nb];
+                if (nbLabel >= clusterCount) {
+                    continue;
+                }
+                if (nbLabel == from) {
+                    ++currentContact;
+                } else {
+                    ++contacts[nbLabel];
+                }
+            }
+
+            BoundaryMove best;
+            best.cell = cell;
+            best.from = from;
+            best.to = from;
+            best.score = 0.0;
+
+            for (uint32_t to = 0; to < clusterCount; ++to) {
+                const uint32_t targetContact = contacts[to];
+                if (to == from || targetContact == 0 || static_cast<double>(counts[to] + 1) > maxCount) {
+                    continue;
+                }
+
+                const int cutGain = static_cast<int>(targetContact) - static_cast<int>(currentContact);
+                const double beforeBalance =
+                    std::abs(static_cast<double>(counts[from]) - targetSize) +
+                    std::abs(static_cast<double>(counts[to]) - targetSize);
+                const double afterBalance =
+                    std::abs(static_cast<double>(counts[from] - 1) - targetSize) +
+                    std::abs(static_cast<double>(counts[to] + 1) - targetSize);
+                const double balanceGain = (beforeBalance - afterBalance) / std::max(targetSize, 1.0);
+
+                if (cutGain < 0 || (cutGain == 0 && balanceGain <= 0.0)) {
+                    continue;
+                }
+
+                const double score = 4.0 * static_cast<double>(cutGain) + balanceGain;
+                if (score > best.score) {
+                    best = BoundaryMove{cell, from, to, score};
+                }
+            }
+
+            if (best.to == from) {
+                continue;
+            }
+            if (!donorRemainsConnectedAfterRemoving(best.cell, best.from, labels, adjacency)) {
+                continue;
+            }
+
+            labels[best.cell] = best.to;
+            --counts[best.from];
+            ++counts[best.to];
+            changed = true;
+        }
+
+        labels = enforceConnectedLabels(std::move(labels), adjacency, clusterCount);
+
+        if (!changed) {
+            break;
+        }
+    }
+
+    return labels;
+}
+
 // AABB tree 的递归节点切分。
 //
 // cellIds[begin, end) 表示当前节点包含的 cell。
@@ -338,6 +487,8 @@ std::vector<uint32_t> aabbTreePartitionHexes(
     const uint32_t clusterCount = std::max<uint32_t>(
         1,
         std::min<uint32_t>(params.clusterCount, static_cast<uint32_t>(cells.size())));
+    labels = enforceConnectedLabels(std::move(labels), adjacency, clusterCount);
+    labels = refineBoundaryLabels(std::move(labels), adjacency, clusterCount, params);
     return enforceConnectedLabels(std::move(labels), adjacency, clusterCount);
 }
 

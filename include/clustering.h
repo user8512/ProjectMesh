@@ -1,20 +1,22 @@
 #pragma once
 
 #include "MeshBlock.h"
+#include "configure.h"
 
 #include <cstdint>
 #include <vector>
 
 namespace meshblock {
 
-inline constexpr uint32_t CLUSTERING_DEFAULT_CLUSTER_COUNT = 4;
-
 // 当前分块参数。
 //
 // 现阶段只保留 AABB tree 分割需要的块数量。算法会先按 hex 体心
 // 构建空间二叉 AABB 切分，再通过 face adjacency 做单连通修复。
 struct ClusteringParams {
-    uint32_t clusterCount = CLUSTERING_DEFAULT_CLUSTER_COUNT;
+    uint32_t clusterCount = CONFIG_DEFAULT_CLUSTER_COUNT;
+    bool enableBoundaryRefinement = CONFIG_DEFAULT_ENABLE_BOUNDARY_REFINEMENT;
+    uint32_t boundaryRefinementIterations = CONFIG_DEFAULT_BOUNDARY_REFINEMENT_ITERATIONS;
+    double boundaryRefinementBalanceTolerance = CONFIG_DEFAULT_BOUNDARY_REFINEMENT_BALANCE_TOLERANCE;
 };
 
 // 读取全局 hex 网格后，直接生成带 ribbon 的 MeshBlock 列表。

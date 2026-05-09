@@ -367,6 +367,9 @@ int main(int argc, char** argv) {
         if (argc > 4) {
             params.clusterCount = static_cast<uint32_t>(std::stoul(argv[4]));
         }
+        if (argc > 5) {
+            params.enableBoundaryRefinement = std::stoi(argv[5]) != 0;
+        }
 
         std::vector<meshblock::Vec3> verts;
         std::vector<meshblock::MeshBlock::Hex> cells;

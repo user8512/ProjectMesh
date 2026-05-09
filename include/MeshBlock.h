@@ -119,6 +119,13 @@ public:
     uint32_t duplicateCellVerts = 0;
     uint32_t invalidFaceOrientation = 0;
     uint32_t sharedFaceOrientationConflicts = 0;
+
+private:
+    // CPU 默认快路径：使用哈希表合并 edge/face，适合当前测试和普通 CPU 构建。
+    void buildConnectivityCpuHash();
+
+    // sort-based 路径：更接近 CUDA 并行实现形态，当前保留用于后续迁移和对照测试。
+    void buildConnectivityCpuSortBased();
 };
 
 } // namespace meshblock

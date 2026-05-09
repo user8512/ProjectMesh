@@ -1,4 +1,9 @@
 #include "MeshBlock.h"
+#include "configure.h"
+
+#ifdef USE_CUDA
+#include "MeshBlockCuda.cuh"
+#endif
 
 #include <algorithm>
 #include <fstream>
@@ -59,10 +64,23 @@ struct FaceKeyHash {
     }
 };
 
-// FaceRecord 保存首次遇到某个面的方向，用于判断共享面朝向是否相反。
 struct FaceRecord {
     uint32_t id = 0;
     std::array<uint32_t, 4> orientedVerts{};
+};
+
+struct FaceOccurrence {
+    FaceKey key;
+    std::array<uint32_t, 4> orientedVerts{};
+    uint32_t cell = 0;
+    uint32_t localFace = 0;
+};
+
+struct FaceEdgeRef {
+    EdgeKey key;
+    uint32_t face = 0;
+    uint32_t localEdge = 0;
+    bool positive = true;
 };
 
 // TCSRView/TCSRStorage 用于把 top-down 关系转置成 bottom-up 关系。
@@ -182,6 +200,80 @@ uint32_t readCountAfterSectionToken(std::istream& in) {
         throw std::runtime_error("Invalid .mesh section count");
     }
     return static_cast<uint32_t>(count);
+}
+
+void finalizeTcsrTcsc(MeshBlock& block) {
+    fillNumsFromOffsets(block.edgeVertsOffset, block.edgeNums);
+    fillNumsFromOffsets(block.faceEdgesOffset, block.faceEdgesNums);
+    fillNumsFromOffsets(block.cellFacesOffset, block.cellFacesNums);
+
+    TCSRStorage edgeFaceStorage = transposeTCSR(TCSRView{
+        static_cast<uint32_t>(block.faceEdgesOffset.size() - 1),
+        static_cast<uint32_t>(block.edgeVerts.size()),
+        &block.faceEdgesOffset,
+        &block.faceEdges
+    });
+    block.edgeFacesOffset = std::move(edgeFaceStorage.offsets);
+    block.edgeFaces = std::move(edgeFaceStorage.indices);
+
+    TCSRStorage faceCellStorage = transposeTCSR(TCSRView{
+        static_cast<uint32_t>(block.cellFacesOffset.size() - 1),
+        static_cast<uint32_t>(block.faceEdgesOffset.size() - 1),
+        &block.cellFacesOffset,
+        &block.cellFaces
+    });
+    block.faceCellsOffset = std::move(faceCellStorage.offsets);
+    block.faceCells = std::move(faceCellStorage.indices);
+
+    block.vertEdgesOffset.assign(block.vertsPos.size() + 1, 0);
+    for (uint32_t e = 0; e < block.edgeVerts.size(); ++e) {
+        ++block.vertEdgesOffset[std::size_t(block.edgeVerts[e][0]) + 1];
+        ++block.vertEdgesOffset[std::size_t(block.edgeVerts[e][1]) + 1];
+    }
+    for (std::size_t i = 1; i < block.vertEdgesOffset.size(); ++i) {
+        block.vertEdgesOffset[i] += block.vertEdgesOffset[i - 1];
+    }
+
+    block.vertEdges.resize(block.edgeVerts.size() * 2);
+    std::vector<uint32_t> cursor = block.vertEdgesOffset;
+    for (uint32_t e = 0; e < block.edgeVerts.size(); ++e) {
+        const uint32_t v0 = block.edgeVerts[e][0];
+        const uint32_t v1 = block.edgeVerts[e][1];
+        block.vertEdges[cursor[v0]++] = MeshBlock::encode(e, true);
+        block.vertEdges[cursor[v1]++] = MeshBlock::encode(e, false);
+    }
+
+    fillNumsFromOffsets(block.vertEdgesOffset, block.vertEdgesNums);
+    fillNumsFromOffsets(block.edgeFacesOffset, block.edgeFacesNums);
+    fillNumsFromOffsets(block.faceCellsOffset, block.faceCellsNums);
+
+    block.faceOnSurf.assign(block.faceEdgesOffset.size() - 1, false);
+    for (uint32_t f = 0; f < block.faceOnSurf.size(); ++f) {
+        const uint32_t incidentCells = block.faceCellsOffset[f + 1] - block.faceCellsOffset[f];
+        block.faceOnSurf[f] = incidentCells == 1;
+    }
+
+    block.edgeOnSurf.assign(block.edgeVerts.size(), false);
+    for (uint32_t e = 0; e < block.edgeOnSurf.size(); ++e) {
+        for (uint32_t p = block.edgeFacesOffset[e]; p < block.edgeFacesOffset[e + 1]; ++p) {
+            const uint32_t f = MeshBlock::decodeIndex(block.edgeFaces[p]);
+            if (block.faceOnSurf[f]) {
+                block.edgeOnSurf[e] = true;
+                break;
+            }
+        }
+    }
+
+    block.vertOnSurf.assign(block.vertsPos.size(), false);
+    for (uint32_t v = 0; v < block.vertOnSurf.size(); ++v) {
+        for (uint32_t p = block.vertEdgesOffset[v]; p < block.vertEdgesOffset[v + 1]; ++p) {
+            const uint32_t e = MeshBlock::decodeIndex(block.vertEdges[p]);
+            if (block.edgeOnSurf[e]) {
+                block.vertOnSurf[v] = true;
+                break;
+            }
+        }
+    }
 }
 
 } // namespace
@@ -327,32 +419,23 @@ void MeshBlock::buildFromHexes(std::vector<Vec3> verts, std::vector<Hex> hexes) 
         globalCellIds[c] = c;
     }
 
-    std::unordered_map<EdgeKey, uint32_t, EdgeKeyHash> edgeMap;
+#ifdef USE_CUDA
+    buildTcsrTcscCuda(*this);
+#else
+    buildConnectivityCpuHash();
+#endif
+}
+
+void MeshBlock::buildConnectivityCpuHash() {
     std::unordered_map<FaceKey, FaceRecord, FaceKeyHash> faceMap;
-    edgeMap.reserve(cellVerts.size() * 12);
+    std::unordered_map<EdgeKey, uint32_t, EdgeKeyHash> edgeMap;
     faceMap.reserve(cellVerts.size() * 6);
+    edgeMap.reserve(cellVerts.size() * 12);
 
-    edgeVerts.reserve(cellVerts.size() * 12);
-    faceEdges.reserve(cellVerts.size() * 24);
-    cellFaces.reserve(cellVerts.size() * 6);
-    faceEdgesOffset.push_back(0);
+    cellFacesOffset.reserve(cellVerts.size() + 1);
     cellFacesOffset.push_back(0);
+    faceEdgesOffset.push_back(0);
 
-    // 在构建 face->edge 时按需创建无向边，并复用已有边 id。
-    auto getOrCreateEdge = [&](uint32_t a, uint32_t b) -> uint32_t {
-        const EdgeKey key = makeEdgeKey(a, b);
-        auto it = edgeMap.find(key);
-        if (it != edgeMap.end()) {
-            return it->second;
-        }
-
-        const uint32_t id = static_cast<uint32_t>(edgeVerts.size());
-        edgeMap.emplace(key, id);
-        edgeVerts.push_back({key.v0, key.v1});
-        return id;
-    };
-
-    // 第一遍遍历 cell：构建 edge、face，并写入 faceEdges/cellFaces。
     for (uint32_t c = 0; c < cellVerts.size(); ++c) {
         const Hex& hex = cellVerts[c];
         if (hasDuplicateVerts(hex)) {
@@ -374,44 +457,192 @@ void MeshBlock::buildFromHexes(std::vector<Vec3> verts, std::vector<Hex> hexes) 
             }
 
             const FaceKey faceKey = makeFaceKey(currentFace);
-            auto fit = faceMap.find(faceKey);
+            auto faceIt = faceMap.find(faceKey);
             uint32_t faceId = 0;
-            bool positive = true;
+            bool facePositive = true;
 
-            if (fit == faceMap.end()) {
-                // 首次遇到该面：创建 face，并记录其 4 条有向边。
+            if (faceIt == faceMap.end()) {
                 faceId = static_cast<uint32_t>(faceMap.size());
                 faceMap.emplace(faceKey, FaceRecord{faceId, currentFace});
 
-                for (uint32_t i = 0; i < 4; ++i) {
-                    const uint32_t a = currentFace[i];
-                    const uint32_t b = currentFace[(i + 1) % 4];
-                    const uint32_t edgeId = getOrCreateEdge(a, b);
-                    const bool edgePositive = edgeVerts[edgeId][0] == a && edgeVerts[edgeId][1] == b;
+                for (uint32_t le = 0; le < 4; ++le) {
+                    const uint32_t a = currentFace[le];
+                    const uint32_t b = currentFace[(le + 1) % 4];
+                    const EdgeKey edgeKey = makeEdgeKey(a, b);
+                    auto edgeIt = edgeMap.find(edgeKey);
+                    uint32_t edgeId = 0;
+
+                    if (edgeIt == edgeMap.end()) {
+                        edgeId = static_cast<uint32_t>(edgeVerts.size());
+                        edgeMap.emplace(edgeKey, edgeId);
+                        edgeVerts.push_back({edgeKey.v0, edgeKey.v1});
+                    } else {
+                        edgeId = edgeIt->second;
+                    }
+
+                    const bool edgePositive = edgeKey.v0 == a && edgeKey.v1 == b;
                     faceEdges.push_back(encode(edgeId, edgePositive));
                 }
+
                 faceEdgesOffset.push_back(static_cast<uint32_t>(faceEdges.size()));
             } else {
-                // 已存在共享面：只在 cellFaces 中引用已有 face，并记录相对方向。
-                faceId = fit->second.id;
-                const auto& canonical = fit->second.orientedVerts;
-                if (sameOrientedQuad(currentFace, canonical)) {
-                    positive = true;
+                faceId = faceIt->second.id;
+                const auto& canonicalFace = faceIt->second.orientedVerts;
+                if (sameOrientedQuad(currentFace, canonicalFace)) {
+                    facePositive = true;
                     ++sharedFaceOrientationConflicts;
-                } else if (reversedOrientedQuad(currentFace, canonical)) {
-                    positive = false;
+                } else if (reversedOrientedQuad(currentFace, canonicalFace)) {
+                    facePositive = false;
                 } else {
-                    positive = true;
+                    facePositive = true;
                     ++invalidFaceOrientation;
                 }
             }
 
-            cellFaces.push_back(encode(faceId, positive));
+            cellFaces.push_back(encode(faceId, facePositive));
         }
+
         cellFacesOffset.push_back(static_cast<uint32_t>(cellFaces.size()));
     }
 
-    // edgeVerts 是固定每行 2 个顶点，也整理成 CSR 风格 offset。
+    edgeVertsOffset.reserve(edgeVerts.size() + 1);
+    edgeVertsOffset.push_back(0);
+    for (std::size_t e = 0; e < edgeVerts.size(); ++e) {
+        edgeVertsOffset.push_back(static_cast<uint32_t>((e + 1) * 2));
+    }
+
+    finalizeTcsrTcsc(*this);
+}
+
+void MeshBlock::buildConnectivityCpuSortBased() {
+    std::vector<FaceOccurrence> faceOccurrences;
+    faceOccurrences.reserve(cellVerts.size() * 6);
+    cellFaces.assign(cellVerts.size() * 6, 0);
+
+    for (uint32_t c = 0; c < cellVerts.size(); ++c) {
+        const Hex& hex = cellVerts[c];
+        if (hasDuplicateVerts(hex)) {
+            ++duplicateCellVerts;
+        }
+
+        for (uint32_t lf = 0; lf < 6; ++lf) {
+            std::array<uint32_t, 4> currentFace = {
+                hex[HEX_FACES[lf][0]],
+                hex[HEX_FACES[lf][1]],
+                hex[HEX_FACES[lf][2]],
+                hex[HEX_FACES[lf][3]]
+            };
+
+            for (uint32_t v : currentFace) {
+                if (v >= vertsPos.size()) {
+                    throw std::runtime_error("Hexahedra vertex index out of range");
+                }
+            }
+
+            faceOccurrences.push_back(FaceOccurrence{makeFaceKey(currentFace), currentFace, c, lf});
+        }
+    }
+
+    auto faceKeyLess = [](const FaceKey& a, const FaceKey& b) {
+        return a.v < b.v;
+    };
+    std::sort(faceOccurrences.begin(), faceOccurrences.end(), [&](const FaceOccurrence& a, const FaceOccurrence& b) {
+        if (faceKeyLess(a.key, b.key)) return true;
+        if (faceKeyLess(b.key, a.key)) return false;
+        if (a.cell != b.cell) return a.cell < b.cell;
+        return a.localFace < b.localFace;
+    });
+
+    std::vector<std::array<uint32_t, 4>> canonicalFaces;
+    canonicalFaces.reserve(faceOccurrences.size());
+
+    for (std::size_t begin = 0; begin < faceOccurrences.size();) {
+        std::size_t end = begin + 1;
+        while (end < faceOccurrences.size() &&
+               faceOccurrences[end].key == faceOccurrences[begin].key) {
+            ++end;
+        }
+
+        const uint32_t faceId = static_cast<uint32_t>(canonicalFaces.size());
+        const std::array<uint32_t, 4> canonical = faceOccurrences[begin].orientedVerts;
+        canonicalFaces.push_back(canonical);
+
+        for (std::size_t i = begin; i < end; ++i) {
+            const std::array<uint32_t, 4>& currentFace = faceOccurrences[i].orientedVerts;
+            bool positive = true;
+            if (i == begin) {
+                positive = true;
+            } else if (sameOrientedQuad(currentFace, canonical)) {
+                positive = true;
+                ++sharedFaceOrientationConflicts;
+            } else if (reversedOrientedQuad(currentFace, canonical)) {
+                positive = false;
+            } else {
+                positive = true;
+                ++invalidFaceOrientation;
+            }
+
+            const uint32_t cellFacePos = faceOccurrences[i].cell * 6 + faceOccurrences[i].localFace;
+            cellFaces[cellFacePos] = encode(faceId, positive);
+        }
+
+        begin = end;
+    }
+
+    faceEdgesOffset.reserve(canonicalFaces.size() + 1);
+    faceEdgesOffset.push_back(0);
+    for (std::size_t f = 0; f < canonicalFaces.size(); ++f) {
+        faceEdgesOffset.push_back(static_cast<uint32_t>((f + 1) * 4));
+    }
+    faceEdges.assign(canonicalFaces.size() * 4, 0);
+
+    cellFacesOffset.reserve(cellVerts.size() + 1);
+    cellFacesOffset.push_back(0);
+    for (std::size_t c = 0; c < cellVerts.size(); ++c) {
+        cellFacesOffset.push_back(static_cast<uint32_t>((c + 1) * 6));
+    }
+
+    std::vector<FaceEdgeRef> faceEdgeRefs;
+    faceEdgeRefs.reserve(canonicalFaces.size() * 4);
+    for (uint32_t f = 0; f < canonicalFaces.size(); ++f) {
+        const auto& face = canonicalFaces[f];
+        for (uint32_t le = 0; le < 4; ++le) {
+            const uint32_t a = face[le];
+            const uint32_t b = face[(le + 1) % 4];
+            const EdgeKey key = makeEdgeKey(a, b);
+            const bool positive = key.v0 == a && key.v1 == b;
+            faceEdgeRefs.push_back(FaceEdgeRef{key, f, le, positive});
+        }
+    }
+
+    auto edgeKeyLess = [](const EdgeKey& a, const EdgeKey& b) {
+        return a.v0 != b.v0 ? a.v0 < b.v0 : a.v1 < b.v1;
+    };
+    std::sort(faceEdgeRefs.begin(), faceEdgeRefs.end(), [&](const FaceEdgeRef& a, const FaceEdgeRef& b) {
+        if (edgeKeyLess(a.key, b.key)) return true;
+        if (edgeKeyLess(b.key, a.key)) return false;
+        if (a.face != b.face) return a.face < b.face;
+        return a.localEdge < b.localEdge;
+    });
+
+    for (std::size_t begin = 0; begin < faceEdgeRefs.size();) {
+        std::size_t end = begin + 1;
+        while (end < faceEdgeRefs.size() &&
+               faceEdgeRefs[end].key == faceEdgeRefs[begin].key) {
+            ++end;
+        }
+
+        const uint32_t edgeId = static_cast<uint32_t>(edgeVerts.size());
+        edgeVerts.push_back({faceEdgeRefs[begin].key.v0, faceEdgeRefs[begin].key.v1});
+
+        for (std::size_t i = begin; i < end; ++i) {
+            const FaceEdgeRef& ref = faceEdgeRefs[i];
+            faceEdges[ref.face * 4 + ref.localEdge] = encode(edgeId, ref.positive);
+        }
+
+        begin = end;
+    }
+
     edgeVertsOffset.reserve(edgeVerts.size() + 1);
     edgeVertsOffset.push_back(0);
     for (std::size_t e = 0; e < edgeVerts.size(); ++e) {
