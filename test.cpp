@@ -29,7 +29,7 @@
 
 namespace {
 
-// 检查 MeshBlock 内部 CSR/TCSR/TCSC 数组是否自洽。
+// 检查 MeshBlock 内部 CSR/TCSR/TCSC 数组是否自洽，作为测试入口的轻量 sanity check。
 bool validateBlock(const meshblock::MeshBlock& block) {
     const auto stats = block.stats();
     return
