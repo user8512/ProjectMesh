@@ -29,6 +29,7 @@
 
 namespace {
 
+// 检查 MeshBlock 内部 CSR/TCSR/TCSC 数组是否自洽。
 bool validateBlock(const meshblock::MeshBlock& block) {
     const auto stats = block.stats();
     return
@@ -45,6 +46,8 @@ bool validateBlock(const meshblock::MeshBlock& block) {
         stats.sharedFaceOrientationConflicts == 0;
 }
 
+// test.cpp 中单独实现一份 minimal .mesh reader，用于分阶段计时：
+// read mesh / clustering / build TCSR-TCSC。
 std::string nextToken(std::istream& in) {
     std::string token;
     if (!(in >> token)) {
@@ -57,6 +60,7 @@ uint32_t readCountAfterSectionToken(std::istream& in) {
     return static_cast<uint32_t>(std::stoul(nextToken(in)));
 }
 
+// 只读取点坐标和 Hexahedra 体单元，不在此处构建拓扑。
 void readMeshFileRaw(const std::string& meshFileName,
                      std::vector<meshblock::Vec3>& verts,
                      std::vector<meshblock::MeshBlock::Hex>& hexes) {
@@ -109,6 +113,7 @@ void readMeshFileRaw(const std::string& meshFileName,
     }
 }
 
+// vertex -> incident cells，用于按照 core 顶点生成 ribbon cells。
 std::vector<std::vector<uint32_t>> buildVertexCells(
     uint32_t vertexCount,
     const std::vector<meshblock::MeshBlock::Hex>& cells) {
@@ -124,6 +129,9 @@ std::vector<std::vector<uint32_t>> buildVertexCells(
     return vertexCells;
 }
 
+// 测试代码中的 labels -> MeshBlock 转换。
+// 这里与 src/clustering.cpp 中的 buildClusteredMeshBlocks() 保持相同规则，
+// 但放在 test.cpp 中是为了把分割和 TCSR/TCSC 构建分开计时。
 std::vector<meshblock::MeshBlock> buildBlocksFromLabels(
     const std::vector<meshblock::Vec3>& verts,
     const std::vector<meshblock::MeshBlock::Hex>& cells,
@@ -226,6 +234,7 @@ std::vector<meshblock::MeshBlock> buildBlocksFromLabels(
     return blocks;
 }
 
+// 以下目录函数用于测试前清空 output，并创建 output/blocks。
 void makeDirectory(const std::string& path) {
     if (path.empty()) {
         return;
@@ -325,6 +334,7 @@ double elapsedMs(std::chrono::steady_clock::time_point begin,
     return std::chrono::duration<double, std::milli>(end - begin).count();
 }
 
+// 打印全局网格和分块汇总信息。
 void printSummary(const meshblock::MeshBlock& source,
                   const std::vector<meshblock::MeshBlock>& blocks) {
     std::size_t totalCoreCells = 0;
@@ -361,15 +371,18 @@ int main(int argc, char** argv) {
         std::vector<meshblock::Vec3> verts;
         std::vector<meshblock::MeshBlock::Hex> cells;
 
+        // 阶段 1：只读入原始几何和体单元。
         const auto readBegin = std::chrono::steady_clock::now();
         readMeshFileRaw(meshPath, verts, cells);
         const auto readEnd = std::chrono::steady_clock::now();
 
+        // 阶段 2：AABB tree 分割，并修复每个 label 的单连通性。
         const auto clusterBegin = std::chrono::steady_clock::now();
         const std::vector<uint32_t> labels =
             meshblock::aabbTreePartitionHexes(verts, cells, params);
         const auto clusterEnd = std::chrono::steady_clock::now();
 
+        // 阶段 3：构建完整 source block 和各分块 MeshBlock 的 TCSR/TCSC。
         const auto tcsrBegin = std::chrono::steady_clock::now();
         meshblock::MeshBlock source;
         source.buildFromHexes(verts, cells);

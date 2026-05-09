@@ -8,6 +8,10 @@
 
 namespace meshblock {
 
+// Mesh 是整个输入网格的轻量容器。
+//
+// source 保存完整网格对应的 MeshBlock；blocks 保存 AABB 分割后
+// 每个局部块对应的 MeshBlock。大部分拓扑数据仍由 MeshBlock 维护。
 class Mesh {
 public:
     Mesh() = default;
@@ -23,7 +27,10 @@ public:
     const std::vector<MeshBlock>& meshBlocks() const { return blocks; }
 
 private:
+    // 完整输入网格，用于全局 IO、验证和输出 output.mesh。
     MeshBlock source;
+
+    // 分块后的局部 MeshBlock。每个 block 自带 core/ribbon 信息。
     std::vector<MeshBlock> blocks;
 };
 

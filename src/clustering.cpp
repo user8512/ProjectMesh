@@ -9,6 +9,8 @@
 namespace meshblock {
 namespace {
 
+// 与 MeshBlock 中一致的六面体局部面定义。
+// 输入 hex 顶点顺序假设与当前内部约定一致。
 constexpr uint32_t HEX_FACES[6][4] = {
     {0, 3, 2, 1},
     {4, 5, 6, 7},
@@ -18,6 +20,7 @@ constexpr uint32_t HEX_FACES[6][4] = {
     {3, 0, 4, 7}
 };
 
+// 无向四边形面 key：排序后的 4 个顶点编号用于识别共享面。
 struct FaceKey {
     std::array<uint32_t, 4> v{};
 
@@ -37,11 +40,13 @@ struct FaceKeyHash {
     }
 };
 
+// detached component 表示某个 label 下除最大连通分量外的小连通分量。
 struct LabelComponent {
     uint32_t label = 0;
     std::vector<uint32_t> cells;
 };
 
+// 六面体体心，用于 AABB 空间切分。
 Vec3 computeHexCentroid(const std::vector<Vec3>& verts, const MeshBlock::Hex& cell) {
     Vec3 centroid = Vec3::Zero();
     for (uint32_t v : cell) {
@@ -50,6 +55,7 @@ Vec3 computeHexCentroid(const std::vector<Vec3>& verts, const MeshBlock::Hex& ce
     return centroid / 8.0;
 }
 
+// 为每个 cell 预计算体心。后续 AABB tree 只操作 cell id 和体心。
 std::vector<Vec3> computeCellCentroids(const std::vector<Vec3>& verts,
                                        const std::vector<MeshBlock::Hex>& cells) {
     std::vector<Vec3> centroids;
@@ -69,6 +75,8 @@ FaceKey makeFaceKey(const MeshBlock::Hex& cell, uint32_t localFace) {
     return key;
 }
 
+// 构建共享面邻接图。两个 cell 拥有相同 FaceKey 时认为它们 face-adjacent。
+// 这个邻接图用于单连通修复和 ribbon 构建中的辅助关系。
 std::vector<std::vector<uint32_t>> buildCellFaceAdjacency(
     const std::vector<MeshBlock::Hex>& cells) {
     std::unordered_map<FaceKey, std::vector<uint32_t>, FaceKeyHash> faceCells;
@@ -94,6 +102,8 @@ std::vector<std::vector<uint32_t>> buildCellFaceAdjacency(
     return adjacency;
 }
 
+// vertex -> incident cells，用于 ribbon 扩张。
+// 当前 ribbon 规则是：core cell 所有顶点 incident 到的 cell 都加入 block。
 std::vector<std::vector<uint32_t>> buildVertexCells(
     uint32_t vertexCount,
     const std::vector<MeshBlock::Hex>& cells) {
@@ -109,6 +119,14 @@ std::vector<std::vector<uint32_t>> buildVertexCells(
     return vertexCells;
 }
 
+// 强制每个 label 在 face-adjacency 意义下单连通。
+//
+// 对每个 label：
+// 1. BFS 找出所有连通分量。
+// 2. 保留最大分量。
+// 3. 将其它 detached 分量并入接触面最多的相邻 label。
+//
+// 注意：该步骤优先保证连通性，会牺牲严格的块大小均衡。
 std::vector<uint32_t> enforceConnectedLabels(
     std::vector<uint32_t> labels,
     const std::vector<std::vector<uint32_t>>& adjacency,
@@ -214,6 +232,11 @@ std::vector<uint32_t> enforceConnectedLabels(
     return labels;
 }
 
+// AABB tree 的递归节点切分。
+//
+// cellIds[begin, end) 表示当前节点包含的 cell。
+// leafCount 表示该节点最终需要切成多少个叶子块。
+// 切分策略为最长轴 + 按目标叶子数量比例进行 nth_element 中位数切分。
 void splitAabbNode(std::vector<uint32_t>& cellIds,
                    uint32_t begin,
                    uint32_t end,
@@ -269,6 +292,8 @@ void splitAabbNode(std::vector<uint32_t>& cellIds,
     splitAabbNode(cellIds, split, end, labelBegin + leftLeafCount, rightLeafCount, centroids, labels);
 }
 
+// 对 cell 体心集合执行 AABB tree 分割，输出初始 labels。
+// 这里还没有考虑拓扑连通性，连通性由后续 enforceConnectedLabels() 修复。
 std::vector<uint32_t> aabbTreePartitionCentroids(const std::vector<Vec3>& centroids,
                                                  uint32_t clusterCount) {
     if (centroids.empty()) {
@@ -298,6 +323,7 @@ std::vector<uint32_t> aabbTreePartitionCentroids(const std::vector<Vec3>& centro
 
 } // namespace
 
+// 对外分割接口：AABB 空间切分 + 共享面单连通修复。
 std::vector<uint32_t> aabbTreePartitionHexes(
     const std::vector<Vec3>& verts,
     const std::vector<MeshBlock::Hex>& cells,
@@ -315,6 +341,11 @@ std::vector<uint32_t> aabbTreePartitionHexes(
     return enforceConnectedLabels(std::move(labels), adjacency, clusterCount);
 }
 
+// 根据分割 labels 构建每个 MeshBlock。
+//
+// 每个 block 的 cell 顺序为：
+// 1. 当前 label 对应的 core cells。
+// 2. core 顶点 1-ring incident 到的非 core cells，作为 ribbon。
 std::vector<MeshBlock> buildClusteredMeshBlocks(
     const std::vector<Vec3>& verts,
     const std::vector<MeshBlock::Hex>& cells,

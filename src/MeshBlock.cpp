@@ -12,6 +12,8 @@
 namespace meshblock {
 namespace {
 
+// 六面体的 6 个面，每个面用 4 个局部顶点编号表示。
+// 该顺序会影响 face->edge 和 cell->face 中保存的方向符号。
 constexpr uint32_t HEX_FACES[6][4] = {
     {0, 3, 2, 1},
     {4, 5, 6, 7},
@@ -21,6 +23,7 @@ constexpr uint32_t HEX_FACES[6][4] = {
     {3, 0, 4, 7}
 };
 
+// 无向边 key：较小顶点放前，保证同一条边只有一个全局 id。
 struct EdgeKey {
     uint32_t v0 = 0;
     uint32_t v1 = 0;
@@ -30,6 +33,7 @@ struct EdgeKey {
     }
 };
 
+// 无向面 key：排序后的 4 个顶点编号用于合并共享面。
 struct FaceKey {
     std::array<uint32_t, 4> v{};
 
@@ -55,11 +59,14 @@ struct FaceKeyHash {
     }
 };
 
+// FaceRecord 保存首次遇到某个面的方向，用于判断共享面朝向是否相反。
 struct FaceRecord {
     uint32_t id = 0;
     std::array<uint32_t, 4> orientedVerts{};
 };
 
+// TCSRView/TCSRStorage 用于把 top-down 关系转置成 bottom-up 关系。
+// indices 中的正负号表示局部方向，转置时保留符号。
 struct TCSRView {
     uint32_t nrows = 0;
     uint32_t ncols = 0;
@@ -96,6 +103,7 @@ bool sameOrientedQuad(const std::array<uint32_t, 4>& a,
     return false;
 }
 
+// 判断两个四边形是否方向相反。共享面正常情况下应当相反。
 bool reversedOrientedQuad(const std::array<uint32_t, 4>& a,
                           const std::array<uint32_t, 4>& b) {
     for (uint32_t shift = 0; shift < 4; ++shift) {
@@ -117,6 +125,7 @@ bool hasDuplicateVerts(const MeshBlock::Hex& hex) {
     return std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end();
 }
 
+// 根据 offset 生成每行元素个数数组，便于后续 GPU 或调试端直接读取。
 void fillNumsFromOffsets(const std::vector<uint32_t>& offsets,
                          std::vector<uint32_t>& nums) {
     nums.clear();
@@ -127,6 +136,7 @@ void fillNumsFromOffsets(const std::vector<uint32_t>& offsets,
     }
 }
 
+// 通用 CSR 转置。输入 row -> signed col，输出 col -> signed row。
 TCSRStorage transposeTCSR(const TCSRView& src) {
     TCSRStorage dst;
     dst.offsets.assign(std::size_t(src.ncols) + 1, 0);
@@ -222,6 +232,7 @@ void MeshBlock::loadMeshFile(const std::string& meshFileName) {
     std::vector<Vec3> verts;
     std::vector<Hex> hexes;
 
+    // 当前 minimal reader 只支持 MEDIT .mesh 中的 Vertices/Hexahedra/End。
     while (in) {
         std::string token;
         if (!(in >> token)) break;
@@ -327,6 +338,7 @@ void MeshBlock::buildFromHexes(std::vector<Vec3> verts, std::vector<Hex> hexes) 
     faceEdgesOffset.push_back(0);
     cellFacesOffset.push_back(0);
 
+    // 在构建 face->edge 时按需创建无向边，并复用已有边 id。
     auto getOrCreateEdge = [&](uint32_t a, uint32_t b) -> uint32_t {
         const EdgeKey key = makeEdgeKey(a, b);
         auto it = edgeMap.find(key);
@@ -340,6 +352,7 @@ void MeshBlock::buildFromHexes(std::vector<Vec3> verts, std::vector<Hex> hexes) 
         return id;
     };
 
+    // 第一遍遍历 cell：构建 edge、face，并写入 faceEdges/cellFaces。
     for (uint32_t c = 0; c < cellVerts.size(); ++c) {
         const Hex& hex = cellVerts[c];
         if (hasDuplicateVerts(hex)) {
@@ -366,6 +379,7 @@ void MeshBlock::buildFromHexes(std::vector<Vec3> verts, std::vector<Hex> hexes) 
             bool positive = true;
 
             if (fit == faceMap.end()) {
+                // 首次遇到该面：创建 face，并记录其 4 条有向边。
                 faceId = static_cast<uint32_t>(faceMap.size());
                 faceMap.emplace(faceKey, FaceRecord{faceId, currentFace});
 
@@ -378,6 +392,7 @@ void MeshBlock::buildFromHexes(std::vector<Vec3> verts, std::vector<Hex> hexes) 
                 }
                 faceEdgesOffset.push_back(static_cast<uint32_t>(faceEdges.size()));
             } else {
+                // 已存在共享面：只在 cellFaces 中引用已有 face，并记录相对方向。
                 faceId = fit->second.id;
                 const auto& canonical = fit->second.orientedVerts;
                 if (sameOrientedQuad(currentFace, canonical)) {
@@ -396,6 +411,7 @@ void MeshBlock::buildFromHexes(std::vector<Vec3> verts, std::vector<Hex> hexes) 
         cellFacesOffset.push_back(static_cast<uint32_t>(cellFaces.size()));
     }
 
+    // edgeVerts 是固定每行 2 个顶点，也整理成 CSR 风格 offset。
     edgeVertsOffset.reserve(edgeVerts.size() + 1);
     edgeVertsOffset.push_back(0);
     for (std::size_t e = 0; e < edgeVerts.size(); ++e) {
@@ -406,6 +422,7 @@ void MeshBlock::buildFromHexes(std::vector<Vec3> verts, std::vector<Hex> hexes) 
     fillNumsFromOffsets(faceEdgesOffset, faceEdgesNums);
     fillNumsFromOffsets(cellFacesOffset, cellFacesNums);
 
+    // 通过转置 top-down 关系得到 bottom-up TCSC。
     TCSRStorage edgeFaceStorage = transposeTCSR(TCSRView{
         static_cast<uint32_t>(faceEdgesOffset.size() - 1),
         static_cast<uint32_t>(edgeVerts.size()),
@@ -424,6 +441,7 @@ void MeshBlock::buildFromHexes(std::vector<Vec3> verts, std::vector<Hex> hexes) 
     faceCellsOffset = std::move(faceCellStorage.offsets);
     faceCells = std::move(faceCellStorage.indices);
 
+    // vertEdges 不能由前面的矩阵直接转置得到，这里按 edgeVerts 手动建立。
     vertEdgesOffset.assign(vertsPos.size() + 1, 0);
     for (uint32_t e = 0; e < edgeVerts.size(); ++e) {
         ++vertEdgesOffset[std::size_t(edgeVerts[e][0]) + 1];
@@ -445,6 +463,7 @@ void MeshBlock::buildFromHexes(std::vector<Vec3> verts, std::vector<Hex> hexes) 
     fillNumsFromOffsets(edgeFacesOffset, edgeFacesNums);
     fillNumsFromOffsets(faceCellsOffset, faceCellsNums);
 
+    // 边界标记：只有一个 incident cell 的 face 是表面 face。
     faceOnSurf.assign(faceEdgesOffset.size() - 1, false);
     for (uint32_t f = 0; f < faceOnSurf.size(); ++f) {
         const uint32_t incidentCells = faceCellsOffset[f + 1] - faceCellsOffset[f];
