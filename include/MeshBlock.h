@@ -51,6 +51,7 @@ public:
     void saveMeshFile(const std::string& meshFileName) const;
     void saveCellLabelsFile(const std::string& labelFileName) const;
     void buildFromHexes(std::vector<Vec3> verts, std::vector<Hex> hexes);
+    void buildFromHexes(std::vector<Vec3> verts, std::vector<Hex> hexes, std::vector<Vec3> centroids);
     void clear();
 
     MeshBlockStats stats() const;
@@ -68,6 +69,10 @@ public:
 
     // 局部六面体单元，每个 Hex 记录 8 个局部顶点编号。
     std::vector<Hex> cellVerts;
+
+    // 每个局部 cell 的体心坐标，顺序与 cellVerts 一致。
+    // 分块后 core cells 在前、ribbon cells 在后，因此这里也保持同样顺序。
+    std::vector<Vec3> cellCentroids;
 
     // 分块元数据。coreCellCount 之前的 cell 属于当前块，之后的是 ribbon。
     Index blockId = 0;

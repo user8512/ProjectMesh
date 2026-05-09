@@ -505,7 +505,16 @@ std::vector<MeshBlock> buildClusteredMeshBlocks(
         return {};
     }
 
-    const std::vector<uint32_t> labels = aabbTreePartitionHexes(verts, cells, params);
+    const std::vector<Vec3> centroids = computeCellCentroids(verts, cells);
+    std::vector<uint32_t> labels = aabbTreePartitionCentroids(centroids, params.clusterCount);
+    const std::vector<std::vector<uint32_t>> adjacency = buildCellFaceAdjacency(cells);
+    const uint32_t activeClusterCount = std::max<uint32_t>(
+        1,
+        std::min<uint32_t>(params.clusterCount, static_cast<uint32_t>(cells.size())));
+    labels = enforceConnectedLabels(std::move(labels), adjacency, activeClusterCount);
+    labels = refineBoundaryLabels(std::move(labels), adjacency, activeClusterCount, params);
+    labels = enforceConnectedLabels(std::move(labels), adjacency, activeClusterCount);
+
     uint32_t clusterCount = 0;
     for (uint32_t label : labels) {
         clusterCount = std::max(clusterCount, label + 1);
@@ -561,10 +570,12 @@ std::vector<MeshBlock> buildClusteredMeshBlocks(
         globalToLocalVert.reserve(orderedCells.size() * 8);
 
         std::vector<Vec3> localVerts;
+        std::vector<Vec3> localCellCentroids;
         std::vector<uint32_t> globalVertIds;
         std::vector<MeshBlock::Hex> localCells;
         std::vector<uint32_t> globalCellIds;
         localCells.reserve(orderedCells.size());
+        localCellCentroids.reserve(orderedCells.size());
         globalCellIds.reserve(orderedCells.size());
 
         auto localVertex = [&](uint32_t globalId) -> uint32_t {
@@ -585,11 +596,12 @@ std::vector<MeshBlock> buildClusteredMeshBlocks(
                 localHex[i] = localVertex(cells[globalCell][i]);
             }
             localCells.push_back(localHex);
+            localCellCentroids.push_back(centroids[globalCell]);
             globalCellIds.push_back(globalCell);
         }
 
         MeshBlock block;
-        block.buildFromHexes(std::move(localVerts), std::move(localCells));
+        block.buildFromHexes(std::move(localVerts), std::move(localCells), std::move(localCellCentroids));
         block.blockId = cluster;
         block.coreCellCount = static_cast<uint32_t>(coreCells[cluster].size());
         block.globalVertIds = std::move(globalVertIds);

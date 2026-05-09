@@ -143,6 +143,17 @@ bool hasDuplicateVerts(const MeshBlock::Hex& hex) {
     return std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end();
 }
 
+Vec3 computeLocalHexCentroid(const std::vector<Vec3>& verts, const MeshBlock::Hex& cell) {
+    Vec3 centroid = Vec3::Zero();
+    for (uint32_t v : cell) {
+        if (v >= verts.size()) {
+            throw std::runtime_error("Hexahedra vertex index out of range");
+        }
+        centroid += verts[v];
+    }
+    return centroid / 8.0;
+}
+
 // 根据 offset 生成每行元素个数数组，便于后续 GPU 或调试端直接读取。
 void fillNumsFromOffsets(const std::vector<uint32_t>& offsets,
                          std::vector<uint32_t>& nums) {
@@ -285,6 +296,7 @@ MeshBlock::MeshBlock(const std::string& meshFileName) {
 void MeshBlock::clear() {
     vertsPos.clear();
     cellVerts.clear();
+    cellCentroids.clear();
     blockId = 0;
     coreCellCount = 0;
     globalVertIds.clear();
@@ -406,9 +418,24 @@ void MeshBlock::saveCellLabelsFile(const std::string& labelFileName) const {
 }
 
 void MeshBlock::buildFromHexes(std::vector<Vec3> verts, std::vector<Hex> hexes) {
+    std::vector<Vec3> centroids;
+    centroids.reserve(hexes.size());
+    for (const Hex& cell : hexes) {
+        centroids.push_back(computeLocalHexCentroid(verts, cell));
+    }
+    buildFromHexes(std::move(verts), std::move(hexes), std::move(centroids));
+}
+
+void MeshBlock::buildFromHexes(std::vector<Vec3> verts,
+                               std::vector<Hex> hexes,
+                               std::vector<Vec3> centroids) {
     clear();
     vertsPos = std::move(verts);
     cellVerts = std::move(hexes);
+    if (centroids.size() != cellVerts.size()) {
+        throw std::runtime_error("Cell centroid count must match cell count");
+    }
+    cellCentroids = std::move(centroids);
     coreCellCount = static_cast<uint32_t>(cellVerts.size());
     globalVertIds.resize(vertsPos.size());
     for (uint32_t v = 0; v < globalVertIds.size(); ++v) {
