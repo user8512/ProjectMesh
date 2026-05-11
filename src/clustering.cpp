@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <array>
 #include <deque>
-#include <future>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -79,19 +78,13 @@ constexpr std::size_t CUDA_CENTROID_MIN_CELLS = 1000000;
 #endif
 
 // 六面体体心，用于 AABB 空间切分。
-MeshBlock buildMeshBlockFromLocalData(uint32_t cluster,
-                                      uint32_t coreCellCount,
-                                      std::vector<Vec3> localVerts,
-                                      std::vector<MeshBlock::Hex> localCells,
-                                      std::vector<Vec3> localCellCentroids,
-                                      std::vector<uint32_t> globalVertIds,
-                                      std::vector<uint32_t> globalCellIds) {
+MeshBlock buildMeshBlockFromRaw(RawMeshBlock raw) {
     MeshBlock block;
-    block.buildFromHexes(std::move(localVerts), std::move(localCells), std::move(localCellCentroids));
-    block.blockId = cluster;
-    block.coreCellCount = coreCellCount;
-    block.globalVertIds = std::move(globalVertIds);
-    block.globalCellIds = std::move(globalCellIds);
+    block.buildFromHexes(std::move(raw.verts), std::move(raw.cells), std::move(raw.cellCentroids));
+    block.blockId = raw.blockId;
+    block.coreCellCount = raw.coreCellCount;
+    block.globalVertIds = std::move(raw.globalVertIds);
+    block.globalCellIds = std::move(raw.globalCellIds);
     return block;
 }
 
@@ -542,7 +535,7 @@ std::vector<uint32_t> aabbTreePartitionHexes(
 // 每个 block 的 cell 顺序为：
 // 1. 当前 label 对应的 core cells。
 // 2. core 顶点 1-ring incident 到的非 core cells，作为 ribbon。
-std::vector<MeshBlock> buildClusteredMeshBlocks(
+std::vector<RawMeshBlock> buildClusteredRawMeshBlocks(
     const std::vector<Vec3>& verts,
     const std::vector<MeshBlock::Hex>& cells,
     const ClusteringParams& params) {
@@ -571,9 +564,8 @@ std::vector<MeshBlock> buildClusteredMeshBlocks(
     const std::vector<std::vector<uint32_t>> vertexCells =
         buildVertexCells(static_cast<uint32_t>(verts.size()), cells);
 
-    std::vector<MeshBlock> blocks;
+    std::vector<RawMeshBlock> blocks;
     blocks.reserve(clusterCount);
-    std::future<MeshBlock> pendingBlock;
 
     for (uint32_t cluster = 0; cluster < clusterCount; ++cluster) {
         if (coreCells[cluster].empty()) {
@@ -644,26 +636,30 @@ std::vector<MeshBlock> buildClusteredMeshBlocks(
             globalCellIds.push_back(globalCell);
         }
 
-        if (pendingBlock.valid()) {
-            blocks.push_back(pendingBlock.get());
-        }
-
-        pendingBlock = std::async(
-            std::launch::async,
-            buildMeshBlockFromLocalData,
-            cluster,
-            static_cast<uint32_t>(coreCells[cluster].size()),
-            std::move(localVerts),
-            std::move(localCells),
-            std::move(localCellCentroids),
-            std::move(globalVertIds),
-            std::move(globalCellIds));
+        RawMeshBlock raw;
+        raw.blockId = cluster;
+        raw.coreCellCount = static_cast<uint32_t>(coreCells[cluster].size());
+        raw.verts = std::move(localVerts);
+        raw.cells = std::move(localCells);
+        raw.cellCentroids = std::move(localCellCentroids);
+        raw.globalVertIds = std::move(globalVertIds);
+        raw.globalCellIds = std::move(globalCellIds);
+        blocks.push_back(std::move(raw));
     }
 
-    if (pendingBlock.valid()) {
-        blocks.push_back(pendingBlock.get());
-    }
+    return blocks;
+}
 
+std::vector<MeshBlock> buildClusteredMeshBlocks(
+    const std::vector<Vec3>& verts,
+    const std::vector<MeshBlock::Hex>& cells,
+    const ClusteringParams& params) {
+    std::vector<RawMeshBlock> rawBlocks = buildClusteredRawMeshBlocks(verts, cells, params);
+    std::vector<MeshBlock> blocks;
+    blocks.reserve(rawBlocks.size());
+    for (RawMeshBlock& raw : rawBlocks) {
+        blocks.push_back(buildMeshBlockFromRaw(std::move(raw)));
+    }
     return blocks;
 }
 

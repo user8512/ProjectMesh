@@ -16,6 +16,7 @@ struct MeshSubdivisionTiming {
     double mergeDedupMs = 0.0;
     double finalRawAssemblyMs = 0.0;
     uint32_t processedBlocks = 0;
+    uint32_t pipelineDepth = 0;
 };
 
 // Global mesh container. The primary representation is raw vertex coordinates

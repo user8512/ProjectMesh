@@ -388,6 +388,7 @@ void printSubdivisionTiming(const meshblock::MeshSubdivisionTiming& timing) {
     const meshblock::MeshBlockSubdivisionTiming& blocks = timing.blocks;
     std::cout << "  subdivide detail\n";
     std::cout << "    processed blocks:        " << timing.processedBlocks << '\n';
+    std::cout << "    pipeline depth:          " << timing.pipelineDepth << '\n';
     std::cout << "    build compute blocks:    " << timing.buildBlocksMs << " ms\n";
     std::cout << "    block total:             " << blocks.totalMs << " ms\n";
     std::cout << "    block host prepare:      " << blocks.hostPrepareMs << " ms\n";

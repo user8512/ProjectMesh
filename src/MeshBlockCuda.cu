@@ -103,7 +103,7 @@ std::vector<Vec3> computeHexCentroidsCuda(
             deviceCentroids,
             static_cast<uint32_t>(cells.size()));
         checkCuda(cudaGetLastError(), "computeHexCentroidsKernel launch");
-        checkCuda(cudaDeviceSynchronize(), "computeHexCentroidsKernel sync");
+        checkCuda(cudaStreamSynchronize(0), "computeHexCentroidsKernel sync");
 
         std::vector<CudaVec3> hostCentroids(cells.size());
         checkCuda(cudaMemcpy(

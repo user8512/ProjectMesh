@@ -705,7 +705,7 @@ MeshBlockSubdivisionResult catmullClarkSubdivideCudaRaw(const MeshBlock& block,
             faceCount,
             cellCount);
         checkCuda(cudaGetLastError(), "assembleVerticesKernel launch");
-        checkCuda(cudaDeviceSynchronize(), "CUDA subdivision point sync");
+        checkCuda(cudaStreamSynchronize(0), "CUDA subdivision point sync");
         const auto pointEnd = std::chrono::steady_clock::now();
         localTiming.pointComputeMs = elapsedMs(pointBegin, pointEnd);
 
@@ -723,7 +723,7 @@ MeshBlockSubdivisionResult catmullClarkSubdivideCudaRaw(const MeshBlock& block,
             faceCount,
             cellCount);
         checkCuda(cudaGetLastError(), "buildChildCellsKernel launch");
-        checkCuda(cudaDeviceSynchronize(), "CUDA subdivision topology sync");
+        checkCuda(cudaStreamSynchronize(0), "CUDA subdivision topology sync");
         const auto topologyEnd = std::chrono::steady_clock::now();
         localTiming.childTopologyMs = elapsedMs(topologyBegin, topologyEnd);
 

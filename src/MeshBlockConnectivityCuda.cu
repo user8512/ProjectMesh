@@ -611,7 +611,7 @@ void buildConnectivityCuda(MeshBlock& block) {
             thrust::raw_pointer_cast(vertOnSurf.data()),
             vertexCount);
         checkCuda(cudaGetLastError(), "vertSurfKernel launch");
-        checkCuda(cudaDeviceSynchronize(), "buildConnectivityCuda sync");
+        checkCuda(cudaStreamSynchronize(0), "buildConnectivityCuda sync");
 
         thrust::host_vector<CudaEdge> hostEdges = edges;
         block.edgeVerts.resize(hostEdges.size());
