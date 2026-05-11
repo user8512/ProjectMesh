@@ -18,8 +18,10 @@ public:
     explicit Mesh(const std::string& meshFileName, const ClusteringParams& params = {});
 
     void loadMeshFile(const std::string& meshFileName, const ClusteringParams& params = {});
+    void saveMeshFile(const std::string& meshFileName) const;
     void saveBlocks(const std::string& outputDirectory,
                     const std::string& prefix = "block") const;
+    Mesh catmullClarkSubdivideCpu() const;
     void clear();
     void printSummary() const;
 

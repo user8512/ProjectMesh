@@ -34,6 +34,8 @@ endif()
 add_library(meshblock
     src/MeshBlock.cpp
     include/MeshBlock.h
+    src/MeshBlockSubdivision.cpp
+    include/MeshBlockSubdivision.h
     src/Mesh.cpp
     include/Mesh.h
     src/clustering.cpp

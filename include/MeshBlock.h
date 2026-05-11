@@ -52,6 +52,7 @@ public:
     void saveCellLabelsFile(const std::string& labelFileName) const;
     void buildFromHexes(std::vector<Vec3> verts, std::vector<Hex> hexes);
     void buildFromHexes(std::vector<Vec3> verts, std::vector<Hex> hexes, std::vector<Vec3> centroids);
+    MeshBlock catmullClarkSubdivideCpu() const;
     void clear();
 
     MeshBlockStats stats() const;

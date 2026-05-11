@@ -1,3 +1,4 @@
+#include "Mesh.h"
 #include "MeshBlock.h"
 #include "clustering.h"
 
@@ -282,6 +283,19 @@ std::string blockBaseName(const std::string& prefix, std::size_t blockId) {
     return out.str();
 }
 
+bool hasFlag(int argc, char** argv, const std::string& flag) {
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i] == flag) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool isFlagArgument(const char* arg) {
+    return arg != nullptr && arg[0] == '-';
+}
+
 void saveBlocks(const std::vector<meshblock::MeshBlock>& blocks,
                 const std::string& outputDirectory,
                 const std::string& prefix = "block") {
@@ -364,12 +378,13 @@ int main(int argc, char** argv) {
 
     try {
         meshblock::ClusteringParams params;
-        if (argc > 4) {
+        if (argc > 4 && !isFlagArgument(argv[4])) {
             params.clusterCount = static_cast<uint32_t>(std::stoul(argv[4]));
         }
-        if (argc > 5) {
+        if (argc > 5 && !isFlagArgument(argv[5])) {
             params.enableBoundaryRefinement = std::stoi(argv[5]) != 0;
         }
+        const bool writeSubdividedMesh = hasFlag(argc, argv, "--subdivide");
 
         std::vector<meshblock::Vec3> verts;
         std::vector<meshblock::MeshBlock::Hex> cells;
@@ -428,6 +443,17 @@ int main(int argc, char** argv) {
         }
 
         std::cout << "  validation: " << (ok ? "PASS" : "FAIL") << '\n';
+
+        if (writeSubdividedMesh) {
+            const auto subdivBegin = std::chrono::steady_clock::now();
+            meshblock::Mesh mesh(meshPath, params);
+            meshblock::Mesh subdivided = mesh.catmullClarkSubdivideCpu();
+            clearPathIfExists("after_subdiv.mesh");
+            subdivided.saveMeshFile("after_subdiv.mesh");
+            const auto subdivEnd = std::chrono::steady_clock::now();
+            std::cout << "  wrote subdivided mesh: after_subdiv.mesh\n";
+            std::cout << "  subdivide mesh:   " << elapsedMs(subdivBegin, subdivEnd) << " ms\n";
+        }
         return ok ? 0 : 2;
     } catch (const std::exception& e) {
         std::cerr << "error: " << e.what() << '\n';

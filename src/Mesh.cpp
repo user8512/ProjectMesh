@@ -1,10 +1,16 @@
 #include "Mesh.h"
+#include "MeshBlockSubdivision.h"
 
+#include <algorithm>
+#include <array>
 #include <cerrno>
 #include <iomanip>
+#include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 
 #ifdef _WIN32
 #include <direct.h>
@@ -67,6 +73,106 @@ std::string blockBaseName(const std::string& prefix, std::size_t blockId) {
     return out.str();
 }
 
+struct SubdivisionVertexKey {
+    uint8_t type = 0;
+    uint8_t count = 0;
+    std::array<uint32_t, 4> ids{};
+
+    bool operator==(const SubdivisionVertexKey& other) const {
+        return type == other.type && count == other.count && ids == other.ids;
+    }
+};
+
+struct SubdivisionVertexKeyHash {
+    std::size_t operator()(const SubdivisionVertexKey& key) const {
+        std::size_t h = 1469598103934665603ull;
+        h ^= key.type;
+        h *= 1099511628211ull;
+        h ^= key.count;
+        h *= 1099511628211ull;
+        for (uint32_t id : key.ids) {
+            h ^= std::size_t(id);
+            h *= 1099511628211ull;
+        }
+        return h;
+    }
+};
+
+uint32_t globalVertexId(const MeshBlock& block, uint32_t localVertex) {
+    return localVertex < block.globalVertIds.size() ? block.globalVertIds[localVertex] : localVertex;
+}
+
+uint32_t globalCellId(const MeshBlock& block, uint32_t localCell) {
+    return localCell < block.globalCellIds.size() ? block.globalCellIds[localCell] : localCell;
+}
+
+SubdivisionVertexKey makeVertexKey(uint8_t type, std::initializer_list<uint32_t> ids) {
+    SubdivisionVertexKey key;
+    key.type = type;
+    key.count = static_cast<uint8_t>(ids.size());
+    std::copy(ids.begin(), ids.end(), key.ids.begin());
+    std::sort(key.ids.begin(), key.ids.begin() + key.count);
+    return key;
+}
+
+SubdivisionVertexKey makeFacePointKey(const MeshBlock& block, uint32_t face) {
+    if (block.faceEdgesOffset.empty() ||
+        face + 1 >= block.faceEdgesOffset.size() ||
+        block.faceEdgesOffset[face + 1] - block.faceEdgesOffset[face] != 4) {
+        throw std::runtime_error("Subdivision merge requires quad faces");
+    }
+
+    SubdivisionVertexKey key;
+    key.type = 2;
+    key.count = 4;
+    for (uint32_t p = block.faceEdgesOffset[face]; p < block.faceEdgesOffset[face + 1]; ++p) {
+        const MeshBlock::EncodedIndex encodedEdge = block.faceEdges[p];
+        const uint32_t edge = MeshBlock::decodeIndex(encodedEdge);
+        const uint32_t localVertex = encodedEdge >= 0
+            ? block.edgeVerts[edge][0]
+            : block.edgeVerts[edge][1];
+        key.ids[p - block.faceEdgesOffset[face]] = globalVertexId(block, localVertex);
+    }
+    std::sort(key.ids.begin(), key.ids.end());
+    return key;
+}
+
+SubdivisionVertexKey makeSubdivisionVertexKey(const MeshBlock& parentBlock,
+                                              uint32_t subdividedLocalVertex) {
+    const uint32_t vertexCount = static_cast<uint32_t>(parentBlock.vertsPos.size());
+    const uint32_t edgeCount = static_cast<uint32_t>(parentBlock.edgeVerts.size());
+    const uint32_t faceCount = static_cast<uint32_t>(
+        parentBlock.faceEdgesOffset.empty() ? 0 : parentBlock.faceEdgesOffset.size() - 1);
+    const uint32_t edgePointOffset = vertexCount;
+    const uint32_t facePointOffset = edgePointOffset + edgeCount;
+    const uint32_t cellPointOffset = facePointOffset + faceCount;
+
+    if (subdividedLocalVertex < edgePointOffset) {
+        return makeVertexKey(0, {globalVertexId(parentBlock, subdividedLocalVertex)});
+    }
+    if (subdividedLocalVertex < facePointOffset) {
+        const uint32_t edge = subdividedLocalVertex - edgePointOffset;
+        return makeVertexKey(1, {
+            globalVertexId(parentBlock, parentBlock.edgeVerts[edge][0]),
+            globalVertexId(parentBlock, parentBlock.edgeVerts[edge][1])
+        });
+    }
+    if (subdividedLocalVertex < cellPointOffset) {
+        return makeFacePointKey(parentBlock, subdividedLocalVertex - facePointOffset);
+    }
+    return makeVertexKey(3, {globalCellId(parentBlock, subdividedLocalVertex - cellPointOffset)});
+}
+
+uint32_t subdividedGlobalCellId(const MeshBlock& parentBlock,
+                                uint32_t parentLocalCell,
+                                uint32_t child) {
+    const uint64_t id = uint64_t(globalCellId(parentBlock, parentLocalCell)) * 8 + child;
+    if (id > std::numeric_limits<uint32_t>::max()) {
+        throw std::runtime_error("Subdivided global cell id exceeds uint32_t");
+    }
+    return static_cast<uint32_t>(id);
+}
+
 } // namespace
 
 Mesh::Mesh(const std::string& meshFileName, const ClusteringParams& params) {
@@ -86,6 +192,10 @@ void Mesh::loadMeshFile(const std::string& meshFileName, const ClusteringParams&
     blocks = buildClusteredMeshBlocks(source.vertsPos, source.cellVerts, params);
 }
 
+void Mesh::saveMeshFile(const std::string& meshFileName) const {
+    source.saveMeshFile(meshFileName);
+}
+
 void Mesh::saveBlocks(const std::string& outputDirectory,
                       const std::string& prefix) const {
     makeDirectories(outputDirectory);
@@ -96,6 +206,63 @@ void Mesh::saveBlocks(const std::string& outputDirectory,
         blocks[i].saveMeshFile(joinPath(outputDirectory, base + ".mesh"));
         blocks[i].saveCellLabelsFile(joinPath(outputDirectory, base + "_labels.txt"));
     }
+}
+
+Mesh Mesh::catmullClarkSubdivideCpu() const {
+    const std::vector<MeshBlock>* inputBlocks = &blocks;
+    std::vector<MeshBlock> fallbackBlocks;
+    if (inputBlocks->empty() && !source.cellVerts.empty()) {
+        fallbackBlocks.push_back(source);
+        inputBlocks = &fallbackBlocks;
+    }
+
+    std::unordered_map<SubdivisionVertexKey, uint32_t, SubdivisionVertexKeyHash> globalVertexMap;
+    std::vector<Vec3> mergedVerts;
+    std::vector<MeshBlock::Hex> mergedCells;
+    std::vector<uint32_t> mergedGlobalCellIds;
+
+    for (const MeshBlock& block : *inputBlocks) {
+        if (block.cellVerts.empty()) {
+            continue;
+        }
+
+        const MeshBlock subdivided = block.catmullClarkSubdivideCpu();
+        const uint32_t coreChildCells = static_cast<uint32_t>(
+            std::min<std::size_t>(std::size_t(block.coreCellCount) * 8, subdivided.cellVerts.size()));
+        std::vector<uint32_t> localToMerged(subdivided.vertsPos.size(), std::numeric_limits<uint32_t>::max());
+
+        for (uint32_t childCell = 0; childCell < coreChildCells; ++childCell) {
+            MeshBlock::Hex mergedHex{};
+            const MeshBlock::Hex& localHex = subdivided.cellVerts[childCell];
+            for (uint32_t i = 0; i < 8; ++i) {
+                const uint32_t localVertex = localHex[i];
+                uint32_t mergedVertex = localToMerged[localVertex];
+                if (mergedVertex == std::numeric_limits<uint32_t>::max()) {
+                    const SubdivisionVertexKey key = makeSubdivisionVertexKey(block, localVertex);
+                    auto it = globalVertexMap.find(key);
+                    if (it == globalVertexMap.end()) {
+                        mergedVertex = static_cast<uint32_t>(mergedVerts.size());
+                        globalVertexMap.emplace(key, mergedVertex);
+                        mergedVerts.push_back(subdivided.vertsPos[localVertex]);
+                    } else {
+                        mergedVertex = it->second;
+                        mergedVerts[mergedVertex] = subdivided.vertsPos[localVertex];
+                    }
+                    localToMerged[localVertex] = mergedVertex;
+                }
+                mergedHex[i] = mergedVertex;
+            }
+
+            mergedCells.push_back(mergedHex);
+            mergedGlobalCellIds.push_back(subdividedGlobalCellId(block, childCell / 8, childCell % 8));
+        }
+    }
+
+    Mesh result;
+    result.source.buildFromHexes(std::move(mergedVerts), std::move(mergedCells));
+    result.source.globalCellIds = std::move(mergedGlobalCellIds);
+    result.source.coreCellCount = static_cast<uint32_t>(result.source.cellVerts.size());
+    return result;
 }
 
 void Mesh::printSummary() const {
