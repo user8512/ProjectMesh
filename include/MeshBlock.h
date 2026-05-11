@@ -53,6 +53,7 @@ public:
     void buildFromHexes(std::vector<Vec3> verts, std::vector<Hex> hexes);
     void buildFromHexes(std::vector<Vec3> verts, std::vector<Hex> hexes, std::vector<Vec3> centroids);
     MeshBlock catmullClarkSubdivideCpu() const;
+    MeshBlock catmullClarkSubdivideGpu() const;
     void clear();
 
     MeshBlockStats stats() const;

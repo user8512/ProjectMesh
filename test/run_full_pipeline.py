@@ -1,0 +1,203 @@
+import argparse
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+
+def run_command(cmd, cwd, capture=False):
+    print("[run]", " ".join(str(x) for x in cmd))
+    if capture:
+        result = subprocess.run(
+            cmd,
+            cwd=cwd,
+            check=True,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        print(result.stdout, end="")
+        return result.stdout
+
+    subprocess.run(cmd, cwd=cwd, check=True)
+    return ""
+
+
+def configure_command(root, build_dir, device):
+    cmd = ["cmake", "-S", ".", "-B", str(build_dir)]
+    if device == "gpu":
+        cmd += [
+            "-DPROJECTMESH_ENABLE_CUDA=ON",
+            "-DCUDAToolkit_ROOT=D:/CUDA",
+            "-DCMAKE_CUDA_ARCHITECTURES=86",
+        ]
+        if (Path("D:/CUDA")).exists():
+            cmd += ["-T", "cuda=D:\\CUDA"]
+    else:
+        cmd += ["-DPROJECTMESH_ENABLE_CUDA=OFF"]
+    return cmd
+
+
+def executable_path(build_dir, config):
+    candidates = [
+        build_dir / config / "meshblock_test.exe",
+        build_dir / "meshblock_test.exe",
+        build_dir / "Debug" / "meshblock_test.exe",
+        build_dir / "Release" / "meshblock_test.exe",
+    ]
+    for path in candidates:
+        if path.exists():
+            return path
+    return candidates[0]
+
+
+def clean_path(path):
+    if path.is_dir():
+        shutil.rmtree(path)
+    elif path.exists():
+        path.unlink()
+
+
+def parse_timing(output):
+    timings = {}
+    for line in output.splitlines():
+        stripped = line.strip()
+        if ":" not in stripped or " ms" not in stripped:
+            continue
+        key, value = stripped.split(":", 1)
+        value = value.strip().split()[0]
+        try:
+            timings[key] = float(value)
+        except ValueError:
+            pass
+    return timings
+
+
+def parse_blocks(output):
+    blocks = []
+    for line in output.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("block "):
+            continue
+        parts = stripped.replace(",", "").split()
+        if len(parts) < 2 or not parts[1].rstrip(":").isdigit():
+            continue
+        block = {"id": int(parts[1].rstrip(":"))}
+        for part in parts[2:]:
+            if "=" not in part:
+                continue
+            key, value = part.split("=", 1)
+            if key == "validation":
+                block[key] = value
+            else:
+                block[key] = int(value)
+        blocks.append(block)
+    return blocks
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Run mesh read, clustering, TCSR/TCSC build, and optional CC subdivision."
+    )
+    parser.add_argument("mesh", help="Input .mesh path, e.g. input/rockerarm_subdiv_2.mesh")
+    parser.add_argument("-k", "--clusters", type=int, default=4, help="Number of clustering blocks.")
+    parser.add_argument(
+        "--device",
+        choices=["cpu", "gpu"],
+        default="cpu",
+        help="Build/run backend. GPU currently enables CUDA kernels where available; CC subdivision is CPU.",
+    )
+    parser.add_argument(
+        "--write-subdiv",
+        action="store_true",
+        help="Write the subdivided global mesh under output/.",
+    )
+    parser.add_argument(
+        "--profile-subdiv",
+        action="store_true",
+        help="Run CC subdivision and print split timing without requiring a subdivided mesh output file.",
+    )
+    parser.add_argument(
+        "--no-subdiv-output",
+        action="store_true",
+        help="Run subdivision timing but skip writing after_subdiv.mesh.",
+    )
+    parser.add_argument("--build-dir", default=None, help="Override CMake build directory.")
+    parser.add_argument("--config", default="Release", help="CMake config for multi-config generators.")
+    parser.add_argument("--skip-build", action="store_true", help="Skip CMake configure/build.")
+    parser.add_argument("--keep-output", action="store_true", help="Do not remove previous output files first.")
+    args = parser.parse_args()
+
+    root = Path(__file__).resolve().parents[1]
+    input_path = Path(args.mesh)
+    input_stem = input_path.stem
+    output_root = root / "output" / input_stem
+    blocks_dir = output_root / "blocks"
+    output_mesh = output_root / "source.mesh"
+    subdiv_mesh = output_root / "after_subdiv.mesh"
+    log_path = output_root / "pipeline.log"
+    summary_path = output_root / "summary.json"
+
+    build_dir = root / (args.build_dir or ("build_cuda" if args.device == "gpu" else "build_cpu"))
+
+    output_root.mkdir(parents=True, exist_ok=True)
+    if not args.keep_output:
+        clean_path(output_mesh)
+        clean_path(blocks_dir)
+        clean_path(subdiv_mesh)
+        clean_path(log_path)
+        clean_path(summary_path)
+
+    if not args.skip_build:
+        run_command(configure_command(root, build_dir, args.device), cwd=root)
+        run_command(["cmake", "--build", str(build_dir), "--config", args.config], cwd=root)
+
+    exe = executable_path(build_dir, args.config)
+    if not exe.exists():
+        raise SystemExit(f"meshblock_test executable not found: {exe}")
+
+    cmd = [
+        str(exe),
+        str(input_path),
+        str(output_mesh),
+        str(blocks_dir),
+        str(args.clusters),
+    ]
+    if args.write_subdiv or args.profile_subdiv:
+        if args.profile_subdiv:
+            cmd += ["--profile-subdivide"]
+        if args.no_subdiv_output:
+            cmd += ["--no-subdivide-output"]
+        if args.write_subdiv:
+            cmd += ["--subdivide"]
+        cmd += [
+            "--subdivide-output",
+            str(subdiv_mesh),
+            "--subdivide-device",
+            args.device,
+        ]
+
+    output = run_command(cmd, cwd=root, capture=True)
+    log_path.write_text(output, encoding="utf-8")
+
+    summary = {
+        "input": str(input_path),
+        "device": args.device,
+        "note": "GPU mode enables existing CUDA kernels and uses CUDA MeshBlock subdivision when subdivision profiling/output is requested.",
+        "clusters": args.clusters,
+        "output_mesh": str(output_mesh),
+        "blocks_dir": str(blocks_dir),
+        "subdivided_mesh": str(subdiv_mesh) if args.write_subdiv and not args.no_subdiv_output else None,
+        "timing_ms": parse_timing(output),
+        "blocks": parse_blocks(output),
+        "log": str(log_path),
+    }
+    summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+    print("[summary]", summary_path)
+    if args.write_subdiv:
+        print("[subdivided]", subdiv_mesh)
+
+
+if __name__ == "__main__":
+    main()

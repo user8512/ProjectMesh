@@ -1,13 +1,23 @@
 #include "MeshBlockSubdivision.h"
 
+#ifdef PROJECTMESH_ENABLE_CUDA
+#include "MeshBlockSubdivisionCuda.cuh"
+#endif
+
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <limits>
 #include <stdexcept>
 #include <unordered_map>
 
 namespace meshblock {
 namespace {
+
+double elapsedMs(std::chrono::steady_clock::time_point begin,
+                 std::chrono::steady_clock::time_point end) {
+    return std::chrono::duration<double, std::milli>(end - begin).count();
+}
 
 struct EdgeKey {
     uint32_t v0 = 0;
@@ -81,8 +91,14 @@ Vec3 averagePoints(const std::vector<Vec3>& points,
 
 } // namespace
 
-MeshBlock catmullClarkSubdivideCpu(const MeshBlock& block) {
+MeshBlock catmullClarkSubdivideCpu(const MeshBlock& block, MeshBlockSubdivisionTiming* timing) {
+    MeshBlockSubdivisionTiming localTiming;
+    const auto totalBegin = std::chrono::steady_clock::now();
+
     if (block.vertsPos.empty() || block.cellVerts.empty()) {
+        if (timing != nullptr) {
+            *timing = localTiming;
+        }
         return {};
     }
     if (block.cellCentroids.size() != block.cellVerts.size()) {
@@ -94,6 +110,8 @@ MeshBlock catmullClarkSubdivideCpu(const MeshBlock& block) {
     const uint32_t faceCount =
         static_cast<uint32_t>(block.faceEdgesOffset.empty() ? 0 : block.faceEdgesOffset.size() - 1);
     const uint32_t cellCount = static_cast<uint32_t>(block.cellVerts.size());
+
+    const auto pointBegin = std::chrono::steady_clock::now();
 
     std::vector<Vec3> edgeCenters(edgeCount, Vec3::Zero());
     for (uint32_t e = 0; e < edgeCount; ++e) {
@@ -239,7 +257,10 @@ MeshBlock catmullClarkSubdivideCpu(const MeshBlock& block) {
     newVerts.insert(newVerts.end(), edgePoints.begin(), edgePoints.end());
     newVerts.insert(newVerts.end(), facePoints.begin(), facePoints.end());
     newVerts.insert(newVerts.end(), cellPoints.begin(), cellPoints.end());
+    const auto pointEnd = std::chrono::steady_clock::now();
+    localTiming.pointComputeMs = elapsedMs(pointBegin, pointEnd);
 
+    const auto topologyBegin = std::chrono::steady_clock::now();
     std::unordered_map<EdgeKey, uint32_t, EdgeKeyHash> edgeLookup;
     edgeLookup.reserve(edgeCount);
     for (uint32_t e = 0; e < edgeCount; ++e) {
@@ -292,13 +313,19 @@ MeshBlock catmullClarkSubdivideCpu(const MeshBlock& block) {
             }
         }
     }
+    const auto topologyEnd = std::chrono::steady_clock::now();
+    localTiming.childTopologyMs = elapsedMs(topologyBegin, topologyEnd);
 
     MeshBlock subdivided;
+    const auto buildBegin = std::chrono::steady_clock::now();
     subdivided.buildFromHexes(std::move(newVerts), std::move(newCells));
+    const auto buildEnd = std::chrono::steady_clock::now();
+    localTiming.buildTcsrTcscMs = elapsedMs(buildBegin, buildEnd);
     subdivided.blockId = block.blockId;
     subdivided.coreCellCount = static_cast<uint32_t>(
         std::min<std::size_t>(std::size_t(block.coreCellCount) * 8, subdivided.cellVerts.size()));
 
+    const auto globalIdsBegin = std::chrono::steady_clock::now();
     subdivided.globalCellIds.resize(subdivided.cellVerts.size());
     for (uint32_t c = 0; c < cellCount; ++c) {
         const uint32_t parentGlobal = c < block.globalCellIds.size() ? block.globalCellIds[c] : c;
@@ -311,12 +338,38 @@ MeshBlock catmullClarkSubdivideCpu(const MeshBlock& block) {
                     : static_cast<uint32_t>(out);
         }
     }
+    const auto globalIdsEnd = std::chrono::steady_clock::now();
+    localTiming.globalIdsMs = elapsedMs(globalIdsBegin, globalIdsEnd);
+    localTiming.totalMs = elapsedMs(totalBegin, std::chrono::steady_clock::now());
+    if (timing != nullptr) {
+        *timing = localTiming;
+    }
 
     return subdivided;
 }
 
+MeshBlock catmullClarkSubdivideCpu(const MeshBlock& block) {
+    return catmullClarkSubdivideCpu(block, nullptr);
+}
+
 MeshBlock MeshBlock::catmullClarkSubdivideCpu() const {
     return meshblock::catmullClarkSubdivideCpu(*this);
+}
+
+MeshBlock catmullClarkSubdivideGpu(const MeshBlock& block, MeshBlockSubdivisionTiming* timing) {
+#ifdef PROJECTMESH_ENABLE_CUDA
+    return catmullClarkSubdivideCuda(block, timing);
+#else
+    return catmullClarkSubdivideCpu(block, timing);
+#endif
+}
+
+MeshBlock catmullClarkSubdivideGpu(const MeshBlock& block) {
+    return catmullClarkSubdivideGpu(block, nullptr);
+}
+
+MeshBlock MeshBlock::catmullClarkSubdivideGpu() const {
+    return meshblock::catmullClarkSubdivideGpu(*this);
 }
 
 } // namespace meshblock

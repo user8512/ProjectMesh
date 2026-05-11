@@ -47,6 +47,10 @@ if(PROJECTMESH_ENABLE_CUDA)
         PRIVATE
             src/MeshBlockCuda.cu
             include/MeshBlockCuda.cuh
+            src/MeshBlockConnectivityCuda.cu
+            include/MeshBlockConnectivityCuda.cuh
+            src/MeshBlockSubdivisionCuda.cu
+            include/MeshBlockSubdivisionCuda.cuh
     )
     target_compile_definitions(meshblock
         PUBLIC

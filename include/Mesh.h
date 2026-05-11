@@ -1,12 +1,21 @@
 #pragma once
 
 #include "MeshBlock.h"
+#include "MeshBlockSubdivision.h"
 #include "clustering.h"
 
 #include <string>
 #include <vector>
 
 namespace meshblock {
+
+struct MeshSubdivisionTiming {
+    double totalMs = 0.0;
+    MeshBlockSubdivisionTiming blocks;
+    double mergeDedupMs = 0.0;
+    double finalBuildTcsrTcscMs = 0.0;
+    uint32_t processedBlocks = 0;
+};
 
 // Mesh 是整个输入网格的轻量容器。
 //
@@ -16,12 +25,16 @@ class Mesh {
 public:
     Mesh() = default;
     explicit Mesh(const std::string& meshFileName, const ClusteringParams& params = {});
+    Mesh(MeshBlock sourceBlock, std::vector<MeshBlock> meshBlocks);
 
     void loadMeshFile(const std::string& meshFileName, const ClusteringParams& params = {});
     void saveMeshFile(const std::string& meshFileName) const;
     void saveBlocks(const std::string& outputDirectory,
                     const std::string& prefix = "block") const;
     Mesh catmullClarkSubdivideCpu() const;
+    Mesh catmullClarkSubdivideGpu() const;
+    Mesh catmullClarkSubdivideCpu(MeshSubdivisionTiming* timing) const;
+    Mesh catmullClarkSubdivideGpu(MeshSubdivisionTiming* timing) const;
     void clear();
     void printSummary() const;
 
@@ -34,6 +47,8 @@ private:
 
     // 分块后的局部 MeshBlock。每个 block 自带 core/ribbon 信息。
     std::vector<MeshBlock> blocks;
+
+    Mesh catmullClarkSubdivideImpl(bool useGpu, MeshSubdivisionTiming* timing) const;
 };
 
 } // namespace meshblock

@@ -4,10 +4,12 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <iomanip>
 #include <initializer_list>
 #include <iostream>
 #include <limits>
+#include <utility>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -21,6 +23,11 @@
 
 namespace meshblock {
 namespace {
+
+double elapsedMs(std::chrono::steady_clock::time_point begin,
+                 std::chrono::steady_clock::time_point end) {
+    return std::chrono::duration<double, std::milli>(end - begin).count();
+}
 
 // 轻量目录创建工具，避免在旧 MinGW 环境中依赖 std::filesystem。
 void makeDirectory(const std::string& path) {
@@ -179,6 +186,10 @@ Mesh::Mesh(const std::string& meshFileName, const ClusteringParams& params) {
     loadMeshFile(meshFileName, params);
 }
 
+Mesh::Mesh(MeshBlock sourceBlock, std::vector<MeshBlock> meshBlocks)
+    : source(std::move(sourceBlock)),
+      blocks(std::move(meshBlocks)) {}
+
 void Mesh::clear() {
     source.clear();
     blocks.clear();
@@ -208,7 +219,10 @@ void Mesh::saveBlocks(const std::string& outputDirectory,
     }
 }
 
-Mesh Mesh::catmullClarkSubdivideCpu() const {
+Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu, MeshSubdivisionTiming* timing) const {
+    MeshSubdivisionTiming localTiming;
+    const auto totalBegin = std::chrono::steady_clock::now();
+
     const std::vector<MeshBlock>* inputBlocks = &blocks;
     std::vector<MeshBlock> fallbackBlocks;
     if (inputBlocks->empty() && !source.cellVerts.empty()) {
@@ -226,7 +240,14 @@ Mesh Mesh::catmullClarkSubdivideCpu() const {
             continue;
         }
 
-        const MeshBlock subdivided = block.catmullClarkSubdivideCpu();
+        MeshBlockSubdivisionTiming blockTiming;
+        const MeshBlock subdivided = useGpu
+            ? meshblock::catmullClarkSubdivideGpu(block, &blockTiming)
+            : meshblock::catmullClarkSubdivideCpu(block, &blockTiming);
+        localTiming.blocks.add(blockTiming);
+        ++localTiming.processedBlocks;
+
+        const auto mergeBegin = std::chrono::steady_clock::now();
         const uint32_t coreChildCells = static_cast<uint32_t>(
             std::min<std::size_t>(std::size_t(block.coreCellCount) * 8, subdivided.cellVerts.size()));
         std::vector<uint32_t> localToMerged(subdivided.vertsPos.size(), std::numeric_limits<uint32_t>::max());
@@ -256,13 +277,38 @@ Mesh Mesh::catmullClarkSubdivideCpu() const {
             mergedCells.push_back(mergedHex);
             mergedGlobalCellIds.push_back(subdividedGlobalCellId(block, childCell / 8, childCell % 8));
         }
+        const auto mergeEnd = std::chrono::steady_clock::now();
+        localTiming.mergeDedupMs += elapsedMs(mergeBegin, mergeEnd);
     }
 
     Mesh result;
+    const auto finalBuildBegin = std::chrono::steady_clock::now();
     result.source.buildFromHexes(std::move(mergedVerts), std::move(mergedCells));
+    const auto finalBuildEnd = std::chrono::steady_clock::now();
+    localTiming.finalBuildTcsrTcscMs = elapsedMs(finalBuildBegin, finalBuildEnd);
     result.source.globalCellIds = std::move(mergedGlobalCellIds);
     result.source.coreCellCount = static_cast<uint32_t>(result.source.cellVerts.size());
+    localTiming.totalMs = elapsedMs(totalBegin, std::chrono::steady_clock::now());
+    if (timing != nullptr) {
+        *timing = localTiming;
+    }
     return result;
+}
+
+Mesh Mesh::catmullClarkSubdivideCpu() const {
+    return catmullClarkSubdivideImpl(false, nullptr);
+}
+
+Mesh Mesh::catmullClarkSubdivideGpu() const {
+    return catmullClarkSubdivideImpl(true, nullptr);
+}
+
+Mesh Mesh::catmullClarkSubdivideCpu(MeshSubdivisionTiming* timing) const {
+    return catmullClarkSubdivideImpl(false, timing);
+}
+
+Mesh Mesh::catmullClarkSubdivideGpu(MeshSubdivisionTiming* timing) const {
+    return catmullClarkSubdivideImpl(true, timing);
 }
 
 void Mesh::printSummary() const {

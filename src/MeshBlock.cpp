@@ -2,6 +2,7 @@
 #include "configure.h"
 
 #ifdef PROJECTMESH_ENABLE_CUDA
+#include "MeshBlockConnectivityCuda.cuh"
 #include "MeshBlockCuda.cuh"
 #endif
 
@@ -85,6 +86,8 @@ struct FaceEdgeRef {
 
 #ifdef PROJECTMESH_ENABLE_CUDA
 constexpr std::size_t CUDA_CENTROID_MIN_CELLS = 1000000;
+constexpr std::size_t CUDA_CONNECTIVITY_MIN_CELLS = 100000;
+constexpr std::size_t CUDA_CONNECTIVITY_MAX_CELLS = 5000000;
 #endif
 
 // TCSRView/TCSRStorage 用于把 top-down 关系转置成 bottom-up 关系。
@@ -463,7 +466,15 @@ void MeshBlock::buildFromHexes(std::vector<Vec3> verts,
         globalCellIds[c] = c;
     }
 
-    buildConnectivityCpuHash();
+#ifdef PROJECTMESH_ENABLE_CUDA
+    if (cellVerts.size() >= CUDA_CONNECTIVITY_MIN_CELLS &&
+        cellVerts.size() <= CUDA_CONNECTIVITY_MAX_CELLS) {
+        buildConnectivityCuda(*this);
+    } else
+#endif
+    {
+        buildConnectivityCpuHash();
+    }
 }
 
 void MeshBlock::buildConnectivityCpuHash() {

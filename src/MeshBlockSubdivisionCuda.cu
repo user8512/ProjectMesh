@@ -1,0 +1,833 @@
+#include "MeshBlockSubdivisionCuda.cuh"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace meshblock {
+namespace {
+
+double elapsedMs(std::chrono::steady_clock::time_point begin,
+                 std::chrono::steady_clock::time_point end) {
+    return std::chrono::duration<double, std::milli>(end - begin).count();
+}
+
+struct CudaVec3 {
+    double x;
+    double y;
+    double z;
+};
+
+struct CudaHex {
+    uint32_t v[8];
+};
+
+struct CudaEdge {
+    uint32_t v[2];
+};
+
+void checkCuda(cudaError_t result, const char* operation) {
+    if (result != cudaSuccess) {
+        throw std::runtime_error(
+            std::string(operation) + " failed: " + cudaGetErrorString(result));
+    }
+}
+
+template <typename T>
+T* copyToDevice(const std::vector<T>& host, const char* name) {
+    if (host.empty()) {
+        return nullptr;
+    }
+
+    T* device = nullptr;
+    checkCuda(cudaMalloc(&device, host.size() * sizeof(T)), name);
+    checkCuda(cudaMemcpy(device, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice), name);
+    return device;
+}
+
+std::vector<CudaVec3> toCudaVec3(const std::vector<Vec3>& src) {
+    std::vector<CudaVec3> dst;
+    dst.reserve(src.size());
+    for (const Vec3& p : src) {
+        dst.push_back(CudaVec3{p[0], p[1], p[2]});
+    }
+    return dst;
+}
+
+std::vector<CudaHex> toCudaHex(const std::vector<MeshBlock::Hex>& src) {
+    std::vector<CudaHex> dst(src.size());
+    for (std::size_t c = 0; c < src.size(); ++c) {
+        for (uint32_t i = 0; i < 8; ++i) {
+            dst[c].v[i] = src[c][i];
+        }
+    }
+    return dst;
+}
+
+std::vector<CudaEdge> toCudaEdges(const std::vector<MeshBlock::EdgeVerts>& src) {
+    std::vector<CudaEdge> dst(src.size());
+    for (std::size_t e = 0; e < src.size(); ++e) {
+        dst[e].v[0] = src[e][0];
+        dst[e].v[1] = src[e][1];
+    }
+    return dst;
+}
+
+std::vector<uint8_t> toBytes(const std::vector<bool>& src) {
+    std::vector<uint8_t> dst(src.size(), 0);
+    for (std::size_t i = 0; i < src.size(); ++i) {
+        dst[i] = src[i] ? 1 : 0;
+    }
+    return dst;
+}
+
+std::vector<MeshBlock::Hex> toHostHex(const std::vector<CudaHex>& src) {
+    std::vector<MeshBlock::Hex> dst(src.size());
+    for (std::size_t c = 0; c < src.size(); ++c) {
+        for (uint32_t i = 0; i < 8; ++i) {
+            dst[c][i] = src[c].v[i];
+        }
+    }
+    return dst;
+}
+
+std::vector<Vec3> toHostVec3(const std::vector<CudaVec3>& src) {
+    std::vector<Vec3> dst;
+    dst.reserve(src.size());
+    for (const CudaVec3& p : src) {
+        dst.push_back(Vec3(p.x, p.y, p.z));
+    }
+    return dst;
+}
+
+__device__ uint32_t decodeIndex(int32_t encoded) {
+    return encoded >= 0 ? static_cast<uint32_t>(encoded) : static_cast<uint32_t>(-encoded - 1);
+}
+
+__device__ CudaVec3 add(CudaVec3 a, CudaVec3 b) {
+    return CudaVec3{a.x + b.x, a.y + b.y, a.z + b.z};
+}
+
+__device__ CudaVec3 scale(CudaVec3 a, double s) {
+    return CudaVec3{a.x * s, a.y * s, a.z * s};
+}
+
+__device__ bool sameUndirectedEdge(const CudaEdge& edge, uint32_t a, uint32_t b) {
+    return (edge.v[0] == a && edge.v[1] == b) || (edge.v[0] == b && edge.v[1] == a);
+}
+
+__device__ uint32_t coordToHexVertex(uint32_t x, uint32_t y, uint32_t z) {
+    if (x == 0 && y == 0 && z == 0) return 0;
+    if (x == 2 && y == 0 && z == 0) return 1;
+    if (x == 2 && y == 2 && z == 0) return 2;
+    if (x == 0 && y == 2 && z == 0) return 3;
+    if (x == 0 && y == 0 && z == 2) return 4;
+    if (x == 2 && y == 0 && z == 2) return 5;
+    if (x == 2 && y == 2 && z == 2) return 6;
+    return 7;
+}
+
+__device__ uint32_t coordToHexFace(uint32_t x, uint32_t y, uint32_t z) {
+    if (x == 1 && y == 1 && z == 0) return 0;
+    if (x == 1 && y == 1 && z == 2) return 1;
+    if (x == 1 && y == 0 && z == 1) return 2;
+    if (x == 2 && y == 1 && z == 1) return 3;
+    if (x == 1 && y == 2 && z == 1) return 4;
+    return 5;
+}
+
+__device__ void coordToHexEdgeVerts(uint32_t x, uint32_t y, uint32_t z, uint32_t& a, uint32_t& b) {
+    if (x == 1 && y == 0 && z == 0) { a = 0; b = 1; return; }
+    if (x == 2 && y == 1 && z == 0) { a = 1; b = 2; return; }
+    if (x == 1 && y == 2 && z == 0) { a = 2; b = 3; return; }
+    if (x == 0 && y == 1 && z == 0) { a = 3; b = 0; return; }
+    if (x == 1 && y == 0 && z == 2) { a = 4; b = 5; return; }
+    if (x == 2 && y == 1 && z == 2) { a = 5; b = 6; return; }
+    if (x == 1 && y == 2 && z == 2) { a = 6; b = 7; return; }
+    if (x == 0 && y == 1 && z == 2) { a = 7; b = 4; return; }
+    if (x == 0 && y == 0 && z == 1) { a = 0; b = 4; return; }
+    if (x == 2 && y == 0 && z == 1) { a = 1; b = 5; return; }
+    if (x == 2 && y == 2 && z == 1) { a = 2; b = 6; return; }
+    a = 3; b = 7;
+}
+
+__device__ CudaVec3 averageCellsForFace(
+    uint32_t f,
+    const uint32_t* faceCellsOffset,
+    const int32_t* faceCells,
+    const CudaVec3* cellPoints) {
+    CudaVec3 sum{0.0, 0.0, 0.0};
+    uint32_t count = 0;
+    for (uint32_t p = faceCellsOffset[f]; p < faceCellsOffset[f + 1]; ++p) {
+        sum = add(sum, cellPoints[decodeIndex(faceCells[p])]);
+        ++count;
+    }
+    return count == 0 ? sum : scale(sum, 1.0 / static_cast<double>(count));
+}
+
+__global__ void computeEdgeCentersKernel(
+    const CudaVec3* verts,
+    const CudaEdge* edges,
+    CudaVec3* edgeCenters,
+    uint32_t edgeCount) {
+    const uint32_t e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= edgeCount) return;
+
+    edgeCenters[e] = scale(add(verts[edges[e].v[0]], verts[edges[e].v[1]]), 0.5);
+}
+
+__global__ void computeFacePointsKernel(
+    const CudaVec3* verts,
+    const CudaEdge* edges,
+    const uint32_t* faceEdgesOffset,
+    const int32_t* faceEdges,
+    const uint32_t* faceCellsOffset,
+    const int32_t* faceCells,
+    const uint8_t* faceOnSurf,
+    const CudaVec3* cellPoints,
+    CudaVec3* faceCenters,
+    CudaVec3* facePoints,
+    uint32_t faceCount) {
+    const uint32_t f = blockIdx.x * blockDim.x + threadIdx.x;
+    if (f >= faceCount) return;
+
+    CudaVec3 sum{0.0, 0.0, 0.0};
+    for (uint32_t p = faceEdgesOffset[f]; p < faceEdgesOffset[f + 1]; ++p) {
+        const int32_t encoded = faceEdges[p];
+        const CudaEdge edge = edges[decodeIndex(encoded)];
+        const uint32_t v = encoded >= 0 ? edge.v[0] : edge.v[1];
+        sum = add(sum, verts[v]);
+    }
+    const CudaVec3 center = scale(sum, 0.25);
+    faceCenters[f] = center;
+
+    if (faceOnSurf[f] != 0 || faceCellsOffset[f] == faceCellsOffset[f + 1]) {
+        facePoints[f] = center;
+    } else {
+        facePoints[f] = scale(add(center, averageCellsForFace(f, faceCellsOffset, faceCells, cellPoints)), 0.5);
+    }
+}
+
+__device__ bool cellSeenForEdge(
+    uint32_t edge,
+    uint32_t currentFacePos,
+    uint32_t currentCellPos,
+    uint32_t cell,
+    const uint32_t* edgeFacesOffset,
+    const int32_t* edgeFaces,
+    const uint32_t* faceCellsOffset,
+    const int32_t* faceCells) {
+    for (uint32_t p = edgeFacesOffset[edge]; p <= currentFacePos; ++p) {
+        const uint32_t f = decodeIndex(edgeFaces[p]);
+        const uint32_t end = p == currentFacePos ? currentCellPos : faceCellsOffset[f + 1];
+        for (uint32_t q = faceCellsOffset[f]; q < end; ++q) {
+            if (decodeIndex(faceCells[q]) == cell) return true;
+        }
+    }
+    return false;
+}
+
+__global__ void computeEdgePointsKernel(
+    const uint32_t* edgeFacesOffset,
+    const int32_t* edgeFaces,
+    const uint32_t* faceCellsOffset,
+    const int32_t* faceCells,
+    const uint8_t* faceOnSurf,
+    const uint8_t* edgeOnSurf,
+    const CudaVec3* edgeCenters,
+    const CudaVec3* facePoints,
+    const CudaVec3* cellPoints,
+    CudaVec3* edgePoints,
+    uint32_t edgeCount) {
+    const uint32_t e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= edgeCount) return;
+
+    CudaVec3 faceSum{0.0, 0.0, 0.0};
+    CudaVec3 boundaryFaceSum{0.0, 0.0, 0.0};
+    CudaVec3 cellSum{0.0, 0.0, 0.0};
+    uint32_t faceCount = 0;
+    uint32_t boundaryFaceCount = 0;
+    uint32_t cellCount = 0;
+
+    for (uint32_t p = edgeFacesOffset[e]; p < edgeFacesOffset[e + 1]; ++p) {
+        const uint32_t f = decodeIndex(edgeFaces[p]);
+        faceSum = add(faceSum, facePoints[f]);
+        ++faceCount;
+        if (faceOnSurf[f] != 0) {
+            boundaryFaceSum = add(boundaryFaceSum, facePoints[f]);
+            ++boundaryFaceCount;
+        }
+        for (uint32_t q = faceCellsOffset[f]; q < faceCellsOffset[f + 1]; ++q) {
+            const uint32_t c = decodeIndex(faceCells[q]);
+            if (!cellSeenForEdge(e, p, q, c, edgeFacesOffset, edgeFaces, faceCellsOffset, faceCells)) {
+                cellSum = add(cellSum, cellPoints[c]);
+                ++cellCount;
+            }
+        }
+    }
+
+    if (edgeOnSurf[e] != 0 && boundaryFaceCount > 0) {
+        edgePoints[e] = scale(add(edgeCenters[e], scale(boundaryFaceSum, 1.0 / boundaryFaceCount)), 0.5);
+        return;
+    }
+
+    CudaVec3 sum = edgeCenters[e];
+    double weight = 1.0;
+    if (faceCount > 0) {
+        sum = add(sum, scale(faceSum, 1.0 / faceCount));
+        weight += 1.0;
+    }
+    if (cellCount > 0) {
+        sum = add(sum, scale(cellSum, 1.0 / cellCount));
+        weight += 1.0;
+    }
+    edgePoints[e] = scale(sum, 1.0 / weight);
+}
+
+__device__ bool faceSeenForVertex(
+    uint32_t vertex,
+    uint32_t currentEdgePos,
+    uint32_t currentFacePos,
+    uint32_t face,
+    const uint32_t* vertEdgesOffset,
+    const int32_t* vertEdges,
+    const uint32_t* edgeFacesOffset,
+    const int32_t* edgeFaces) {
+    for (uint32_t p = vertEdgesOffset[vertex]; p <= currentEdgePos; ++p) {
+        const uint32_t e = decodeIndex(vertEdges[p]);
+        const uint32_t end = p == currentEdgePos ? currentFacePos : edgeFacesOffset[e + 1];
+        for (uint32_t q = edgeFacesOffset[e]; q < end; ++q) {
+            if (decodeIndex(edgeFaces[q]) == face) return true;
+        }
+    }
+    return false;
+}
+
+__device__ bool cellSeenForVertex(
+    uint32_t vertex,
+    uint32_t currentEdgePos,
+    uint32_t currentFacePos,
+    uint32_t currentCellPos,
+    uint32_t cell,
+    const uint32_t* vertEdgesOffset,
+    const int32_t* vertEdges,
+    const uint32_t* edgeFacesOffset,
+    const int32_t* edgeFaces,
+    const uint32_t* faceCellsOffset,
+    const int32_t* faceCells) {
+    for (uint32_t p = vertEdgesOffset[vertex]; p <= currentEdgePos; ++p) {
+        const uint32_t e = decodeIndex(vertEdges[p]);
+        const uint32_t faceEnd = p == currentEdgePos ? currentFacePos + 1 : edgeFacesOffset[e + 1];
+        for (uint32_t q = edgeFacesOffset[e]; q < faceEnd; ++q) {
+            const uint32_t f = decodeIndex(edgeFaces[q]);
+            const uint32_t cellEnd = (p == currentEdgePos && q == currentFacePos)
+                ? currentCellPos
+                : faceCellsOffset[f + 1];
+            for (uint32_t r = faceCellsOffset[f]; r < cellEnd; ++r) {
+                if (decodeIndex(faceCells[r]) == cell) return true;
+            }
+        }
+    }
+    return false;
+}
+
+__global__ void computeVertexPointsKernel(
+    const CudaVec3* verts,
+    const uint32_t* vertEdgesOffset,
+    const int32_t* vertEdges,
+    const uint32_t* edgeFacesOffset,
+    const int32_t* edgeFaces,
+    const uint32_t* faceCellsOffset,
+    const int32_t* faceCells,
+    const uint8_t* vertOnSurf,
+    const uint8_t* edgeOnSurf,
+    const uint8_t* faceOnSurf,
+    const CudaVec3* edgeCenters,
+    const CudaVec3* edgePoints,
+    const CudaVec3* facePoints,
+    const CudaVec3* cellPoints,
+    CudaVec3* vertexPoints,
+    uint32_t vertexCount) {
+    const uint32_t v = blockIdx.x * blockDim.x + threadIdx.x;
+    if (v >= vertexCount) return;
+
+    CudaVec3 edgePointSum{0.0, 0.0, 0.0};
+    CudaVec3 boundaryEdgeCenterSum{0.0, 0.0, 0.0};
+    CudaVec3 faceSum{0.0, 0.0, 0.0};
+    CudaVec3 boundaryFaceSum{0.0, 0.0, 0.0};
+    CudaVec3 cellSum{0.0, 0.0, 0.0};
+    uint32_t edgeCount = 0;
+    uint32_t boundaryEdgeCount = 0;
+    uint32_t faceCount = 0;
+    uint32_t boundaryFaceCount = 0;
+    uint32_t cellCount = 0;
+
+    for (uint32_t p = vertEdgesOffset[v]; p < vertEdgesOffset[v + 1]; ++p) {
+        const uint32_t e = decodeIndex(vertEdges[p]);
+        edgePointSum = add(edgePointSum, edgePoints[e]);
+        ++edgeCount;
+        if (edgeOnSurf[e] != 0) {
+            boundaryEdgeCenterSum = add(boundaryEdgeCenterSum, edgeCenters[e]);
+            ++boundaryEdgeCount;
+        }
+        for (uint32_t q = edgeFacesOffset[e]; q < edgeFacesOffset[e + 1]; ++q) {
+            const uint32_t f = decodeIndex(edgeFaces[q]);
+            if (!faceSeenForVertex(v, p, q, f, vertEdgesOffset, vertEdges, edgeFacesOffset, edgeFaces)) {
+                faceSum = add(faceSum, facePoints[f]);
+                ++faceCount;
+                if (faceOnSurf[f] != 0) {
+                    boundaryFaceSum = add(boundaryFaceSum, facePoints[f]);
+                    ++boundaryFaceCount;
+                }
+            }
+            for (uint32_t r = faceCellsOffset[f]; r < faceCellsOffset[f + 1]; ++r) {
+                const uint32_t c = decodeIndex(faceCells[r]);
+                if (!cellSeenForVertex(
+                        v, p, q, r, c,
+                        vertEdgesOffset, vertEdges,
+                        edgeFacesOffset, edgeFaces,
+                        faceCellsOffset, faceCells)) {
+                    cellSum = add(cellSum, cellPoints[c]);
+                    ++cellCount;
+                }
+            }
+        }
+    }
+
+    if (vertOnSurf[v] != 0 && boundaryFaceCount > 0 && boundaryEdgeCount > 0) {
+        const double n = static_cast<double>(boundaryFaceCount);
+        const CudaVec3 faceAverage = scale(boundaryFaceSum, 1.0 / boundaryFaceCount);
+        const CudaVec3 edgeAverage = scale(boundaryEdgeCenterSum, 1.0 / boundaryEdgeCount);
+        vertexPoints[v] = scale(
+            add(add(faceAverage, scale(edgeAverage, 2.0)), scale(verts[v], n - 3.0)),
+            1.0 / n);
+        return;
+    }
+
+    CudaVec3 sum = verts[v];
+    double weight = 1.0;
+    if (edgeCount > 0) {
+        sum = add(sum, scale(edgePointSum, 1.0 / edgeCount));
+        weight += 1.0;
+    }
+    if (faceCount > 0) {
+        sum = add(sum, scale(faceSum, 1.0 / faceCount));
+        weight += 1.0;
+    }
+    if (cellCount > 0) {
+        sum = add(sum, scale(cellSum, 1.0 / cellCount));
+        weight += 1.0;
+    }
+    vertexPoints[v] = scale(sum, 1.0 / weight);
+}
+
+__global__ void assembleVerticesKernel(
+    const CudaVec3* vertexPoints,
+    const CudaVec3* edgePoints,
+    const CudaVec3* facePoints,
+    const CudaVec3* cellPoints,
+    CudaVec3* outVerts,
+    uint32_t vertexCount,
+    uint32_t edgeCount,
+    uint32_t faceCount,
+    uint32_t cellCount) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t total = vertexCount + edgeCount + faceCount + cellCount;
+    if (i >= total) return;
+
+    if (i < vertexCount) {
+        outVerts[i] = vertexPoints[i];
+    } else if (i < vertexCount + edgeCount) {
+        outVerts[i] = edgePoints[i - vertexCount];
+    } else if (i < vertexCount + edgeCount + faceCount) {
+        outVerts[i] = facePoints[i - vertexCount - edgeCount];
+    } else {
+        outVerts[i] = cellPoints[i - vertexCount - edgeCount - faceCount];
+    }
+}
+
+__device__ uint32_t findLocalEdgeId(
+    const CudaHex& hex,
+    uint32_t localA,
+    uint32_t localB,
+    const CudaEdge* edges,
+    const uint32_t* cellFacesOffset,
+    const int32_t* cellFaces,
+    const uint32_t* faceEdgesOffset,
+    const int32_t* faceEdges,
+    uint32_t cell) {
+    const uint32_t a = hex.v[localA];
+    const uint32_t b = hex.v[localB];
+    for (uint32_t fp = cellFacesOffset[cell]; fp < cellFacesOffset[cell + 1]; ++fp) {
+        const uint32_t f = decodeIndex(cellFaces[fp]);
+        for (uint32_t ep = faceEdgesOffset[f]; ep < faceEdgesOffset[f + 1]; ++ep) {
+            const uint32_t e = decodeIndex(faceEdges[ep]);
+            if (sameUndirectedEdge(edges[e], a, b)) {
+                return e;
+            }
+        }
+    }
+    return 0;
+}
+
+__device__ uint32_t latticePoint(
+    const CudaHex& hex,
+    uint32_t cell,
+    uint32_t x,
+    uint32_t y,
+    uint32_t z,
+    const CudaEdge* edges,
+    const uint32_t* cellFacesOffset,
+    const int32_t* cellFaces,
+    const uint32_t* faceEdgesOffset,
+    const int32_t* faceEdges,
+    uint32_t vertexCount,
+    uint32_t edgeCount,
+    uint32_t faceCount) {
+    const uint32_t middleCount =
+        (x == 1 ? 1u : 0u) + (y == 1 ? 1u : 0u) + (z == 1 ? 1u : 0u);
+
+    if (middleCount == 0) {
+        return hex.v[coordToHexVertex(x, y, z)];
+    }
+    if (middleCount == 1) {
+        uint32_t a = 0;
+        uint32_t b = 0;
+        coordToHexEdgeVerts(x, y, z, a, b);
+        return vertexCount + findLocalEdgeId(
+            hex, a, b, edges, cellFacesOffset, cellFaces, faceEdgesOffset, faceEdges, cell);
+    }
+    if (middleCount == 2) {
+        const uint32_t localFace = coordToHexFace(x, y, z);
+        const uint32_t face = decodeIndex(cellFaces[cellFacesOffset[cell] + localFace]);
+        return vertexCount + edgeCount + face;
+    }
+    return vertexCount + edgeCount + faceCount + cell;
+}
+
+__global__ void buildChildCellsKernel(
+    const CudaHex* cells,
+    const CudaEdge* edges,
+    const uint32_t* cellFacesOffset,
+    const int32_t* cellFaces,
+    const uint32_t* faceEdgesOffset,
+    const int32_t* faceEdges,
+    CudaHex* outCells,
+    uint32_t vertexCount,
+    uint32_t edgeCount,
+    uint32_t faceCount,
+    uint32_t cellCount) {
+    const uint32_t outCell = blockIdx.x * blockDim.x + threadIdx.x;
+    if (outCell >= cellCount * 8) return;
+
+    const uint32_t cell = outCell / 8;
+    const uint32_t child = outCell % 8;
+    const uint32_t x = child & 1u;
+    const uint32_t y = (child >> 1) & 1u;
+    const uint32_t z = (child >> 2) & 1u;
+    const CudaHex hex = cells[cell];
+
+    CudaHex result{};
+    result.v[0] = latticePoint(hex, cell, x, y, z, edges, cellFacesOffset, cellFaces, faceEdgesOffset, faceEdges, vertexCount, edgeCount, faceCount);
+    result.v[1] = latticePoint(hex, cell, x + 1, y, z, edges, cellFacesOffset, cellFaces, faceEdgesOffset, faceEdges, vertexCount, edgeCount, faceCount);
+    result.v[2] = latticePoint(hex, cell, x + 1, y + 1, z, edges, cellFacesOffset, cellFaces, faceEdgesOffset, faceEdges, vertexCount, edgeCount, faceCount);
+    result.v[3] = latticePoint(hex, cell, x, y + 1, z, edges, cellFacesOffset, cellFaces, faceEdgesOffset, faceEdges, vertexCount, edgeCount, faceCount);
+    result.v[4] = latticePoint(hex, cell, x, y, z + 1, edges, cellFacesOffset, cellFaces, faceEdgesOffset, faceEdges, vertexCount, edgeCount, faceCount);
+    result.v[5] = latticePoint(hex, cell, x + 1, y, z + 1, edges, cellFacesOffset, cellFaces, faceEdgesOffset, faceEdges, vertexCount, edgeCount, faceCount);
+    result.v[6] = latticePoint(hex, cell, x + 1, y + 1, z + 1, edges, cellFacesOffset, cellFaces, faceEdgesOffset, faceEdges, vertexCount, edgeCount, faceCount);
+    result.v[7] = latticePoint(hex, cell, x, y + 1, z + 1, edges, cellFacesOffset, cellFaces, faceEdgesOffset, faceEdges, vertexCount, edgeCount, faceCount);
+    outCells[outCell] = result;
+}
+
+} // namespace
+
+MeshBlock catmullClarkSubdivideCuda(const MeshBlock& block, MeshBlockSubdivisionTiming* timing) {
+    MeshBlockSubdivisionTiming localTiming;
+    const auto totalBegin = std::chrono::steady_clock::now();
+
+    if (block.vertsPos.empty() || block.cellVerts.empty()) {
+        if (timing != nullptr) {
+            *timing = localTiming;
+        }
+        return {};
+    }
+    if (block.cellCentroids.size() != block.cellVerts.size()) {
+        throw std::runtime_error("MeshBlock CUDA subdivision requires per-cell centroids");
+    }
+
+    const uint32_t vertexCount = static_cast<uint32_t>(block.vertsPos.size());
+    const uint32_t edgeCount = static_cast<uint32_t>(block.edgeVerts.size());
+    const uint32_t faceCount =
+        static_cast<uint32_t>(block.faceEdgesOffset.empty() ? 0 : block.faceEdgesOffset.size() - 1);
+    const uint32_t cellCount = static_cast<uint32_t>(block.cellVerts.size());
+    const uint32_t newVertexCount = vertexCount + edgeCount + faceCount + cellCount;
+    const uint32_t newCellCount = cellCount * 8;
+
+    const auto hostPrepareBegin = std::chrono::steady_clock::now();
+    const std::vector<CudaVec3> hostVerts = toCudaVec3(block.vertsPos);
+    const std::vector<CudaVec3> hostCellPoints = toCudaVec3(block.cellCentroids);
+    const std::vector<CudaHex> hostCells = toCudaHex(block.cellVerts);
+    const std::vector<CudaEdge> hostEdges = toCudaEdges(block.edgeVerts);
+    const std::vector<uint8_t> hostVertOnSurf = toBytes(block.vertOnSurf);
+    const std::vector<uint8_t> hostEdgeOnSurf = toBytes(block.edgeOnSurf);
+    const std::vector<uint8_t> hostFaceOnSurf = toBytes(block.faceOnSurf);
+    const auto hostPrepareEnd = std::chrono::steady_clock::now();
+    localTiming.hostPrepareMs = elapsedMs(hostPrepareBegin, hostPrepareEnd);
+
+    CudaVec3* deviceVerts = nullptr;
+    CudaVec3* deviceCellPoints = nullptr;
+    CudaVec3* deviceEdgeCenters = nullptr;
+    CudaVec3* deviceFaceCenters = nullptr;
+    CudaVec3* deviceFacePoints = nullptr;
+    CudaVec3* deviceEdgePoints = nullptr;
+    CudaVec3* deviceVertexPoints = nullptr;
+    CudaVec3* deviceOutVerts = nullptr;
+    CudaHex* deviceCells = nullptr;
+    CudaHex* deviceOutCells = nullptr;
+    CudaEdge* deviceEdges = nullptr;
+    uint32_t* deviceVertEdgesOffset = nullptr;
+    uint32_t* deviceEdgeFacesOffset = nullptr;
+    uint32_t* deviceFaceCellsOffset = nullptr;
+    uint32_t* deviceFaceEdgesOffset = nullptr;
+    uint32_t* deviceCellFacesOffset = nullptr;
+    int32_t* deviceVertEdges = nullptr;
+    int32_t* deviceEdgeFaces = nullptr;
+    int32_t* deviceFaceCells = nullptr;
+    int32_t* deviceFaceEdges = nullptr;
+    int32_t* deviceCellFaces = nullptr;
+    uint8_t* deviceVertOnSurf = nullptr;
+    uint8_t* deviceEdgeOnSurf = nullptr;
+    uint8_t* deviceFaceOnSurf = nullptr;
+
+    try {
+        const auto uploadBegin = std::chrono::steady_clock::now();
+        deviceVerts = copyToDevice(hostVerts, "cudaMemcpy verts");
+        deviceCellPoints = copyToDevice(hostCellPoints, "cudaMemcpy cell points");
+        deviceCells = copyToDevice(hostCells, "cudaMemcpy cells");
+        deviceEdges = copyToDevice(hostEdges, "cudaMemcpy edges");
+        deviceVertEdgesOffset = copyToDevice(block.vertEdgesOffset, "cudaMemcpy vertEdgesOffset");
+        deviceEdgeFacesOffset = copyToDevice(block.edgeFacesOffset, "cudaMemcpy edgeFacesOffset");
+        deviceFaceCellsOffset = copyToDevice(block.faceCellsOffset, "cudaMemcpy faceCellsOffset");
+        deviceFaceEdgesOffset = copyToDevice(block.faceEdgesOffset, "cudaMemcpy faceEdgesOffset");
+        deviceCellFacesOffset = copyToDevice(block.cellFacesOffset, "cudaMemcpy cellFacesOffset");
+        deviceVertEdges = copyToDevice(block.vertEdges, "cudaMemcpy vertEdges");
+        deviceEdgeFaces = copyToDevice(block.edgeFaces, "cudaMemcpy edgeFaces");
+        deviceFaceCells = copyToDevice(block.faceCells, "cudaMemcpy faceCells");
+        deviceFaceEdges = copyToDevice(block.faceEdges, "cudaMemcpy faceEdges");
+        deviceCellFaces = copyToDevice(block.cellFaces, "cudaMemcpy cellFaces");
+        deviceVertOnSurf = copyToDevice(hostVertOnSurf, "cudaMemcpy vertOnSurf");
+        deviceEdgeOnSurf = copyToDevice(hostEdgeOnSurf, "cudaMemcpy edgeOnSurf");
+        deviceFaceOnSurf = copyToDevice(hostFaceOnSurf, "cudaMemcpy faceOnSurf");
+
+        checkCuda(cudaMalloc(&deviceEdgeCenters, edgeCount * sizeof(CudaVec3)), "cudaMalloc edge centers");
+        checkCuda(cudaMalloc(&deviceFaceCenters, faceCount * sizeof(CudaVec3)), "cudaMalloc face centers");
+        checkCuda(cudaMalloc(&deviceFacePoints, faceCount * sizeof(CudaVec3)), "cudaMalloc face points");
+        checkCuda(cudaMalloc(&deviceEdgePoints, edgeCount * sizeof(CudaVec3)), "cudaMalloc edge points");
+        checkCuda(cudaMalloc(&deviceVertexPoints, vertexCount * sizeof(CudaVec3)), "cudaMalloc vertex points");
+        checkCuda(cudaMalloc(&deviceOutVerts, newVertexCount * sizeof(CudaVec3)), "cudaMalloc output vertices");
+        checkCuda(cudaMalloc(&deviceOutCells, newCellCount * sizeof(CudaHex)), "cudaMalloc output cells");
+        const auto uploadEnd = std::chrono::steady_clock::now();
+        localTiming.gpuUploadMs = elapsedMs(uploadBegin, uploadEnd);
+
+        constexpr uint32_t threads = 256;
+        const auto blocksFor = [](uint32_t n) {
+            return static_cast<uint32_t>((n + 255u) / 256u);
+        };
+
+        const auto pointBegin = std::chrono::steady_clock::now();
+
+        computeEdgeCentersKernel<<<blocksFor(edgeCount), threads>>>(
+            deviceVerts, deviceEdges, deviceEdgeCenters, edgeCount);
+        checkCuda(cudaGetLastError(), "computeEdgeCentersKernel launch");
+
+        computeFacePointsKernel<<<blocksFor(faceCount), threads>>>(
+            deviceVerts,
+            deviceEdges,
+            deviceFaceEdgesOffset,
+            deviceFaceEdges,
+            deviceFaceCellsOffset,
+            deviceFaceCells,
+            deviceFaceOnSurf,
+            deviceCellPoints,
+            deviceFaceCenters,
+            deviceFacePoints,
+            faceCount);
+        checkCuda(cudaGetLastError(), "computeFacePointsKernel launch");
+
+        computeEdgePointsKernel<<<blocksFor(edgeCount), threads>>>(
+            deviceEdgeFacesOffset,
+            deviceEdgeFaces,
+            deviceFaceCellsOffset,
+            deviceFaceCells,
+            deviceFaceOnSurf,
+            deviceEdgeOnSurf,
+            deviceEdgeCenters,
+            deviceFacePoints,
+            deviceCellPoints,
+            deviceEdgePoints,
+            edgeCount);
+        checkCuda(cudaGetLastError(), "computeEdgePointsKernel launch");
+
+        computeVertexPointsKernel<<<blocksFor(vertexCount), threads>>>(
+            deviceVerts,
+            deviceVertEdgesOffset,
+            deviceVertEdges,
+            deviceEdgeFacesOffset,
+            deviceEdgeFaces,
+            deviceFaceCellsOffset,
+            deviceFaceCells,
+            deviceVertOnSurf,
+            deviceEdgeOnSurf,
+            deviceFaceOnSurf,
+            deviceEdgeCenters,
+            deviceEdgePoints,
+            deviceFacePoints,
+            deviceCellPoints,
+            deviceVertexPoints,
+            vertexCount);
+        checkCuda(cudaGetLastError(), "computeVertexPointsKernel launch");
+
+        assembleVerticesKernel<<<blocksFor(newVertexCount), threads>>>(
+            deviceVertexPoints,
+            deviceEdgePoints,
+            deviceFacePoints,
+            deviceCellPoints,
+            deviceOutVerts,
+            vertexCount,
+            edgeCount,
+            faceCount,
+            cellCount);
+        checkCuda(cudaGetLastError(), "assembleVerticesKernel launch");
+        checkCuda(cudaDeviceSynchronize(), "CUDA subdivision point sync");
+        const auto pointEnd = std::chrono::steady_clock::now();
+        localTiming.pointComputeMs = elapsedMs(pointBegin, pointEnd);
+
+        const auto topologyBegin = std::chrono::steady_clock::now();
+        buildChildCellsKernel<<<blocksFor(newCellCount), threads>>>(
+            deviceCells,
+            deviceEdges,
+            deviceCellFacesOffset,
+            deviceCellFaces,
+            deviceFaceEdgesOffset,
+            deviceFaceEdges,
+            deviceOutCells,
+            vertexCount,
+            edgeCount,
+            faceCount,
+            cellCount);
+        checkCuda(cudaGetLastError(), "buildChildCellsKernel launch");
+        checkCuda(cudaDeviceSynchronize(), "CUDA subdivision topology sync");
+        const auto topologyEnd = std::chrono::steady_clock::now();
+        localTiming.childTopologyMs = elapsedMs(topologyBegin, topologyEnd);
+
+        const auto downloadBegin = std::chrono::steady_clock::now();
+        std::vector<CudaVec3> hostOutVerts(newVertexCount);
+        std::vector<CudaHex> hostOutCells(newCellCount);
+        checkCuda(cudaMemcpy(
+                      hostOutVerts.data(),
+                      deviceOutVerts,
+                      hostOutVerts.size() * sizeof(CudaVec3),
+                      cudaMemcpyDeviceToHost),
+                  "cudaMemcpy output vertices");
+        checkCuda(cudaMemcpy(
+                      hostOutCells.data(),
+                      deviceOutCells,
+                      hostOutCells.size() * sizeof(CudaHex),
+                      cudaMemcpyDeviceToHost),
+                  "cudaMemcpy output cells");
+        const auto downloadEnd = std::chrono::steady_clock::now();
+        localTiming.gpuDownloadMs = elapsedMs(downloadBegin, downloadEnd);
+
+        MeshBlock subdivided;
+        const auto buildBegin = std::chrono::steady_clock::now();
+        subdivided.buildFromHexes(toHostVec3(hostOutVerts), toHostHex(hostOutCells));
+        const auto buildEnd = std::chrono::steady_clock::now();
+        localTiming.buildTcsrTcscMs = elapsedMs(buildBegin, buildEnd);
+        subdivided.blockId = block.blockId;
+        subdivided.coreCellCount = static_cast<uint32_t>(
+            std::min<std::size_t>(std::size_t(block.coreCellCount) * 8, subdivided.cellVerts.size()));
+
+        const auto globalIdsBegin = std::chrono::steady_clock::now();
+        subdivided.globalCellIds.resize(subdivided.cellVerts.size());
+        for (uint32_t c = 0; c < cellCount; ++c) {
+            const uint32_t parentGlobal = c < block.globalCellIds.size() ? block.globalCellIds[c] : c;
+            for (uint32_t child = 0; child < 8; ++child) {
+                const std::size_t out = std::size_t(c) * 8 + child;
+                const uint64_t nextGlobal = uint64_t(parentGlobal) * 8 + child;
+                subdivided.globalCellIds[out] =
+                    nextGlobal <= std::numeric_limits<uint32_t>::max()
+                        ? static_cast<uint32_t>(nextGlobal)
+                        : static_cast<uint32_t>(out);
+            }
+        }
+        const auto globalIdsEnd = std::chrono::steady_clock::now();
+        localTiming.globalIdsMs = elapsedMs(globalIdsBegin, globalIdsEnd);
+        localTiming.totalMs = elapsedMs(totalBegin, std::chrono::steady_clock::now());
+        if (timing != nullptr) {
+            *timing = localTiming;
+        }
+
+        cudaFree(deviceFaceOnSurf);
+        cudaFree(deviceEdgeOnSurf);
+        cudaFree(deviceVertOnSurf);
+        cudaFree(deviceCellFaces);
+        cudaFree(deviceFaceEdges);
+        cudaFree(deviceFaceCells);
+        cudaFree(deviceEdgeFaces);
+        cudaFree(deviceVertEdges);
+        cudaFree(deviceCellFacesOffset);
+        cudaFree(deviceFaceEdgesOffset);
+        cudaFree(deviceFaceCellsOffset);
+        cudaFree(deviceEdgeFacesOffset);
+        cudaFree(deviceVertEdgesOffset);
+        cudaFree(deviceEdges);
+        cudaFree(deviceOutCells);
+        cudaFree(deviceCells);
+        cudaFree(deviceOutVerts);
+        cudaFree(deviceVertexPoints);
+        cudaFree(deviceEdgePoints);
+        cudaFree(deviceFacePoints);
+        cudaFree(deviceFaceCenters);
+        cudaFree(deviceEdgeCenters);
+        cudaFree(deviceCellPoints);
+        cudaFree(deviceVerts);
+        return subdivided;
+    } catch (...) {
+        cudaFree(deviceFaceOnSurf);
+        cudaFree(deviceEdgeOnSurf);
+        cudaFree(deviceVertOnSurf);
+        cudaFree(deviceCellFaces);
+        cudaFree(deviceFaceEdges);
+        cudaFree(deviceFaceCells);
+        cudaFree(deviceEdgeFaces);
+        cudaFree(deviceVertEdges);
+        cudaFree(deviceCellFacesOffset);
+        cudaFree(deviceFaceEdgesOffset);
+        cudaFree(deviceFaceCellsOffset);
+        cudaFree(deviceEdgeFacesOffset);
+        cudaFree(deviceVertEdgesOffset);
+        cudaFree(deviceEdges);
+        cudaFree(deviceOutCells);
+        cudaFree(deviceCells);
+        cudaFree(deviceOutVerts);
+        cudaFree(deviceVertexPoints);
+        cudaFree(deviceEdgePoints);
+        cudaFree(deviceFacePoints);
+        cudaFree(deviceFaceCenters);
+        cudaFree(deviceEdgeCenters);
+        cudaFree(deviceCellPoints);
+        cudaFree(deviceVerts);
+        throw;
+    }
+}
+
+MeshBlock catmullClarkSubdivideCuda(const MeshBlock& block) {
+    return catmullClarkSubdivideCuda(block, nullptr);
+}
+
+} // namespace meshblock

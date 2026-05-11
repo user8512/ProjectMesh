@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -292,6 +293,18 @@ bool hasFlag(int argc, char** argv, const std::string& flag) {
     return false;
 }
 
+std::string optionValue(int argc,
+                        char** argv,
+                        const std::string& option,
+                        const std::string& defaultValue) {
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (argv[i] == option) {
+            return argv[i + 1];
+        }
+    }
+    return defaultValue;
+}
+
 bool isFlagArgument(const char* arg) {
     return arg != nullptr && arg[0] == '-';
 }
@@ -371,6 +384,23 @@ void printSummary(const meshblock::MeshBlock& source,
     std::cout << "  total block cells:  " << totalBlockCells << '\n';
 }
 
+void printSubdivisionTiming(const meshblock::MeshSubdivisionTiming& timing) {
+    const meshblock::MeshBlockSubdivisionTiming& blocks = timing.blocks;
+    std::cout << "  subdivide detail\n";
+    std::cout << "    processed blocks:        " << timing.processedBlocks << '\n';
+    std::cout << "    block total:             " << blocks.totalMs << " ms\n";
+    std::cout << "    block host prepare:      " << blocks.hostPrepareMs << " ms\n";
+    std::cout << "    block GPU upload:        " << blocks.gpuUploadMs << " ms\n";
+    std::cout << "    block point compute:     " << blocks.pointComputeMs << " ms\n";
+    std::cout << "    block child topology:    " << blocks.childTopologyMs << " ms\n";
+    std::cout << "    block GPU download:      " << blocks.gpuDownloadMs << " ms\n";
+    std::cout << "    block build TCSR/TCSC:   " << blocks.buildTcsrTcscMs << " ms\n";
+    std::cout << "    block global ids:        " << blocks.globalIdsMs << " ms\n";
+    std::cout << "    merge/dedup:             " << timing.mergeDedupMs << " ms\n";
+    std::cout << "    final build TCSR/TCSC:   " << timing.finalBuildTcsrTcscMs << " ms\n";
+    std::cout << "    total measured:          " << timing.totalMs << " ms\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -385,6 +415,12 @@ int main(int argc, char** argv) {
             params.enableBoundaryRefinement = std::stoi(argv[5]) != 0;
         }
         const bool writeSubdividedMesh = hasFlag(argc, argv, "--subdivide");
+        const bool profileSubdivision = hasFlag(argc, argv, "--profile-subdivide");
+        const bool skipSubdivisionOutput = hasFlag(argc, argv, "--no-subdivide-output");
+        const std::string subdividedMeshPath =
+            optionValue(argc, argv, "--subdivide-output", "after_subdiv.mesh");
+        const std::string subdivideDevice =
+            optionValue(argc, argv, "--subdivide-device", "cpu");
 
         std::vector<meshblock::Vec3> verts;
         std::vector<meshblock::MeshBlock::Hex> cells;
@@ -444,15 +480,23 @@ int main(int argc, char** argv) {
 
         std::cout << "  validation: " << (ok ? "PASS" : "FAIL") << '\n';
 
-        if (writeSubdividedMesh) {
+        if (writeSubdividedMesh || profileSubdivision) {
+            meshblock::Mesh mesh(std::move(source), std::move(blocks));
             const auto subdivBegin = std::chrono::steady_clock::now();
-            meshblock::Mesh mesh(meshPath, params);
-            meshblock::Mesh subdivided = mesh.catmullClarkSubdivideCpu();
-            clearPathIfExists("after_subdiv.mesh");
-            subdivided.saveMeshFile("after_subdiv.mesh");
+            meshblock::MeshSubdivisionTiming subdivisionTiming;
+            meshblock::Mesh subdivided = subdivideDevice == "gpu"
+                ? mesh.catmullClarkSubdivideGpu(&subdivisionTiming)
+                : mesh.catmullClarkSubdivideCpu(&subdivisionTiming);
+            if (writeSubdividedMesh && !skipSubdivisionOutput) {
+                clearPathIfExists(subdividedMeshPath);
+                subdivided.saveMeshFile(subdividedMeshPath);
+                std::cout << "  wrote subdivided mesh: " << subdividedMeshPath << '\n';
+            } else {
+                std::cout << "  subdivided mesh output: skipped\n";
+            }
             const auto subdivEnd = std::chrono::steady_clock::now();
-            std::cout << "  wrote subdivided mesh: after_subdiv.mesh\n";
             std::cout << "  subdivide mesh:   " << elapsedMs(subdivBegin, subdivEnd) << " ms\n";
+            printSubdivisionTiming(subdivisionTiming);
         }
         return ok ? 0 : 2;
     } catch (const std::exception& e) {
