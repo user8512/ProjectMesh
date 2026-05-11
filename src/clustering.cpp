@@ -1,5 +1,9 @@
 #include "clustering.h"
 
+#ifdef PROJECTMESH_ENABLE_CUDA
+#include "MeshBlockCuda.cuh"
+#endif
+
 #include <algorithm>
 #include <array>
 #include <deque>
@@ -53,6 +57,10 @@ struct BoundaryMove {
     double score = 0.0;
 };
 
+#ifdef PROJECTMESH_ENABLE_CUDA
+constexpr std::size_t CUDA_CENTROID_MIN_CELLS = 1000000;
+#endif
+
 // 六面体体心，用于 AABB 空间切分。
 Vec3 computeHexCentroid(const std::vector<Vec3>& verts, const MeshBlock::Hex& cell) {
     Vec3 centroid = Vec3::Zero();
@@ -65,6 +73,12 @@ Vec3 computeHexCentroid(const std::vector<Vec3>& verts, const MeshBlock::Hex& ce
 // 为每个 cell 预计算体心。后续 AABB tree 只操作 cell id 和体心。
 std::vector<Vec3> computeCellCentroids(const std::vector<Vec3>& verts,
                                        const std::vector<MeshBlock::Hex>& cells) {
+#ifdef PROJECTMESH_ENABLE_CUDA
+    if (cells.size() >= CUDA_CENTROID_MIN_CELLS) {
+        return computeHexCentroidsCuda(verts, cells);
+    }
+#endif
+
     std::vector<Vec3> centroids;
     centroids.reserve(cells.size());
     for (const MeshBlock::Hex& cell : cells) {

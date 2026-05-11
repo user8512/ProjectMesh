@@ -1,7 +1,7 @@
 #include "MeshBlock.h"
 #include "configure.h"
 
-#ifdef USE_CUDA
+#ifdef PROJECTMESH_ENABLE_CUDA
 #include "MeshBlockCuda.cuh"
 #endif
 
@@ -83,6 +83,10 @@ struct FaceEdgeRef {
     bool positive = true;
 };
 
+#ifdef PROJECTMESH_ENABLE_CUDA
+constexpr std::size_t CUDA_CENTROID_MIN_CELLS = 1000000;
+#endif
+
 // TCSRView/TCSRStorage 用于把 top-down 关系转置成 bottom-up 关系。
 // indices 中的正负号表示局部方向，转置时保留符号。
 struct TCSRView {
@@ -152,6 +156,23 @@ Vec3 computeLocalHexCentroid(const std::vector<Vec3>& verts, const MeshBlock::He
         centroid += verts[v];
     }
     return centroid / 8.0;
+}
+
+std::vector<Vec3> computeLocalHexCentroids(
+    const std::vector<Vec3>& verts,
+    const std::vector<MeshBlock::Hex>& cells) {
+#ifdef PROJECTMESH_ENABLE_CUDA
+    if (cells.size() >= CUDA_CENTROID_MIN_CELLS) {
+        return computeHexCentroidsCuda(verts, cells);
+    }
+#endif
+
+    std::vector<Vec3> centroids;
+    centroids.reserve(cells.size());
+    for (const MeshBlock::Hex& cell : cells) {
+        centroids.push_back(computeLocalHexCentroid(verts, cell));
+    }
+    return centroids;
 }
 
 // 根据 offset 生成每行元素个数数组，便于后续 GPU 或调试端直接读取。
@@ -418,11 +439,7 @@ void MeshBlock::saveCellLabelsFile(const std::string& labelFileName) const {
 }
 
 void MeshBlock::buildFromHexes(std::vector<Vec3> verts, std::vector<Hex> hexes) {
-    std::vector<Vec3> centroids;
-    centroids.reserve(hexes.size());
-    for (const Hex& cell : hexes) {
-        centroids.push_back(computeLocalHexCentroid(verts, cell));
-    }
+    std::vector<Vec3> centroids = computeLocalHexCentroids(verts, hexes);
     buildFromHexes(std::move(verts), std::move(hexes), std::move(centroids));
 }
 
@@ -446,11 +463,7 @@ void MeshBlock::buildFromHexes(std::vector<Vec3> verts,
         globalCellIds[c] = c;
     }
 
-#ifdef USE_CUDA
-    buildTcsrTcscCuda(*this);
-#else
     buildConnectivityCpuHash();
-#endif
 }
 
 void MeshBlock::buildConnectivityCpuHash() {
