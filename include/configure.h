@@ -14,8 +14,10 @@
 
 namespace meshblock {
 
-// Default cluster count. Command-line arguments override this value.
-inline constexpr uint32_t CONFIG_DEFAULT_CLUSTER_COUNT = 4;
+// Default clustering target. A cluster count of 0 means "choose automatically"
+// from CONFIG_DEFAULT_TARGET_CELLS_PER_CLUSTER.
+inline constexpr uint32_t CONFIG_DEFAULT_CLUSTER_COUNT = 0;
+inline constexpr uint32_t CONFIG_DEFAULT_TARGET_CELLS_PER_CLUSTER = 100000;
 
 // Whether boundary smoothing refinement is enabled by default.
 inline constexpr bool CONFIG_DEFAULT_ENABLE_BOUNDARY_REFINEMENT = true;

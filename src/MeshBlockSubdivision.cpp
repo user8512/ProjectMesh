@@ -91,7 +91,8 @@ Vec3 averagePoints(const std::vector<Vec3>& points,
 
 } // namespace
 
-MeshBlock catmullClarkSubdivideCpu(const MeshBlock& block, MeshBlockSubdivisionTiming* timing) {
+MeshBlockSubdivisionResult catmullClarkSubdivideCpuRaw(const MeshBlock& block,
+                                                       MeshBlockSubdivisionTiming* timing) {
     MeshBlockSubdivisionTiming localTiming;
     const auto totalBegin = std::chrono::steady_clock::now();
 
@@ -316,35 +317,35 @@ MeshBlock catmullClarkSubdivideCpu(const MeshBlock& block, MeshBlockSubdivisionT
     const auto topologyEnd = std::chrono::steady_clock::now();
     localTiming.childTopologyMs = elapsedMs(topologyBegin, topologyEnd);
 
-    MeshBlock subdivided;
-    const auto buildBegin = std::chrono::steady_clock::now();
-    subdivided.buildFromHexes(std::move(newVerts), std::move(newCells));
-    const auto buildEnd = std::chrono::steady_clock::now();
-    localTiming.buildTcsrTcscMs = elapsedMs(buildBegin, buildEnd);
-    subdivided.blockId = block.blockId;
-    subdivided.coreCellCount = static_cast<uint32_t>(
-        std::min<std::size_t>(std::size_t(block.coreCellCount) * 8, subdivided.cellVerts.size()));
-
-    const auto globalIdsBegin = std::chrono::steady_clock::now();
-    subdivided.globalCellIds.resize(subdivided.cellVerts.size());
-    for (uint32_t c = 0; c < cellCount; ++c) {
-        const uint32_t parentGlobal = c < block.globalCellIds.size() ? block.globalCellIds[c] : c;
-        for (uint32_t child = 0; child < 8; ++child) {
-            const std::size_t out = std::size_t(c) * 8 + child;
-            const uint64_t nextGlobal = uint64_t(parentGlobal) * 8 + child;
-            subdivided.globalCellIds[out] =
-                nextGlobal <= std::numeric_limits<uint32_t>::max()
-                    ? static_cast<uint32_t>(nextGlobal)
-                    : static_cast<uint32_t>(out);
-        }
-    }
-    const auto globalIdsEnd = std::chrono::steady_clock::now();
-    localTiming.globalIdsMs = elapsedMs(globalIdsBegin, globalIdsEnd);
+    MeshBlockSubdivisionResult result;
+    result.coreCellCount = static_cast<uint32_t>(
+        std::min<std::size_t>(std::size_t(block.coreCellCount) * 8, newCells.size()));
+    result.verts = std::move(newVerts);
+    result.cells = std::move(newCells);
     localTiming.totalMs = elapsedMs(totalBegin, std::chrono::steady_clock::now());
     if (timing != nullptr) {
         *timing = localTiming;
     }
 
+    return result;
+}
+
+MeshBlock catmullClarkSubdivideCpu(const MeshBlock& block, MeshBlockSubdivisionTiming* timing) {
+    MeshBlockSubdivisionTiming rawTiming;
+    MeshBlockSubdivisionResult raw = catmullClarkSubdivideCpuRaw(block, &rawTiming);
+
+    const auto buildBegin = std::chrono::steady_clock::now();
+    MeshBlock subdivided;
+    subdivided.buildFromHexes(std::move(raw.verts), std::move(raw.cells));
+    const auto buildEnd = std::chrono::steady_clock::now();
+    rawTiming.buildTcsrTcscMs += elapsedMs(buildBegin, buildEnd);
+    rawTiming.totalMs += rawTiming.buildTcsrTcscMs;
+
+    subdivided.blockId = block.blockId;
+    subdivided.coreCellCount = raw.coreCellCount;
+    if (timing != nullptr) {
+        *timing = rawTiming;
+    }
     return subdivided;
 }
 
@@ -361,6 +362,15 @@ MeshBlock catmullClarkSubdivideGpu(const MeshBlock& block, MeshBlockSubdivisionT
     return catmullClarkSubdivideCuda(block, timing);
 #else
     return catmullClarkSubdivideCpu(block, timing);
+#endif
+}
+
+MeshBlockSubdivisionResult catmullClarkSubdivideGpuRaw(const MeshBlock& block,
+                                                       MeshBlockSubdivisionTiming* timing) {
+#ifdef PROJECTMESH_ENABLE_CUDA
+    return catmullClarkSubdivideCudaRaw(block, timing);
+#else
+    return catmullClarkSubdivideCpuRaw(block, timing);
 #endif
 }
 

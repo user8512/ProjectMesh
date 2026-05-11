@@ -5,6 +5,7 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <fstream>
 #include <iomanip>
 #include <initializer_list>
 #include <iostream>
@@ -27,6 +28,96 @@ namespace {
 double elapsedMs(std::chrono::steady_clock::time_point begin,
                  std::chrono::steady_clock::time_point end) {
     return std::chrono::duration<double, std::milli>(end - begin).count();
+}
+
+std::string nextToken(std::istream& in) {
+    std::string token;
+    if (!(in >> token)) {
+        throw std::runtime_error("Unexpected end of .mesh file");
+    }
+    return token;
+}
+
+uint32_t readCountAfterSectionToken(std::istream& in) {
+    return static_cast<uint32_t>(std::stoul(nextToken(in)));
+}
+
+void readMeshFileRaw(const std::string& meshFileName,
+                     std::vector<Vec3>& verts,
+                     std::vector<MeshBlock::Hex>& hexes) {
+    std::ifstream in(meshFileName);
+    if (!in) {
+        throw std::runtime_error("Failed to open mesh file: " + meshFileName);
+    }
+
+    verts.clear();
+    hexes.clear();
+
+    while (in) {
+        std::string token;
+        if (!(in >> token)) {
+            break;
+        }
+
+        if (token == "Vertices") {
+            const uint32_t n = readCountAfterSectionToken(in);
+            verts.resize(n);
+            for (uint32_t i = 0; i < n; ++i) {
+                double ref = 0.0;
+                if (!(in >> verts[i][0] >> verts[i][1] >> verts[i][2] >> ref)) {
+                    throw std::runtime_error("Invalid Vertices section in .mesh");
+                }
+            }
+        } else if (token == "Hexahedra") {
+            const uint32_t n = readCountAfterSectionToken(in);
+            hexes.resize(n);
+            for (uint32_t i = 0; i < n; ++i) {
+                uint64_t ref = 0;
+                for (uint32_t j = 0; j < 8; ++j) {
+                    uint64_t idx = 0;
+                    if (!(in >> idx) || idx == 0 || idx > std::numeric_limits<uint32_t>::max()) {
+                        throw std::runtime_error("Invalid Hexahedra vertex index in .mesh");
+                    }
+                    hexes[i][j] = static_cast<uint32_t>(idx - 1);
+                }
+                if (!(in >> ref)) {
+                    throw std::runtime_error("Invalid Hexahedra reference in .mesh");
+                }
+            }
+        } else if (token == "End") {
+            break;
+        } else if (token == "MeshVersionFormatted" || token == "Dimension") {
+            (void)nextToken(in);
+        } else {
+            throw std::runtime_error("Unsupported .mesh section in raw reader: " + token);
+        }
+    }
+}
+
+void saveMeshFileRaw(const std::string& meshFileName,
+                     const std::vector<Vec3>& verts,
+                     const std::vector<MeshBlock::Hex>& hexes) {
+    std::ofstream out(meshFileName);
+    if (!out) {
+        throw std::runtime_error("Failed to open mesh file for writing: " + meshFileName);
+    }
+
+    out << "MeshVersionFormatted 1\n";
+    out << "Dimension 3\n";
+    out << "Vertices " << verts.size() << "\n";
+    out << std::setprecision(17);
+    for (const Vec3& p : verts) {
+        out << p[0] << ' ' << p[1] << ' ' << p[2] << " 0\n";
+    }
+
+    out << "Hexahedra " << hexes.size() << "\n";
+    for (const MeshBlock::Hex& hex : hexes) {
+        for (uint32_t i = 0; i < 8; ++i) {
+            out << (hex[i] + 1) << ' ';
+        }
+        out << "0\n";
+    }
+    out << "End\n";
 }
 
 // 轻量目录创建工具，避免在旧 MinGW 环境中依赖 std::filesystem。
@@ -186,30 +277,35 @@ Mesh::Mesh(const std::string& meshFileName, const ClusteringParams& params) {
     loadMeshFile(meshFileName, params);
 }
 
-Mesh::Mesh(MeshBlock sourceBlock, std::vector<MeshBlock> meshBlocks)
-    : source(std::move(sourceBlock)),
-      blocks(std::move(meshBlocks)) {}
+Mesh::Mesh(std::vector<Vec3> positions,
+           std::vector<MeshBlock::Hex> cells,
+           const ClusteringParams& params)
+    : verts(std::move(positions)),
+      hexes(std::move(cells)),
+      clusteringParams(params) {}
 
 void Mesh::clear() {
-    source.clear();
-    blocks.clear();
+    verts.clear();
+    hexes.clear();
 }
 
 void Mesh::loadMeshFile(const std::string& meshFileName, const ClusteringParams& params) {
     clear();
 
     // source 保存完整输入网格；blocks 保存 AABB 分割后的局部块。
-    source.loadMeshFile(meshFileName);
-    blocks = buildClusteredMeshBlocks(source.vertsPos, source.cellVerts, params);
+    clusteringParams = params;
+    readMeshFileRaw(meshFileName, verts, hexes);
+
 }
 
 void Mesh::saveMeshFile(const std::string& meshFileName) const {
-    source.saveMeshFile(meshFileName);
+    saveMeshFileRaw(meshFileName, verts, hexes);
 }
 
 void Mesh::saveBlocks(const std::string& outputDirectory,
                       const std::string& prefix) const {
     makeDirectories(outputDirectory);
+    const std::vector<MeshBlock> blocks = buildClusteredMeshBlocks(verts, hexes, clusteringParams);
 
     // 每个 block 输出一份局部 .mesh 和一份 core/ribbon 标签文件。
     for (std::size_t i = 0; i < blocks.size(); ++i) {
@@ -223,38 +319,37 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu, MeshSubdivisionTiming* timing)
     MeshSubdivisionTiming localTiming;
     const auto totalBegin = std::chrono::steady_clock::now();
 
-    const std::vector<MeshBlock>* inputBlocks = &blocks;
-    std::vector<MeshBlock> fallbackBlocks;
-    if (inputBlocks->empty() && !source.cellVerts.empty()) {
-        fallbackBlocks.push_back(source);
-        inputBlocks = &fallbackBlocks;
-    }
+    const auto buildBlocksBegin = std::chrono::steady_clock::now();
+    const std::vector<MeshBlock> inputBlocks =
+        buildClusteredMeshBlocks(verts, hexes, clusteringParams);
+    const auto buildBlocksEnd = std::chrono::steady_clock::now();
+    localTiming.buildBlocksMs = elapsedMs(buildBlocksBegin, buildBlocksEnd);
 
     std::unordered_map<SubdivisionVertexKey, uint32_t, SubdivisionVertexKeyHash> globalVertexMap;
     std::vector<Vec3> mergedVerts;
     std::vector<MeshBlock::Hex> mergedCells;
     std::vector<uint32_t> mergedGlobalCellIds;
 
-    for (const MeshBlock& block : *inputBlocks) {
+    for (const MeshBlock& block : inputBlocks) {
         if (block.cellVerts.empty()) {
             continue;
         }
 
         MeshBlockSubdivisionTiming blockTiming;
-        const MeshBlock subdivided = useGpu
-            ? meshblock::catmullClarkSubdivideGpu(block, &blockTiming)
-            : meshblock::catmullClarkSubdivideCpu(block, &blockTiming);
+        const MeshBlockSubdivisionResult subdivided = useGpu
+            ? meshblock::catmullClarkSubdivideGpuRaw(block, &blockTiming)
+            : meshblock::catmullClarkSubdivideCpuRaw(block, &blockTiming);
         localTiming.blocks.add(blockTiming);
         ++localTiming.processedBlocks;
 
         const auto mergeBegin = std::chrono::steady_clock::now();
         const uint32_t coreChildCells = static_cast<uint32_t>(
-            std::min<std::size_t>(std::size_t(block.coreCellCount) * 8, subdivided.cellVerts.size()));
-        std::vector<uint32_t> localToMerged(subdivided.vertsPos.size(), std::numeric_limits<uint32_t>::max());
+            std::min<std::size_t>(std::size_t(block.coreCellCount) * 8, subdivided.cells.size()));
+        std::vector<uint32_t> localToMerged(subdivided.verts.size(), std::numeric_limits<uint32_t>::max());
 
         for (uint32_t childCell = 0; childCell < coreChildCells; ++childCell) {
             MeshBlock::Hex mergedHex{};
-            const MeshBlock::Hex& localHex = subdivided.cellVerts[childCell];
+            const MeshBlock::Hex& localHex = subdivided.cells[childCell];
             for (uint32_t i = 0; i < 8; ++i) {
                 const uint32_t localVertex = localHex[i];
                 uint32_t mergedVertex = localToMerged[localVertex];
@@ -264,10 +359,10 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu, MeshSubdivisionTiming* timing)
                     if (it == globalVertexMap.end()) {
                         mergedVertex = static_cast<uint32_t>(mergedVerts.size());
                         globalVertexMap.emplace(key, mergedVertex);
-                        mergedVerts.push_back(subdivided.vertsPos[localVertex]);
+                        mergedVerts.push_back(subdivided.verts[localVertex]);
                     } else {
                         mergedVertex = it->second;
-                        mergedVerts[mergedVertex] = subdivided.vertsPos[localVertex];
+                        mergedVerts[mergedVertex] = subdivided.verts[localVertex];
                     }
                     localToMerged[localVertex] = mergedVertex;
                 }
@@ -283,11 +378,11 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu, MeshSubdivisionTiming* timing)
 
     Mesh result;
     const auto finalBuildBegin = std::chrono::steady_clock::now();
-    result.source.buildFromHexes(std::move(mergedVerts), std::move(mergedCells));
+    result.verts = std::move(mergedVerts);
+    result.hexes = std::move(mergedCells);
+    result.clusteringParams = clusteringParams;
     const auto finalBuildEnd = std::chrono::steady_clock::now();
-    localTiming.finalBuildTcsrTcscMs = elapsedMs(finalBuildBegin, finalBuildEnd);
-    result.source.globalCellIds = std::move(mergedGlobalCellIds);
-    result.source.coreCellCount = static_cast<uint32_t>(result.source.cellVerts.size());
+    localTiming.finalRawAssemblyMs = elapsedMs(finalBuildBegin, finalBuildEnd);
     localTiming.totalMs = elapsedMs(totalBegin, std::chrono::steady_clock::now());
     if (timing != nullptr) {
         *timing = localTiming;
@@ -312,24 +407,9 @@ Mesh Mesh::catmullClarkSubdivideGpu(MeshSubdivisionTiming* timing) const {
 }
 
 void Mesh::printSummary() const {
-    std::size_t totalCoreCells = 0;
-    std::size_t totalRibbonCells = 0;
-    std::size_t totalBlockCells = 0;
-
-    for (const MeshBlock& block : blocks) {
-        const MeshBlockStats s = block.stats();
-        totalCoreCells += s.coreCells;
-        totalRibbonCells += s.ribbonCells;
-        totalBlockCells += s.numCells;
-    }
-
     std::cout << "Mesh summary\n";
-    std::cout << "  source vertices: " << source.vertsPos.size() << '\n';
-    std::cout << "  source cells:    " << source.cellVerts.size() << '\n';
-    std::cout << "  blocks:          " << blocks.size() << '\n';
-    std::cout << "  total core cells:   " << totalCoreCells << '\n';
-    std::cout << "  total ribbon cells: " << totalRibbonCells << '\n';
-    std::cout << "  total block cells:  " << totalBlockCells << '\n';
+    std::cout << "  source vertices: " << verts.size() << '\n';
+    std::cout << "  source cells:    " << hexes.size() << '\n';
 }
 
 } // namespace meshblock

@@ -5,8 +5,9 @@ import subprocess
 from pathlib import Path
 
 
-def run_command(cmd, cwd, capture=False):
-    print("[run]", " ".join(str(x) for x in cmd))
+def run_command(cmd, cwd, capture=False, echo=True, print_captured=True):
+    if echo:
+        print("[run]", " ".join(str(x) for x in cmd))
     if capture:
         result = subprocess.run(
             cmd,
@@ -16,7 +17,8 @@ def run_command(cmd, cwd, capture=False):
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )
-        print(result.stdout, end="")
+        if print_captured:
+            print(result.stdout, end="")
         return result.stdout
 
     subprocess.run(cmd, cwd=cwd, check=True)
@@ -73,6 +75,43 @@ def parse_timing(output):
     return timings
 
 
+def parse_mesh_sizes(output):
+    mesh_size = {}
+    subdivided_size = {}
+    for line in output.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("source vertices:"):
+            mesh_size["vertices"] = int(stripped.split(":", 1)[1].strip())
+        elif stripped.startswith("source cells:"):
+            mesh_size["cells"] = int(stripped.split(":", 1)[1].strip())
+        elif stripped.startswith("subdivided vertices:"):
+            subdivided_size["vertices"] = int(stripped.split(":", 1)[1].strip())
+        elif stripped.startswith("subdivided cells:"):
+            subdivided_size["cells"] = int(stripped.split(":", 1)[1].strip())
+    return mesh_size, subdivided_size
+
+
+def print_concise_timing(mesh_size, subdivided_size, timings, detail_path):
+    if mesh_size:
+        print("Mesh")
+        if "vertices" in mesh_size:
+            print(f"  vertices: {mesh_size['vertices']}")
+        if "cells" in mesh_size:
+            print(f"  cells: {mesh_size['cells']}")
+    if subdivided_size:
+        print("Subdivided Mesh")
+        if "vertices" in subdivided_size:
+            print(f"  vertices: {subdivided_size['vertices']}")
+        if "cells" in subdivided_size:
+            print(f"  cells: {subdivided_size['cells']}")
+    print("Timing")
+    for key in ("read mesh", "clustering", "subdivide mesh"):
+        value = timings.get(key)
+        if value is not None:
+            print(f"  {key}: {value} ms")
+    print(f"[detail] {detail_path}")
+
+
 def parse_blocks(output):
     blocks = []
     for line in output.splitlines():
@@ -100,7 +139,18 @@ def main():
         description="Run mesh read, clustering, TCSR/TCSC build, and optional CC subdivision."
     )
     parser.add_argument("mesh", help="Input .mesh path, e.g. input/rockerarm_subdiv_2.mesh")
-    parser.add_argument("-k", "--clusters", type=int, default=4, help="Number of clustering blocks.")
+    parser.add_argument(
+        "-k",
+        "--clusters",
+        default="auto",
+        help="Number of clustering blocks. Use 'auto' to choose ceil(cells / target-cells-per-block).",
+    )
+    parser.add_argument(
+        "--target-cells-per-block",
+        type=int,
+        default=100000,
+        help="Adaptive clustering target used when --clusters=auto.",
+    )
     parser.add_argument(
         "--device",
         choices=["cpu", "gpu"],
@@ -136,6 +186,8 @@ def main():
     output_mesh = output_root / "source.mesh"
     subdiv_mesh = output_root / "after_subdiv.mesh"
     log_path = output_root / "pipeline.log"
+    detail_path = output_root / "timing_detail.txt"
+    build_log_path = output_root / "build.log"
     summary_path = output_root / "summary.json"
 
     build_dir = root / (args.build_dir or ("build_cuda" if args.device == "gpu" else "build_cpu"))
@@ -146,11 +198,26 @@ def main():
         clean_path(blocks_dir)
         clean_path(subdiv_mesh)
         clean_path(log_path)
+        clean_path(detail_path)
+        clean_path(build_log_path)
         clean_path(summary_path)
 
     if not args.skip_build:
-        run_command(configure_command(root, build_dir, args.device), cwd=root)
-        run_command(["cmake", "--build", str(build_dir), "--config", args.config], cwd=root)
+        configure_output = run_command(
+            configure_command(root, build_dir, args.device),
+            cwd=root,
+            capture=True,
+            echo=False,
+            print_captured=False,
+        )
+        build_output = run_command(
+            ["cmake", "--build", str(build_dir), "--config", args.config],
+            cwd=root,
+            capture=True,
+            echo=False,
+            print_captured=False,
+        )
+        build_log_path.write_text(configure_output + build_output, encoding="utf-8")
 
     exe = executable_path(build_dir, args.config)
     if not exe.exists():
@@ -162,6 +229,8 @@ def main():
         str(output_mesh),
         str(blocks_dir),
         str(args.clusters),
+        "--target-cells-per-block",
+        str(args.target_cells_per_block),
     ]
     if args.write_subdiv or args.profile_subdiv:
         if args.profile_subdiv:
@@ -177,26 +246,31 @@ def main():
             args.device,
         ]
 
-    output = run_command(cmd, cwd=root, capture=True)
+    output = run_command(cmd, cwd=root, capture=True, echo=False, print_captured=False)
     log_path.write_text(output, encoding="utf-8")
+    detail_path.write_text(output, encoding="utf-8")
+    timings = parse_timing(output)
+    mesh_size, subdivided_size = parse_mesh_sizes(output)
+    print_concise_timing(mesh_size, subdivided_size, timings, detail_path)
 
     summary = {
         "input": str(input_path),
         "device": args.device,
         "note": "GPU mode enables existing CUDA kernels and uses CUDA MeshBlock subdivision when subdivision profiling/output is requested.",
         "clusters": args.clusters,
+        "target_cells_per_block": args.target_cells_per_block,
         "output_mesh": str(output_mesh),
         "blocks_dir": str(blocks_dir),
         "subdivided_mesh": str(subdiv_mesh) if args.write_subdiv and not args.no_subdiv_output else None,
-        "timing_ms": parse_timing(output),
+        "mesh_size": mesh_size,
+        "subdivided_mesh_size": subdivided_size,
+        "timing_ms": timings,
         "blocks": parse_blocks(output),
         "log": str(log_path),
+        "detail": str(detail_path),
+        "build_log": str(build_log_path) if not args.skip_build else None,
     }
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-
-    print("[summary]", summary_path)
-    if args.write_subdiv:
-        print("[subdivided]", subdiv_mesh)
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ namespace meshblock {
 // 构建空间二叉 AABB 切分，再通过 face adjacency 做单连通修复。
 struct ClusteringParams {
     uint32_t clusterCount = CONFIG_DEFAULT_CLUSTER_COUNT;
+    uint32_t targetCellsPerCluster = CONFIG_DEFAULT_TARGET_CELLS_PER_CLUSTER;
     bool enableBoundaryRefinement = CONFIG_DEFAULT_ENABLE_BOUNDARY_REFINEMENT;
     uint32_t boundaryRefinementIterations = CONFIG_DEFAULT_BOUNDARY_REFINEMENT_ITERATIONS;
     double boundaryRefinementBalanceTolerance = CONFIG_DEFAULT_BOUNDARY_REFINEMENT_BALANCE_TOLERANCE;

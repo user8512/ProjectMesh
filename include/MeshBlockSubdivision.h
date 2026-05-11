@@ -4,6 +4,12 @@
 
 namespace meshblock {
 
+struct MeshBlockSubdivisionResult {
+    std::vector<Vec3> verts;
+    std::vector<MeshBlock::Hex> cells;
+    uint32_t coreCellCount = 0;
+};
+
 struct MeshBlockSubdivisionTiming {
     double totalMs = 0.0;
     double hostPrepareMs = 0.0;
@@ -34,5 +40,9 @@ MeshBlock catmullClarkSubdivideCpu(const MeshBlock& block);
 MeshBlock catmullClarkSubdivideGpu(const MeshBlock& block);
 MeshBlock catmullClarkSubdivideCpu(const MeshBlock& block, MeshBlockSubdivisionTiming* timing);
 MeshBlock catmullClarkSubdivideGpu(const MeshBlock& block, MeshBlockSubdivisionTiming* timing);
+MeshBlockSubdivisionResult catmullClarkSubdivideCpuRaw(const MeshBlock& block,
+                                                       MeshBlockSubdivisionTiming* timing);
+MeshBlockSubdivisionResult catmullClarkSubdivideGpuRaw(const MeshBlock& block,
+                                                       MeshBlockSubdivisionTiming* timing);
 
 } // namespace meshblock

@@ -7,6 +7,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace meshblock {
@@ -546,7 +547,8 @@ __global__ void buildChildCellsKernel(
 
 } // namespace
 
-MeshBlock catmullClarkSubdivideCuda(const MeshBlock& block, MeshBlockSubdivisionTiming* timing) {
+MeshBlockSubdivisionResult catmullClarkSubdivideCudaRaw(const MeshBlock& block,
+                                                        MeshBlockSubdivisionTiming* timing) {
     MeshBlockSubdivisionTiming localTiming;
     const auto totalBegin = std::chrono::steady_clock::now();
 
@@ -743,30 +745,11 @@ MeshBlock catmullClarkSubdivideCuda(const MeshBlock& block, MeshBlockSubdivision
         const auto downloadEnd = std::chrono::steady_clock::now();
         localTiming.gpuDownloadMs = elapsedMs(downloadBegin, downloadEnd);
 
-        MeshBlock subdivided;
-        const auto buildBegin = std::chrono::steady_clock::now();
-        subdivided.buildFromHexes(toHostVec3(hostOutVerts), toHostHex(hostOutCells));
-        const auto buildEnd = std::chrono::steady_clock::now();
-        localTiming.buildTcsrTcscMs = elapsedMs(buildBegin, buildEnd);
-        subdivided.blockId = block.blockId;
-        subdivided.coreCellCount = static_cast<uint32_t>(
-            std::min<std::size_t>(std::size_t(block.coreCellCount) * 8, subdivided.cellVerts.size()));
-
-        const auto globalIdsBegin = std::chrono::steady_clock::now();
-        subdivided.globalCellIds.resize(subdivided.cellVerts.size());
-        for (uint32_t c = 0; c < cellCount; ++c) {
-            const uint32_t parentGlobal = c < block.globalCellIds.size() ? block.globalCellIds[c] : c;
-            for (uint32_t child = 0; child < 8; ++child) {
-                const std::size_t out = std::size_t(c) * 8 + child;
-                const uint64_t nextGlobal = uint64_t(parentGlobal) * 8 + child;
-                subdivided.globalCellIds[out] =
-                    nextGlobal <= std::numeric_limits<uint32_t>::max()
-                        ? static_cast<uint32_t>(nextGlobal)
-                        : static_cast<uint32_t>(out);
-            }
-        }
-        const auto globalIdsEnd = std::chrono::steady_clock::now();
-        localTiming.globalIdsMs = elapsedMs(globalIdsBegin, globalIdsEnd);
+        MeshBlockSubdivisionResult result;
+        result.verts = toHostVec3(hostOutVerts);
+        result.cells = toHostHex(hostOutCells);
+        result.coreCellCount = static_cast<uint32_t>(
+            std::min<std::size_t>(std::size_t(block.coreCellCount) * 8, result.cells.size()));
         localTiming.totalMs = elapsedMs(totalBegin, std::chrono::steady_clock::now());
         if (timing != nullptr) {
             *timing = localTiming;
@@ -796,7 +779,7 @@ MeshBlock catmullClarkSubdivideCuda(const MeshBlock& block, MeshBlockSubdivision
         cudaFree(deviceEdgeCenters);
         cudaFree(deviceCellPoints);
         cudaFree(deviceVerts);
-        return subdivided;
+        return result;
     } catch (...) {
         cudaFree(deviceFaceOnSurf);
         cudaFree(deviceEdgeOnSurf);
@@ -824,6 +807,25 @@ MeshBlock catmullClarkSubdivideCuda(const MeshBlock& block, MeshBlockSubdivision
         cudaFree(deviceVerts);
         throw;
     }
+}
+
+MeshBlock catmullClarkSubdivideCuda(const MeshBlock& block, MeshBlockSubdivisionTiming* timing) {
+    MeshBlockSubdivisionTiming rawTiming;
+    MeshBlockSubdivisionResult raw = catmullClarkSubdivideCudaRaw(block, &rawTiming);
+
+    const auto buildBegin = std::chrono::steady_clock::now();
+    MeshBlock subdivided;
+    subdivided.buildFromHexes(std::move(raw.verts), std::move(raw.cells));
+    const auto buildEnd = std::chrono::steady_clock::now();
+    rawTiming.buildTcsrTcscMs += elapsedMs(buildBegin, buildEnd);
+    rawTiming.totalMs += rawTiming.buildTcsrTcscMs;
+
+    subdivided.blockId = block.blockId;
+    subdivided.coreCellCount = raw.coreCellCount;
+    if (timing != nullptr) {
+        *timing = rawTiming;
+    }
+    return subdivided;
 }
 
 MeshBlock catmullClarkSubdivideCuda(const MeshBlock& block) {

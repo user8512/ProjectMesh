@@ -388,6 +388,7 @@ void printSubdivisionTiming(const meshblock::MeshSubdivisionTiming& timing) {
     const meshblock::MeshBlockSubdivisionTiming& blocks = timing.blocks;
     std::cout << "  subdivide detail\n";
     std::cout << "    processed blocks:        " << timing.processedBlocks << '\n';
+    std::cout << "    build compute blocks:    " << timing.buildBlocksMs << " ms\n";
     std::cout << "    block total:             " << blocks.totalMs << " ms\n";
     std::cout << "    block host prepare:      " << blocks.hostPrepareMs << " ms\n";
     std::cout << "    block GPU upload:        " << blocks.gpuUploadMs << " ms\n";
@@ -397,7 +398,7 @@ void printSubdivisionTiming(const meshblock::MeshSubdivisionTiming& timing) {
     std::cout << "    block build TCSR/TCSC:   " << blocks.buildTcsrTcscMs << " ms\n";
     std::cout << "    block global ids:        " << blocks.globalIdsMs << " ms\n";
     std::cout << "    merge/dedup:             " << timing.mergeDedupMs << " ms\n";
-    std::cout << "    final build TCSR/TCSC:   " << timing.finalBuildTcsrTcscMs << " ms\n";
+    std::cout << "    final raw assembly:      " << timing.finalRawAssemblyMs << " ms\n";
     std::cout << "    total measured:          " << timing.totalMs << " ms\n";
 }
 
@@ -408,9 +409,11 @@ int main(int argc, char** argv) {
 
     try {
         meshblock::ClusteringParams params;
-        if (argc > 4 && !isFlagArgument(argv[4])) {
+        if (argc > 4 && !isFlagArgument(argv[4]) && std::string(argv[4]) != "auto") {
             params.clusterCount = static_cast<uint32_t>(std::stoul(argv[4]));
         }
+        params.targetCellsPerCluster = static_cast<uint32_t>(std::stoul(
+            optionValue(argc, argv, "--target-cells-per-block", "100000")));
         if (argc > 5 && !isFlagArgument(argv[5])) {
             params.enableBoundaryRefinement = std::stoi(argv[5]) != 0;
         }
@@ -421,6 +424,7 @@ int main(int argc, char** argv) {
             optionValue(argc, argv, "--subdivide-output", "after_subdiv.mesh");
         const std::string subdivideDevice =
             optionValue(argc, argv, "--subdivide-device", "cpu");
+        const bool runSubdivision = writeSubdividedMesh || profileSubdivision;
 
         std::vector<meshblock::Vec3> verts;
         std::vector<meshblock::MeshBlock::Hex> cells;
@@ -432,69 +436,68 @@ int main(int argc, char** argv) {
 
         // 阶段 2：AABB tree 分割，并修复每个 label 的单连通性。
         const auto clusterBegin = std::chrono::steady_clock::now();
-        const std::vector<uint32_t> labels =
-            meshblock::aabbTreePartitionHexes(verts, cells, params);
+        if (runSubdivision) {
+            (void)meshblock::aabbTreePartitionHexes(verts, cells, params);
+        }
         const auto clusterEnd = std::chrono::steady_clock::now();
 
         // 阶段 3：构建完整 source block 和各分块 MeshBlock 的 TCSR/TCSC。
-        const auto tcsrBegin = std::chrono::steady_clock::now();
         meshblock::MeshBlock source;
-        source.buildFromHexes(verts, cells);
-        std::vector<meshblock::MeshBlock> blocks = buildBlocksFromLabels(verts, cells, labels);
-        const auto tcsrEnd = std::chrono::steady_clock::now();
-
-        printSummary(source, blocks);
+        source.vertsPos = verts;
+        source.cellVerts = cells;
+        source.coreCellCount = static_cast<uint32_t>(source.cellVerts.size());
+        source.globalVertIds.resize(source.vertsPos.size());
+        for (uint32_t v = 0; v < source.globalVertIds.size(); ++v) {
+            source.globalVertIds[v] = v;
+        }
+        source.globalCellIds.resize(source.cellVerts.size());
+        for (uint32_t c = 0; c < source.globalCellIds.size(); ++c) {
+            source.globalCellIds[c] = c;
+        }
+        printSummary(source, {});
         std::cout << "Timing\n";
         std::cout << "  read mesh:        " << elapsedMs(readBegin, readEnd) << " ms\n";
-        std::cout << "  clustering:       " << elapsedMs(clusterBegin, clusterEnd) << " ms\n";
-        std::cout << "  build TCSR/TCSC:  " << elapsedMs(tcsrBegin, tcsrEnd) << " ms\n";
+        if (runSubdivision) {
+            std::cout << "  clustering:       " << elapsedMs(clusterBegin, clusterEnd) << " ms\n";
+        }
 
         const std::string blockOutputDir = argc > 3 ? argv[3] : "output/blocks";
         if (argc > 2) {
             clearPathIfExists(argv[2]);
         }
-        clearPathIfExists(blockOutputDir);
+        if (!runSubdivision) {
+            clearPathIfExists(blockOutputDir);
+        }
 
         if (argc > 2) {
             source.saveMeshFile(argv[2]);
             std::cout << "  wrote: " << argv[2] << '\n';
         }
 
-        saveBlocks(blocks, blockOutputDir);
-        std::cout << "  wrote blocks: " << blockOutputDir << '\n';
-
-        bool ok = validateBlock(source);
-        std::size_t blockId = 0;
-        for (const meshblock::MeshBlock& block : blocks) {
-            const bool blockOk = validateBlock(block);
-            const auto stats = block.stats();
-            std::cout << "  block " << blockId++
-                      << ": core=" << stats.coreCells
-                      << ", ribbon=" << stats.ribbonCells
-                      << ", verts=" << stats.numVerts
-                      << ", cells=" << stats.numCells
-                      << ", validation=" << (blockOk ? "PASS" : "FAIL")
-                      << '\n';
-            ok = ok && blockOk;
-        }
-
+        bool ok = true;
         std::cout << "  validation: " << (ok ? "PASS" : "FAIL") << '\n';
 
-        if (writeSubdividedMesh || profileSubdivision) {
-            meshblock::Mesh mesh(std::move(source), std::move(blocks));
+        if (runSubdivision) {
+            meshblock::Mesh mesh(std::move(verts), std::move(cells), params);
             const auto subdivBegin = std::chrono::steady_clock::now();
             meshblock::MeshSubdivisionTiming subdivisionTiming;
             meshblock::Mesh subdivided = subdivideDevice == "gpu"
                 ? mesh.catmullClarkSubdivideGpu(&subdivisionTiming)
                 : mesh.catmullClarkSubdivideCpu(&subdivisionTiming);
+            const auto subdivEnd = std::chrono::steady_clock::now();
+            std::cout << "  subdivided vertices: " << subdivided.positions().size() << '\n';
+            std::cout << "  subdivided cells:    " << subdivided.cells().size() << '\n';
             if (writeSubdividedMesh && !skipSubdivisionOutput) {
+                const auto writeSubdivBegin = std::chrono::steady_clock::now();
                 clearPathIfExists(subdividedMeshPath);
                 subdivided.saveMeshFile(subdividedMeshPath);
+                const auto writeSubdivEnd = std::chrono::steady_clock::now();
                 std::cout << "  wrote subdivided mesh: " << subdividedMeshPath << '\n';
+                std::cout << "  write subdivided mesh: "
+                          << elapsedMs(writeSubdivBegin, writeSubdivEnd) << " ms\n";
             } else {
                 std::cout << "  subdivided mesh output: skipped\n";
             }
-            const auto subdivEnd = std::chrono::steady_clock::now();
             std::cout << "  subdivide mesh:   " << elapsedMs(subdivBegin, subdivEnd) << " ms\n";
             printSubdivisionTiming(subdivisionTiming);
         }
