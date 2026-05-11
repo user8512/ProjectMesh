@@ -19,8 +19,11 @@ namespace meshblock {
 inline constexpr uint32_t CONFIG_DEFAULT_CLUSTER_COUNT = 0;
 inline constexpr uint32_t CONFIG_DEFAULT_TARGET_CELLS_PER_CLUSTER = 100000;
 
-// Whether boundary smoothing refinement is enabled by default.
-inline constexpr bool CONFIG_DEFAULT_ENABLE_BOUNDARY_REFINEMENT = true;
+// Fast CC subdivision path: AABB labels plus vertex-ribbon blocks are enough.
+// Connected-label repair and boundary smoothing can be enabled explicitly when
+// block shape quality is more important than preprocessing time.
+inline constexpr bool CONFIG_DEFAULT_ENABLE_BOUNDARY_REFINEMENT = false;
+inline constexpr bool CONFIG_DEFAULT_ENFORCE_CONNECTED_CLUSTERS = false;
 
 // Default number of boundary refinement iterations.
 inline constexpr uint32_t CONFIG_DEFAULT_BOUNDARY_REFINEMENT_ITERATIONS = 2;

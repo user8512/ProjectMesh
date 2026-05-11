@@ -38,6 +38,10 @@ public:
     Mesh catmullClarkSubdivideGpu() const;
     Mesh catmullClarkSubdivideCpu(MeshSubdivisionTiming* timing) const;
     Mesh catmullClarkSubdivideGpu(MeshSubdivisionTiming* timing) const;
+    Mesh catmullClarkSubdivideCpu(std::vector<RawMeshBlock> rawBlocks,
+                                  MeshSubdivisionTiming* timing) const;
+    Mesh catmullClarkSubdivideGpu(std::vector<RawMeshBlock> rawBlocks,
+                                  MeshSubdivisionTiming* timing) const;
     void clear();
     void printSummary() const;
 
@@ -49,7 +53,9 @@ private:
     std::vector<MeshBlock::Hex> hexes;
     ClusteringParams clusteringParams;
 
-    Mesh catmullClarkSubdivideImpl(bool useGpu, MeshSubdivisionTiming* timing) const;
+    Mesh catmullClarkSubdivideImpl(bool useGpu,
+                                   MeshSubdivisionTiming* timing,
+                                   std::vector<RawMeshBlock>* precomputedBlocks = nullptr) const;
 };
 
 } // namespace meshblock

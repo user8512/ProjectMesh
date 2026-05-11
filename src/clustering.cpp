@@ -6,13 +6,26 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <deque>
+#include <cstdlib>
+#include <iostream>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
 
 namespace meshblock {
 namespace {
+
+double elapsedMs(std::chrono::steady_clock::time_point begin,
+                 std::chrono::steady_clock::time_point end) {
+    return std::chrono::duration<double, std::milli>(end - begin).count();
+}
+
+bool clusteringTraceEnabled() {
+    const char* value = std::getenv("PROJECTMESH_TRACE_CLUSTERING");
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
 
 // 与 MeshBlock 中一致的六面体局部面定义。
 // 输入 hex 顶点顺序假设与当前内部约定一致。
@@ -544,62 +557,95 @@ std::vector<RawMeshBlock> buildClusteredRawMeshBlocks(
     }
 
     const uint32_t activeClusterCount = effectiveClusterCount(cells.size(), params);
+    const bool trace = clusteringTraceEnabled();
+    const auto totalBegin = std::chrono::steady_clock::now();
+
+    const auto centroidsBegin = std::chrono::steady_clock::now();
     const std::vector<Vec3> centroids = computeCellCentroids(verts, cells);
+    const auto centroidsEnd = std::chrono::steady_clock::now();
+
+    const auto partitionBegin = std::chrono::steady_clock::now();
     std::vector<uint32_t> labels = aabbTreePartitionCentroids(centroids, activeClusterCount);
-    const std::vector<std::vector<uint32_t>> adjacency = buildCellFaceAdjacency(cells);
-    labels = enforceConnectedLabels(std::move(labels), adjacency, activeClusterCount);
+    const auto partitionEnd = std::chrono::steady_clock::now();
+
+    const auto adjacencyBegin = std::chrono::steady_clock::now();
+    std::vector<std::vector<uint32_t>> adjacency;
+    if (params.enforceConnected || params.enableBoundaryRefinement) {
+        adjacency = buildCellFaceAdjacency(cells);
+    }
+    const auto adjacencyEnd = std::chrono::steady_clock::now();
+
+    const auto connected1Begin = std::chrono::steady_clock::now();
+    if (params.enforceConnected) {
+        labels = enforceConnectedLabels(std::move(labels), adjacency, activeClusterCount);
+    }
+    const auto connected1End = std::chrono::steady_clock::now();
+
+    const auto refineBegin = std::chrono::steady_clock::now();
     labels = refineBoundaryLabels(std::move(labels), adjacency, activeClusterCount, params);
-    labels = enforceConnectedLabels(std::move(labels), adjacency, activeClusterCount);
+    const auto refineEnd = std::chrono::steady_clock::now();
+
+    const auto connected2Begin = std::chrono::steady_clock::now();
+    if (params.enforceConnected) {
+        labels = enforceConnectedLabels(std::move(labels), adjacency, activeClusterCount);
+    }
+    const auto connected2End = std::chrono::steady_clock::now();
 
     uint32_t clusterCount = 0;
     for (uint32_t label : labels) {
         clusterCount = std::max(clusterCount, label + 1);
     }
 
+    const auto coreBegin = std::chrono::steady_clock::now();
     std::vector<std::vector<uint32_t>> coreCells(clusterCount);
     for (uint32_t c = 0; c < labels.size(); ++c) {
         coreCells[labels[c]].push_back(c);
     }
+    const auto coreEnd = std::chrono::steady_clock::now();
 
+    const auto vertexCellsBegin = std::chrono::steady_clock::now();
     const std::vector<std::vector<uint32_t>> vertexCells =
         buildVertexCells(static_cast<uint32_t>(verts.size()), cells);
+    const auto vertexCellsEnd = std::chrono::steady_clock::now();
 
     std::vector<RawMeshBlock> blocks;
     blocks.reserve(clusterCount);
 
+    const auto blockBuildBegin = std::chrono::steady_clock::now();
     for (uint32_t cluster = 0; cluster < clusterCount; ++cluster) {
         if (coreCells[cluster].empty()) {
             continue;
         }
 
-        std::vector<char> includeCell(cells.size(), 0);
-        std::vector<char> coreVert(verts.size(), 0);
+        std::vector<uint32_t> coreVerts;
+        coreVerts.reserve(coreCells[cluster].size() * 8);
+        std::vector<uint32_t> ribbonCells;
 
         for (uint32_t c : coreCells[cluster]) {
-            includeCell[c] = 1;
             for (uint32_t v : cells[c]) {
-                coreVert[v] = 1;
+                coreVerts.push_back(v);
             }
         }
+        std::sort(coreVerts.begin(), coreVerts.end());
+        coreVerts.erase(std::unique(coreVerts.begin(), coreVerts.end()), coreVerts.end());
 
-        for (uint32_t v = 0; v < coreVert.size(); ++v) {
-            if (!coreVert[v]) {
-                continue;
-            }
+        for (uint32_t v : coreVerts) {
             for (uint32_t adjacentCell : vertexCells[v]) {
-                includeCell[adjacentCell] = 1;
+                if (labels[adjacentCell] != cluster) {
+                    ribbonCells.push_back(adjacentCell);
+                }
             }
         }
+        std::sort(ribbonCells.begin(), ribbonCells.end());
+        ribbonCells.erase(std::unique(ribbonCells.begin(), ribbonCells.end()), ribbonCells.end());
 
         std::vector<uint32_t> orderedCells;
-        orderedCells.reserve(coreCells[cluster].size());
+        orderedCells.reserve(coreCells[cluster].size() + ribbonCells.size());
         for (uint32_t c : coreCells[cluster]) {
             orderedCells.push_back(c);
         }
-        for (uint32_t c = 0; c < includeCell.size(); ++c) {
-            if (includeCell[c] && labels[c] != cluster) {
-                orderedCells.push_back(c);
-            }
+        for (uint32_t c : ribbonCells) {
+            orderedCells.push_back(c);
         }
 
         std::unordered_map<uint32_t, uint32_t> globalToLocalVert;
@@ -645,6 +691,21 @@ std::vector<RawMeshBlock> buildClusteredRawMeshBlocks(
         raw.globalVertIds = std::move(globalVertIds);
         raw.globalCellIds = std::move(globalCellIds);
         blocks.push_back(std::move(raw));
+    }
+    const auto blockBuildEnd = std::chrono::steady_clock::now();
+
+    if (trace) {
+        std::cerr << "clustering detail\n";
+        std::cerr << "  centroids:       " << elapsedMs(centroidsBegin, centroidsEnd) << " ms\n";
+        std::cerr << "  partition:       " << elapsedMs(partitionBegin, partitionEnd) << " ms\n";
+        std::cerr << "  face adjacency:  " << elapsedMs(adjacencyBegin, adjacencyEnd) << " ms\n";
+        std::cerr << "  connected pass1: " << elapsedMs(connected1Begin, connected1End) << " ms\n";
+        std::cerr << "  refinement:      " << elapsedMs(refineBegin, refineEnd) << " ms\n";
+        std::cerr << "  connected pass2: " << elapsedMs(connected2Begin, connected2End) << " ms\n";
+        std::cerr << "  core lists:      " << elapsedMs(coreBegin, coreEnd) << " ms\n";
+        std::cerr << "  vertex cells:    " << elapsedMs(vertexCellsBegin, vertexCellsEnd) << " ms\n";
+        std::cerr << "  raw blocks:      " << elapsedMs(blockBuildBegin, blockBuildEnd) << " ms\n";
+        std::cerr << "  total:           " << elapsedMs(totalBegin, std::chrono::steady_clock::now()) << " ms\n";
     }
 
     return blocks;

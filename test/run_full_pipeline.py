@@ -154,8 +154,8 @@ def main():
     parser.add_argument(
         "--device",
         choices=["cpu", "gpu"],
-        default="cpu",
-        help="Build/run backend. GPU currently enables CUDA kernels where available; CC subdivision is CPU.",
+        default="gpu",
+        help="Build/run backend. Defaults to gpu; use --device cpu for the CPU path.",
     )
     parser.add_argument(
         "--write-subdiv",
@@ -165,12 +165,37 @@ def main():
     parser.add_argument(
         "--profile-subdiv",
         action="store_true",
-        help="Run CC subdivision and print split timing without requiring a subdivided mesh output file.",
+        help="Compatibility flag. CC subdivision profiling is enabled by default.",
+    )
+    parser.add_argument(
+        "--no-profile-subdiv",
+        action="store_true",
+        help="Skip CC subdivision and only run read/clustering.",
     )
     parser.add_argument(
         "--no-subdiv-output",
         action="store_true",
         help="Run subdivision timing but skip writing after_subdiv.mesh.",
+    )
+    parser.add_argument(
+        "--disable-boundary-refinement",
+        action="store_true",
+        help="Skip clustering boundary refinement; connected-label repair and ribbon cells are still used.",
+    )
+    parser.add_argument(
+        "--enable-boundary-refinement",
+        action="store_true",
+        help="Enable clustering boundary refinement.",
+    )
+    parser.add_argument(
+        "--disable-connected-repair",
+        action="store_true",
+        help="Skip face-adjacency connected-label repair. This is fastest but can produce disconnected blocks.",
+    )
+    parser.add_argument(
+        "--enable-connected-repair",
+        action="store_true",
+        help="Enable face-adjacency connected-label repair.",
     )
     parser.add_argument("--build-dir", default=None, help="Override CMake build directory.")
     parser.add_argument("--config", default="Release", help="CMake config for multi-config generators.")
@@ -232,8 +257,17 @@ def main():
         "--target-cells-per-block",
         str(args.target_cells_per_block),
     ]
-    if args.write_subdiv or args.profile_subdiv:
-        if args.profile_subdiv:
+    if args.disable_boundary_refinement:
+        cmd += ["--disable-boundary-refinement"]
+    if args.enable_boundary_refinement:
+        cmd += ["--enable-boundary-refinement"]
+    if args.disable_connected_repair:
+        cmd += ["--disable-connected-repair"]
+    if args.enable_connected_repair:
+        cmd += ["--enable-connected-repair"]
+    run_subdivision = not args.no_profile_subdiv
+    if args.write_subdiv or run_subdivision:
+        if run_subdivision:
             cmd += ["--profile-subdivide"]
         if args.no_subdiv_output:
             cmd += ["--no-subdivide-output"]

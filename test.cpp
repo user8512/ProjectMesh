@@ -415,6 +415,18 @@ int main(int argc, char** argv) {
         }
         params.targetCellsPerCluster = static_cast<uint32_t>(std::stoul(
             optionValue(argc, argv, "--target-cells-per-block", "100000")));
+        if (hasFlag(argc, argv, "--disable-boundary-refinement")) {
+            params.enableBoundaryRefinement = false;
+        }
+        if (hasFlag(argc, argv, "--enable-boundary-refinement")) {
+            params.enableBoundaryRefinement = true;
+        }
+        if (hasFlag(argc, argv, "--disable-connected-repair")) {
+            params.enforceConnected = false;
+        }
+        if (hasFlag(argc, argv, "--enable-connected-repair")) {
+            params.enforceConnected = true;
+        }
         if (argc > 5 && !isFlagArgument(argv[5])) {
             params.enableBoundaryRefinement = std::stoi(argv[5]) != 0;
         }
@@ -436,9 +448,10 @@ int main(int argc, char** argv) {
         const auto readEnd = std::chrono::steady_clock::now();
 
         // 阶段 2：AABB tree 分割，并修复每个 label 的单连通性。
+        std::vector<meshblock::RawMeshBlock> rawBlocks;
         const auto clusterBegin = std::chrono::steady_clock::now();
         if (runSubdivision) {
-            (void)meshblock::aabbTreePartitionHexes(verts, cells, params);
+            rawBlocks = meshblock::buildClusteredRawMeshBlocks(verts, cells, params);
         }
         const auto clusterEnd = std::chrono::steady_clock::now();
 
@@ -483,8 +496,8 @@ int main(int argc, char** argv) {
             const auto subdivBegin = std::chrono::steady_clock::now();
             meshblock::MeshSubdivisionTiming subdivisionTiming;
             meshblock::Mesh subdivided = subdivideDevice == "gpu"
-                ? mesh.catmullClarkSubdivideGpu(&subdivisionTiming)
-                : mesh.catmullClarkSubdivideCpu(&subdivisionTiming);
+                ? mesh.catmullClarkSubdivideGpu(std::move(rawBlocks), &subdivisionTiming)
+                : mesh.catmullClarkSubdivideCpu(std::move(rawBlocks), &subdivisionTiming);
             const auto subdivEnd = std::chrono::steady_clock::now();
             std::cout << "  subdivided vertices: " << subdivided.positions().size() << '\n';
             std::cout << "  subdivided cells:    " << subdivided.cells().size() << '\n';
