@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -95,6 +96,11 @@ std::vector<MeshBlock::Hex> toHostHex(const std::vector<CudaHex>& src) {
         }
     }
     return dst;
+}
+
+bool useSharedChildTopologyKernel() {
+    const char* value = std::getenv("PROJECTMESH_USE_SHARED_CHILD_TOPOLOGY");
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
 
 std::vector<Vec3> toHostVec3(const std::vector<CudaVec3>& src) {
@@ -545,6 +551,47 @@ __global__ void buildChildCellsKernel(
     outCells[outCell] = result;
 }
 
+__global__ void buildChildCellsSharedKernel(
+    const CudaHex* cells,
+    const CudaEdge* edges,
+    const uint32_t* cellFacesOffset,
+    const int32_t* cellFaces,
+    const uint32_t* faceEdgesOffset,
+    const int32_t* faceEdges,
+    CudaHex* outCells,
+    uint32_t vertexCount,
+    uint32_t edgeCount,
+    uint32_t faceCount,
+    uint32_t cellCount) {
+    __shared__ CudaHex sharedCells[32];
+
+    const uint32_t outCell = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t localParent = threadIdx.x >> 3;
+    const uint32_t cell = outCell / 8;
+    const uint32_t child = outCell % 8;
+    if ((threadIdx.x & 7u) == 0 && cell < cellCount) {
+        sharedCells[localParent] = cells[cell];
+    }
+    __syncthreads();
+    if (outCell >= cellCount * 8) return;
+
+    const uint32_t x = child & 1u;
+    const uint32_t y = (child >> 1) & 1u;
+    const uint32_t z = (child >> 2) & 1u;
+    const CudaHex hex = sharedCells[localParent];
+
+    CudaHex result{};
+    result.v[0] = latticePoint(hex, cell, x, y, z, edges, cellFacesOffset, cellFaces, faceEdgesOffset, faceEdges, vertexCount, edgeCount, faceCount);
+    result.v[1] = latticePoint(hex, cell, x + 1, y, z, edges, cellFacesOffset, cellFaces, faceEdgesOffset, faceEdges, vertexCount, edgeCount, faceCount);
+    result.v[2] = latticePoint(hex, cell, x + 1, y + 1, z, edges, cellFacesOffset, cellFaces, faceEdgesOffset, faceEdges, vertexCount, edgeCount, faceCount);
+    result.v[3] = latticePoint(hex, cell, x, y + 1, z, edges, cellFacesOffset, cellFaces, faceEdgesOffset, faceEdges, vertexCount, edgeCount, faceCount);
+    result.v[4] = latticePoint(hex, cell, x, y, z + 1, edges, cellFacesOffset, cellFaces, faceEdgesOffset, faceEdges, vertexCount, edgeCount, faceCount);
+    result.v[5] = latticePoint(hex, cell, x + 1, y, z + 1, edges, cellFacesOffset, cellFaces, faceEdgesOffset, faceEdges, vertexCount, edgeCount, faceCount);
+    result.v[6] = latticePoint(hex, cell, x + 1, y + 1, z + 1, edges, cellFacesOffset, cellFaces, faceEdgesOffset, faceEdges, vertexCount, edgeCount, faceCount);
+    result.v[7] = latticePoint(hex, cell, x, y + 1, z + 1, edges, cellFacesOffset, cellFaces, faceEdgesOffset, faceEdges, vertexCount, edgeCount, faceCount);
+    outCells[outCell] = result;
+}
+
 } // namespace
 
 MeshBlockSubdivisionResult catmullClarkSubdivideCudaRaw(const MeshBlock& block,
@@ -710,19 +757,35 @@ MeshBlockSubdivisionResult catmullClarkSubdivideCudaRaw(const MeshBlock& block,
         localTiming.pointComputeMs = elapsedMs(pointBegin, pointEnd);
 
         const auto topologyBegin = std::chrono::steady_clock::now();
-        buildChildCellsKernel<<<blocksFor(newCellCount), threads>>>(
-            deviceCells,
-            deviceEdges,
-            deviceCellFacesOffset,
-            deviceCellFaces,
-            deviceFaceEdgesOffset,
-            deviceFaceEdges,
-            deviceOutCells,
-            vertexCount,
-            edgeCount,
-            faceCount,
-            cellCount);
-        checkCuda(cudaGetLastError(), "buildChildCellsKernel launch");
+        if (useSharedChildTopologyKernel()) {
+            buildChildCellsSharedKernel<<<blocksFor(newCellCount), threads>>>(
+                deviceCells,
+                deviceEdges,
+                deviceCellFacesOffset,
+                deviceCellFaces,
+                deviceFaceEdgesOffset,
+                deviceFaceEdges,
+                deviceOutCells,
+                vertexCount,
+                edgeCount,
+                faceCount,
+                cellCount);
+            checkCuda(cudaGetLastError(), "buildChildCellsSharedKernel launch");
+        } else {
+            buildChildCellsKernel<<<blocksFor(newCellCount), threads>>>(
+                deviceCells,
+                deviceEdges,
+                deviceCellFacesOffset,
+                deviceCellFaces,
+                deviceFaceEdgesOffset,
+                deviceFaceEdges,
+                deviceOutCells,
+                vertexCount,
+                edgeCount,
+                faceCount,
+                cellCount);
+            checkCuda(cudaGetLastError(), "buildChildCellsKernel launch");
+        }
         checkCuda(cudaStreamSynchronize(0), "CUDA subdivision topology sync");
         const auto topologyEnd = std::chrono::steady_clock::now();
         localTiming.childTopologyMs = elapsedMs(topologyBegin, topologyEnd);
