@@ -19,9 +19,11 @@ struct MeshSubdivisionTiming {
     uint32_t pipelineDepth = 0;
 };
 
-// Global mesh container. The primary representation is raw vertex coordinates
-// plus hex cell vertex indices, matching the .mesh file layout. MeshBlock/TCSR
-// data is built for local blocks only when algorithms need connectivity.
+// 全局体网格容器。
+//
+// 主存储形式始终是“点坐标 + 六面体顶点索引”，与 .mesh 文件结构一致，
+// 便于输出、可视化和传给前端。MeshBlock/TCSR/TCSC 只作为计算阶段的
+// 临时局部结构存在，不长期挂在 Mesh 上。
 class Mesh {
 public:
     Mesh() = default;
@@ -53,6 +55,10 @@ private:
     std::vector<MeshBlock::Hex> hexes;
     ClusteringParams clusteringParams;
 
+    // 顶层 CC 体细分实现：
+    // 1. 根据 ClusteringParams 自动生成 RawMeshBlock。
+    // 2. 单 block 且无 ribbon 时直接返回局部细分结果，跳过 global id 合并。
+    // 3. 多 block 时逐块构建 TCSR/TCSC 并细分，再按全局 edge/face/cell slot 合并。
     Mesh catmullClarkSubdivideImpl(bool useGpu,
                                    MeshSubdivisionTiming* timing,
                                    std::vector<RawMeshBlock>* precomputedBlocks = nullptr) const;

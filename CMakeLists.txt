@@ -62,7 +62,7 @@ if(PROJECTMESH_ENABLE_CUDA)
     )
     target_compile_options(meshblock
         PRIVATE
-            $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr --expt-extended-lambda --default-stream=per-thread>
+            $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr --expt-extended-lambda --default-stream=per-thread -Xcompiler=/utf-8>
     )
     set_target_properties(meshblock PROPERTIES
         CUDA_SEPARABLE_COMPILATION ON

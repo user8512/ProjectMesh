@@ -3,30 +3,28 @@
 #include <cstdint>
 
 /*
- * Project-wide configuration.
+ * 项目级默认参数。
  *
- * CUDA is controlled only by the CMake option:
+ * CUDA 只由 CMake 选项控制：
  *   -DPROJECTMESH_ENABLE_CUDA=ON
  *
- * Do not use legacy ad-hoc CUDA macros. The current CUDA path accelerates only
- * selected kernels; unsupported topology construction stays on the CPU path.
+ * 运行时算法默认使用“完整网格点+六面体索引”作为主表示，只在细分等计算
+ * 需要局部拓扑时临时构建 MeshBlock/TCSR/TCSC。
  */
 
 namespace meshblock {
 
-// Default clustering target. A cluster count of 0 means "choose automatically"
-// from CONFIG_DEFAULT_TARGET_CELLS_PER_CLUSTER.
+// clusterCount=0 表示自动策略：
+// 小/中等网格走单 block fast path；超大网格按 targetCellsPerCluster 分块。
 inline constexpr uint32_t CONFIG_DEFAULT_CLUSTER_COUNT = 0;
 inline constexpr uint32_t CONFIG_DEFAULT_TARGET_CELLS_PER_CLUSTER = 200000;
 
-// In auto mode, meshes up to this size use one block and the single-block
-// subdivision fast path. Larger meshes are partitioned to avoid oversized
-// TCSR/TCSC construction and peak memory pressure.
+// auto 模式下，小于等于该体单元数量时不分块，直接走单 block 细分 fast path。
+// 超过该阈值时继续分块，避免单个超大 TCSR/TCSC 构建导致时间和内存失控。
 inline constexpr uint32_t CONFIG_DEFAULT_SINGLE_BLOCK_FAST_PATH_MAX_CELLS = 2000000;
 
-// Fast CC subdivision path: AABB labels plus vertex-ribbon blocks are enough.
-// Connected-label repair and boundary smoothing can be enabled explicitly when
-// block shape quality is more important than preprocessing time.
+// 默认关闭较重的连通修复和边界平滑；当前目标是交互编辑中的最短总耗时。
+// 如果更关心 block 形状质量，可在 ClusteringParams 或命令行中显式开启。
 inline constexpr bool CONFIG_DEFAULT_ENABLE_BOUNDARY_REFINEMENT = false;
 inline constexpr bool CONFIG_DEFAULT_ENFORCE_CONNECTED_CLUSTERS = false;
 

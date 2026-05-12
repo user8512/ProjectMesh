@@ -544,6 +544,8 @@ bool singleBlockFastPathDisabled() {
     return value != nullptr && std::string(value) != "0";
 }
 
+// 自动策略选择单 block 时，局部细分结果的局部 id 就是新 Mesh 的全局 id。
+// 因此可以完全跳过 global edge/face/cell slot 构建、跨 block 去重和合并。
 std::size_t onlyNonEmptyBlockIndex(const std::vector<RawMeshBlock>& blocks) {
     std::size_t found = blocks.size();
     for (std::size_t i = 0; i < blocks.size(); ++i) {

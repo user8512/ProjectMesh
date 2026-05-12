@@ -32,10 +32,11 @@ struct MeshBlockSubdivisionTiming {
     }
 };
 
-// CPU Catmull-Clark volume subdivision for one MeshBlock.
+// 单个 MeshBlock 上的 Catmull-Clark 体细分。
 //
-// This function does not modify the input block. The member function
-// MeshBlock::catmullClarkSubdivideCpu() delegates to this implementation.
+// Cpu/GpuRaw 返回“点坐标 + child hex 顶点索引”，不再为细分结果继续构建
+// TCSR/TCSC；顶层 Mesh 合并时只需要 raw 表示。非 Raw 版本保留给需要
+// 继续在 MeshBlock 上做局部拓扑计算的调用者。
 MeshBlock catmullClarkSubdivideCpu(const MeshBlock& block);
 MeshBlock catmullClarkSubdivideGpu(const MeshBlock& block);
 MeshBlock catmullClarkSubdivideCpu(const MeshBlock& block, MeshBlockSubdivisionTiming* timing);
@@ -44,7 +45,5 @@ MeshBlockSubdivisionResult catmullClarkSubdivideCpuRaw(const MeshBlock& block,
                                                        MeshBlockSubdivisionTiming* timing);
 MeshBlockSubdivisionResult catmullClarkSubdivideGpuRaw(const MeshBlock& block,
                                                        MeshBlockSubdivisionTiming* timing);
-MeshBlockSubdivisionResult catmullClarkSubdivideGpuPointsRaw(const MeshBlock& block,
-                                                             MeshBlockSubdivisionTiming* timing);
 
 } // namespace meshblock

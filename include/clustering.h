@@ -9,9 +9,16 @@
 namespace meshblock {
 
 struct ClusteringParams {
+    // clusterCount > 0 时使用显式块数；clusterCount == 0 时使用自动策略。
     uint32_t clusterCount = CONFIG_DEFAULT_CLUSTER_COUNT;
+
+    // 自动分块时每个 block 的目标 core cell 数。
     uint32_t targetCellsPerCluster = CONFIG_DEFAULT_TARGET_CELLS_PER_CLUSTER;
+
+    // 自动策略中，低于该规模直接使用单 block fast path。
     uint32_t singleBlockFastPathMaxCells = CONFIG_DEFAULT_SINGLE_BLOCK_FAST_PATH_MAX_CELLS;
+
+    // 这两个开关默认关闭以降低交互路径耗时；需要更规整 block 时再开启。
     bool enableBoundaryRefinement = CONFIG_DEFAULT_ENABLE_BOUNDARY_REFINEMENT;
     bool enforceConnected = CONFIG_DEFAULT_ENFORCE_CONNECTED_CLUSTERS;
     uint32_t boundaryRefinementIterations = CONFIG_DEFAULT_BOUNDARY_REFINEMENT_ITERATIONS;

@@ -41,8 +41,8 @@ uint32_t automaticSingleBlockMaxCells(const ClusteringParams& params) {
     return params.singleBlockFastPathMaxCells;
 }
 
-// 与 MeshBlock 中一致的六面体局部面定义。
-// 输入 hex 顶点顺序假设与当前内部约定一致。
+// 计算实际块数：显式 clusterCount 优先；auto 模式下小网格使用单块 fast path，
+// 大网格按目标块大小切分，避免单个超大 MeshBlock 构建成本失控。
 uint32_t effectiveClusterCount(std::size_t cellCount, const ClusteringParams& params) {
     if (cellCount == 0) {
         return 0;
@@ -72,7 +72,7 @@ constexpr uint32_t HEX_FACES[6][4] = {
     {3, 0, 4, 7}
 };
 
-// 无向四边形面 key：排序后的 4 个顶点编号用于识别共享面。
+// 鏃犲悜鍥涜竟褰㈤潰 key锛氭帓搴忓悗鐨?4 涓《鐐圭紪鍙风敤浜庤瘑鍒叡浜潰銆?
 struct FaceKey {
     std::array<uint32_t, 4> v{};
 
@@ -92,7 +92,7 @@ struct FaceKeyHash {
     }
 };
 
-// detached component 表示某个 label 下除最大连通分量外的小连通分量。
+// detached component 琛ㄧず鏌愪釜 label 涓嬮櫎鏈€澶ц繛閫氬垎閲忓鐨勫皬杩為€氬垎閲忋€?
 struct LabelComponent {
     uint32_t label = 0;
     std::vector<uint32_t> cells;
@@ -109,7 +109,7 @@ struct BoundaryMove {
 constexpr std::size_t CUDA_CENTROID_MIN_CELLS = 1000000;
 #endif
 
-// 六面体体心，用于 AABB 空间切分。
+// 鍏潰浣撲綋蹇冿紝鐢ㄤ簬 AABB 绌洪棿鍒囧垎銆?
 MeshBlock buildMeshBlockFromRaw(RawMeshBlock raw) {
     MeshBlock block;
     block.buildFromHexes(std::move(raw.verts), std::move(raw.cells), std::move(raw.cellCentroids));
@@ -128,7 +128,7 @@ Vec3 computeHexCentroid(const std::vector<Vec3>& verts, const MeshBlock::Hex& ce
     return centroid / 8.0;
 }
 
-// 为每个 cell 预计算体心。后续 AABB tree 只操作 cell id 和体心。
+// 涓烘瘡涓?cell 棰勮绠椾綋蹇冦€傚悗缁?AABB tree 鍙搷浣?cell id 鍜屼綋蹇冦€?
 std::vector<Vec3> computeCellCentroids(const std::vector<Vec3>& verts,
                                        const std::vector<MeshBlock::Hex>& cells) {
 #ifdef PROJECTMESH_ENABLE_CUDA
@@ -173,8 +173,8 @@ FaceKey makeFaceKey(const MeshBlock::Hex& cell, uint32_t localFace) {
     return key;
 }
 
-// 构建共享面邻接图。两个 cell 拥有相同 FaceKey 时认为它们 face-adjacent。
-// 这个邻接图用于单连通修复和 ribbon 构建中的辅助关系。
+// 鏋勫缓鍏变韩闈㈤偦鎺ュ浘銆備袱涓?cell 鎷ユ湁鐩稿悓 FaceKey 鏃惰涓哄畠浠?face-adjacent銆?
+// 杩欎釜閭绘帴鍥剧敤浜庡崟杩為€氫慨澶嶅拰 ribbon 鏋勫缓涓殑杈呭姪鍏崇郴銆?
 std::vector<std::vector<uint32_t>> buildCellFaceAdjacency(
     const std::vector<MeshBlock::Hex>& cells) {
     std::unordered_map<FaceKey, std::vector<uint32_t>, FaceKeyHash> faceCells;
@@ -200,8 +200,8 @@ std::vector<std::vector<uint32_t>> buildCellFaceAdjacency(
     return adjacency;
 }
 
-// vertex -> incident cells，用于 ribbon 扩张。
-// 当前 ribbon 规则是：core cell 所有顶点 incident 到的 cell 都加入 block。
+// vertex -> incident cells锛岀敤浜?ribbon 鎵╁紶銆?
+// 褰撳墠 ribbon 瑙勫垯鏄細core cell 鎵€鏈夐《鐐?incident 鍒扮殑 cell 閮藉姞鍏?block銆?
 std::vector<std::vector<uint32_t>> buildVertexCells(
     uint32_t vertexCount,
     const std::vector<MeshBlock::Hex>& cells) {
@@ -217,14 +217,14 @@ std::vector<std::vector<uint32_t>> buildVertexCells(
     return vertexCells;
 }
 
-// 强制每个 label 在 face-adjacency 意义下单连通。
+// 寮哄埗姣忎釜 label 鍦?face-adjacency 鎰忎箟涓嬪崟杩為€氥€?
 //
-// 对每个 label：
-// 1. BFS 找出所有连通分量。
-// 2. 保留最大分量。
-// 3. 将其它 detached 分量并入接触面最多的相邻 label。
+// 瀵规瘡涓?label锛?
+// 1. BFS 鎵惧嚭鎵€鏈夎繛閫氬垎閲忋€?
+// 2. 淇濈暀鏈€澶у垎閲忋€?
+// 3. 灏嗗叾瀹?detached 鍒嗛噺骞跺叆鎺ヨЕ闈㈡渶澶氱殑鐩搁偦 label銆?
 //
-// 注意：该步骤优先保证连通性，会牺牲严格的块大小均衡。
+// 娉ㄦ剰锛氳姝ラ浼樺厛淇濊瘉杩為€氭€э紝浼氱壓鐗蹭弗鏍肩殑鍧楀ぇ灏忓潎琛°€?
 std::vector<uint32_t> enforceConnectedLabels(
     std::vector<uint32_t> labels,
     const std::vector<std::vector<uint32_t>>& adjacency,
@@ -472,11 +472,11 @@ std::vector<uint32_t> refineBoundaryLabels(
     return labels;
 }
 
-// AABB tree 的递归节点切分。
+// AABB tree 鐨勯€掑綊鑺傜偣鍒囧垎銆?
 //
-// cellIds[begin, end) 表示当前节点包含的 cell。
-// leafCount 表示该节点最终需要切成多少个叶子块。
-// 切分策略为最长轴 + 按目标叶子数量比例进行 nth_element 中位数切分。
+// cellIds[begin, end) 琛ㄧず褰撳墠鑺傜偣鍖呭惈鐨?cell銆?
+// leafCount 琛ㄧず璇ヨ妭鐐规渶缁堥渶瑕佸垏鎴愬灏戜釜鍙跺瓙鍧椼€?
+// 鍒囧垎绛栫暐涓烘渶闀胯酱 + 鎸夌洰鏍囧彾瀛愭暟閲忔瘮渚嬭繘琛?nth_element 涓綅鏁板垏鍒嗐€?
 void splitAabbNode(std::vector<uint32_t>& cellIds,
                    uint32_t begin,
                    uint32_t end,
@@ -532,8 +532,8 @@ void splitAabbNode(std::vector<uint32_t>& cellIds,
     splitAabbNode(cellIds, split, end, labelBegin + leftLeafCount, rightLeafCount, centroids, labels);
 }
 
-// 对 cell 体心集合执行 AABB tree 分割，输出初始 labels。
-// 这里还没有考虑拓扑连通性，连通性由后续 enforceConnectedLabels() 修复。
+// 瀵?cell 浣撳績闆嗗悎鎵ц AABB tree 鍒嗗壊锛岃緭鍑哄垵濮?labels銆?
+// 杩欓噷杩樻病鏈夎€冭檻鎷撴墤杩為€氭€э紝杩為€氭€х敱鍚庣画 enforceConnectedLabels() 淇銆?
 std::vector<uint32_t> aabbTreePartitionCentroids(const std::vector<Vec3>& centroids,
                                                  uint32_t clusterCount) {
     if (centroids.empty()) {
@@ -563,7 +563,7 @@ std::vector<uint32_t> aabbTreePartitionCentroids(const std::vector<Vec3>& centro
 
 } // namespace
 
-// 对外分割接口：AABB 空间切分 + 共享面单连通修复。
+// 瀵瑰鍒嗗壊鎺ュ彛锛欰ABB 绌洪棿鍒囧垎 + 鍏变韩闈㈠崟杩為€氫慨澶嶃€?
 std::vector<uint32_t> aabbTreePartitionHexes(
     const std::vector<Vec3>& verts,
     const std::vector<MeshBlock::Hex>& cells,
@@ -584,11 +584,11 @@ std::vector<uint32_t> aabbTreePartitionHexes(
     return enforceConnectedLabels(std::move(labels), adjacency, clusterCount);
 }
 
-// 根据分割 labels 构建每个 MeshBlock。
+// 鏍规嵁鍒嗗壊 labels 鏋勫缓姣忎釜 MeshBlock銆?
 //
-// 每个 block 的 cell 顺序为：
-// 1. 当前 label 对应的 core cells。
-// 2. core 顶点 1-ring incident 到的非 core cells，作为 ribbon。
+// 姣忎釜 block 鐨?cell 椤哄簭涓猴細
+// 1. 褰撳墠 label 瀵瑰簲鐨?core cells銆?
+// 2. core 椤剁偣 1-ring incident 鍒扮殑闈?core cells锛屼綔涓?ribbon銆?
 std::vector<RawMeshBlock> buildClusteredRawMeshBlocks(
     const std::vector<Vec3>& verts,
     const std::vector<MeshBlock::Hex>& cells,

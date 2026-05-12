@@ -183,26 +183,6 @@ def main():
         action="store_true",
         help="Run subdivision timing but skip writing after_subdiv.mesh.",
     )
-    parser.add_argument(
-        "--disable-boundary-refinement",
-        action="store_true",
-        help="Skip clustering boundary refinement; connected-label repair and ribbon cells are still used.",
-    )
-    parser.add_argument(
-        "--enable-boundary-refinement",
-        action="store_true",
-        help="Enable clustering boundary refinement.",
-    )
-    parser.add_argument(
-        "--disable-connected-repair",
-        action="store_true",
-        help="Skip face-adjacency connected-label repair. This is fastest but can produce disconnected blocks.",
-    )
-    parser.add_argument(
-        "--enable-connected-repair",
-        action="store_true",
-        help="Enable face-adjacency connected-label repair.",
-    )
     parser.add_argument("--build-dir", default=None, help="Override CMake build directory.")
     parser.add_argument("--config", default="Release", help="CMake config for multi-config generators.")
     parser.add_argument("--skip-build", action="store_true", help="Skip CMake configure/build.")
@@ -265,14 +245,6 @@ def main():
         "--single-block-max-cells",
         str(args.single_block_max_cells),
     ]
-    if args.disable_boundary_refinement:
-        cmd += ["--disable-boundary-refinement"]
-    if args.enable_boundary_refinement:
-        cmd += ["--enable-boundary-refinement"]
-    if args.disable_connected_repair:
-        cmd += ["--disable-connected-repair"]
-    if args.enable_connected_repair:
-        cmd += ["--enable-connected-repair"]
     run_subdivision = not args.no_profile_subdiv
     if args.write_subdiv or run_subdivision:
         if run_subdivision:

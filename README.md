@@ -1,324 +1,205 @@
-# ProjectMeshTCSR
+# ProjectMesh
 
-这是一个面向六面体体网格的轻量 C++ 原型项目，用于从 `.mesh` 文件读取网格，构建 TCSR/TCSC 拓扑关系，并按 AABB tree 空间分割生成带 ribbon 的 `MeshBlock`。
+ProjectMesh 是一个面向六面体体网格的 C++/CUDA 原型项目。当前主流程是：
 
-当前版本已经移除了早期的 K-Means/区域生长聚类逻辑，只保留当前使用的 **AABB tree 分割 + 单连通修复**。
+1. 读取 MEDIT `.mesh` 文件中的 `Vertices` 和 `Hexahedra`。
+2. 以完整网格的“点坐标 + 六面体顶点索引”作为主表示。
+3. 执行 Catmull-Clark 体细分时，按需要临时构建 `MeshBlock` 的 TCSR/TCSC 拓扑。
+4. 小/中等网格走单 block fast path；超大网格走 AABB 聚类分块并在 block 上流水化细分。
+5. 合并得到新的“点坐标 + 六面体顶点索引”网格，可输出为 `.mesh`。
 
-## 功能概览
+## 当前能力
 
-- 读取 MEDIT 风格 `.mesh` 文件中的 `Vertices` 和 `Hexahedra`。
-- 构建六面体体网格的 TCSR top-down 关系：
-  - `edge -> vertex`
-  - `face -> edge`
-  - `cell -> face`
-- 构建对应 TCSC bottom-up 关系：
-  - `vertex -> edge`
-  - `edge -> face`
-  - `face -> cell`
-- 记录表面标记：
-  - `vertOnSurf`
-  - `edgeOnSurf`
-  - `faceOnSurf`
-- 使用 hex 体心构建 AABB tree 分割：
-  - 每个节点计算体心 AABB。
-  - 沿最长轴切分。
-  - 按目标叶子数量做中位数划分。
-- 对分割 label 做共享面意义下的单连通修复：
-  - 每个 label 保留最大连通分量。
-  - detached 小分量并入接触最多的相邻 label。
-- 为每个分块构建独立 `MeshBlock`：
-  - core cells：当前块拥有的体单元。
-  - ribbon cells：core cells 的所有顶点 incident 到的额外体单元。
-- 输出每个分块的 `.mesh` 和 core/ribbon 标签文件。
-- 提供 PyVista 可视化脚本查看 block 和全局分块结果。
+- 支持 MEDIT 风格 `.mesh` 文件读写。
+- 支持六面体体网格的 Catmull-Clark 体细分。
+- 支持纯 CPU 路径，便于没有 CUDA 环境的用户使用。
+- 支持 CUDA 路径，加速体心计算、局部 TCSR/TCSC 构建和 MeshBlock 上的 CC 细分核。
+- 支持自动执行策略：
+  - `cells <= 2,000,000`：默认不分块，直接走 single-block fast path，跳过跨 block 的 global id 合并。
+  - `cells > 2,000,000`：默认按每块约 `200,000` 个体单元分块，避免单个超大 TCSR/TCSC 构建失控。
+- 支持显式指定分块数，用于消融实验或应用侧控制。
 
 ## 目录结构
 
 ```text
 include/
-  MeshBlock.h       # 单个块的数据结构：几何、TCSR/TCSC、IO、统计信息
-  Mesh.h            # 完整 Mesh 容器，维护 sourceBlock 和分块 MeshBlock
-  clustering.h      # AABB tree 分块参数与接口
+  configure.h                    # 默认参数和 CUDA 开关说明
+  Mesh.h                         # 全局 Mesh 容器，主表示为点 + hex
+  MeshBlock.h                    # 局部块、TCSR/TCSC 拓扑和 .mesh 输出
+  MeshBlockSubdivision.h         # CPU/GPU CC 体细分接口
+  clustering.h                   # AABB 聚类和 RawMeshBlock 接口
+  *Cuda.cuh                      # CUDA 声明，仅在 PROJECTMESH_ENABLE_CUDA=ON 时使用
 
 src/
-  MeshBlock.cpp     # .mesh IO 与 TCSR/TCSC 构建实现
-  Mesh.cpp          # Mesh 容器与分块输出
-  clustering.cpp    # AABB 分割、单连通修复、labels -> MeshBlock
+  Mesh.cpp                       # 顶层读写、自动策略、分块细分和合并
+  MeshBlock.cpp                  # MeshBlock/TCSR/TCSC 构建
+  MeshBlockSubdivision.cpp       # CPU CC 体细分和 GPU fallback 包装
+  clustering.cpp                 # AABB 聚类、ribbon 构建、单 block raw block 快速构建
+  *Cuda.cu                       # CUDA 加速实现
 
-test/
-  visualize_blocks.py  # PyVista 可视化脚本
-  run_mesh_test.py     # 命令行测试辅助脚本
-
-input/
-  bunny_hex.mesh
-  uu.mesh
-
-output/
-  output.mesh
-  blocks/
-
-test.cpp
-CMakeLists.txt
-```
-
-## 依赖
-
-### C++
-
-- CMake >= 3.16
-- C++17 编译器
-- Eigen
-
-当前 CMake 使用项目内 Eigen：
-
-```text
-external/eigen-5.0.0
-```
-
-### Python 可视化
-
-当前测试环境：
-
-```text
-D:\Coding\anaconda3\python.exe
-Python 3.9.0
-PyVista 0.46.3
-```
-
-需要安装：
-
-```powershell
-pip install pyvista numpy
+test.cpp                         # 命令行测试程序
+test/run_full_pipeline.py        # 构建、运行、记录输出的测试脚本
+input/                           # 示例网格
+output/                          # 测试输出
 ```
 
 ## 构建
 
-在项目根目录执行：
+CPU 版本：
 
 ```powershell
-cmake -S . -B build
-cmake --build build --config Release
+cmake -S . -B build_cpu -DPROJECTMESH_ENABLE_CUDA=OFF
+cmake --build build_cpu --config Release
 ```
 
-MinGW/CMake Makefiles 下通常运行：
+CUDA 版本：
 
 ```powershell
-.\build\meshblock_test.exe
+cmake -S . -B build_cuda -G "Visual Studio 16 2019" -A x64 -T cuda="D:\CUDA" `
+  -DPROJECTMESH_ENABLE_CUDA=ON `
+  -DCUDAToolkit_ROOT="D:\CUDA" `
+  -DCMAKE_CUDA_ARCHITECTURES=86
+
+cmake --build build_cuda --config Release
 ```
 
-Visual Studio 多配置生成器下通常运行：
+如果使用其他 CUDA 安装路径或 GPU 架构，请相应修改 `CUDAToolkit_ROOT`、`-T cuda=...` 和 `CMAKE_CUDA_ARCHITECTURES`。
+
+## 命令行测试
+
+推荐使用脚本：
 
 ```powershell
-.\build\Release\meshblock_test.exe
+python test\run_full_pipeline.py input\rockerarm_subdiv_2.mesh --no-subdiv-output
 ```
 
-## 运行测试
+脚本默认行为：
 
-命令格式：
+- 默认构建/运行 CUDA 版本。
+- 默认执行 CC 体细分并输出计时。
+- 默认不写细分后网格，除非传入 `--write-subdiv`。
+- 默认使用 `clusters=auto`、`target-cells-per-block=200000`、`single-block-max-cells=2000000`。
+
+常用参数：
 
 ```powershell
-.\build\meshblock_test.exe <input.mesh> <output.mesh> <output_blocks_dir> <cluster_count> [enable_refine]
+python test\run_full_pipeline.py input\cow.mesh --device cpu
+python test\run_full_pipeline.py input\rockerarm_subdiv_2.mesh -k 1 --no-subdiv-output
+python test\run_full_pipeline.py input\rockerarm_subdiv_2.mesh --single-block-max-cells 0 --no-subdiv-output
+python test\run_full_pipeline.py input\cow.mesh --write-subdiv
 ```
 
-示例：
-
-```powershell
-.\build\meshblock_test.exe input\uu.mesh output\output.mesh output\blocks 8
-```
-
-其中 `enable_refine` 是可选参数：
-
-- `1`：开启边界 refinement。
-- `0`：关闭边界 refinement。
-- 不传：使用 `ClusteringParams` 默认值，当前默认开启。
-
-程序会分阶段计时：
+输出位置：
 
 ```text
-Timing
-  read mesh:        ...
-  clustering:       ...
-  build TCSR/TCSC:  ...
+output/<input_stem>/source.mesh
+output/<input_stem>/after_subdiv.mesh
+output/<input_stem>/timing_detail.txt
+output/<input_stem>/summary.json
 ```
 
-其中：
+终端只打印核心信息：
 
-- `read mesh`：只读取点坐标和 hex 体单元。
-- `clustering`：执行 AABB tree 分割和单连通修复。
-- `build TCSR/TCSC`：构建完整 source block 和所有分块 MeshBlock 的拓扑结构。
+- 输入网格点数和体单元数。
+- 细分后网格点数和体单元数。
+- `read mesh`、`clustering`、`subdivide mesh` 三段总时间。
 
-## 输出说明
+详细计时在 `timing_detail.txt` 中，包括 block 构建、GPU upload/download、点计算、child topology、global ids、merge 等。
 
-### 全局输出
+## C++ 应用侧用法
 
-```text
-output/output.mesh
+最短路径：
+
+```cpp
+#include "Mesh.h"
+
+int main() {
+    meshblock::Mesh mesh("input/cow.mesh");
+    meshblock::Mesh subdivided = mesh.catmullClarkSubdivideGpu();
+    subdivided.saveMeshFile("output/cow_after_subdiv.mesh");
+}
 ```
 
-这是读入网格重新写出的完整 `.mesh`，用于验证基础 IO。
+没有 CUDA 环境时：
 
-### 分块输出
-
-```text
-output/blocks/block_000.mesh
-output/blocks/block_000_labels.txt
-output/blocks/block_001.mesh
-output/blocks/block_001_labels.txt
-...
+```cpp
+meshblock::Mesh subdivided = mesh.catmullClarkSubdivideCpu();
 ```
 
-每个 `block_XXX.mesh` 包含：
+如果需要自定义策略：
 
-- 当前 block 的 core cells。
-- 当前 block 的 ribbon cells。
+```cpp
+meshblock::ClusteringParams params;
+params.clusterCount = 0;                    // auto
+params.targetCellsPerCluster = 200000;      // 大网格分块目标大小
+params.singleBlockFastPathMaxCells = 2000000;
 
-每个 `block_XXX_labels.txt` 格式：
-
-```text
-# local_cell_id global_cell_id label
-# label: 1=core, 0=ribbon
-0 1 1
-1 3 1
-...
+meshblock::Mesh mesh("input/rockerarm_subdiv_2.mesh", params);
+meshblock::Mesh subdivided = mesh.catmullClarkSubdivideGpu();
 ```
 
-字段含义：
-
-- `local_cell_id`：cell 在当前 `MeshBlock` 内部的局部编号。
-- `global_cell_id`：cell 在原始全局网格中的编号。
-- `label = 1`：core cell。
-- `label = 0`：ribbon cell。
-
-## 可视化
-
-交互查看所有 block，并在最后查看全局分块：
-
-```powershell
-python test\visualize_blocks.py --blocks-dir output\blocks
-```
-
-单个 block 视图中：
-
-- 蓝色：core cell。
-- 橙色：ribbon cell。
-
-全局视图中：
-
-- 不显示 ribbon。
-- 不同 block 使用不同颜色。
-- 右侧 scalar bar 显示颜色与 block id 的对应关系。
-
-默认不显示线框，避免大模型线框过密导致画面变黑。需要显示线框时：
-
-```powershell
-python test\visualize_blocks.py --blocks-dir output\blocks --show-edges
-```
-
-只查看某个 block：
-
-```powershell
-python test\visualize_blocks.py --blocks-dir output\blocks --block 0
-```
-
-只查看某个 block 且不弹出全局窗口：
-
-```powershell
-python test\visualize_blocks.py --blocks-dir output\blocks --block 0 --no-global
-```
-
-保存截图：
-
-```powershell
-python test\visualize_blocks.py --blocks-dir output\blocks --save output\partition_views
-```
+显式指定 `clusterCount > 0` 时会尊重该块数，不再由 `singleBlockFastPathMaxCells` 自动决定。
 
 ## 核心数据结构
 
-### MeshBlock
-
-`MeshBlock` 是当前核心结构，维护一个局部块中的几何、拓扑和全局映射。
-
-主要字段：
-
-```cpp
-std::vector<Vec3> vertsPos;
-std::vector<Hex>  cellVerts;
-
-std::vector<EdgeVerts> edgeVerts;
-std::vector<int32_t>   faceEdges;
-std::vector<int32_t>   cellFaces;
-
-std::vector<int32_t> vertEdges;
-std::vector<int32_t> edgeFaces;
-std::vector<int32_t> faceCells;
-
-std::vector<uint32_t> globalVertIds;
-std::vector<uint32_t> globalCellIds;
-
-uint32_t coreCellCount;
-```
-
-约定：
-
-- `localCellId < coreCellCount` 表示 core cell。
-- `localCellId >= coreCellCount` 表示 ribbon cell。
-- `faceEdges/cellFaces/vertEdges/edgeFaces/faceCells` 中的 `int32_t` 使用正负号编码方向。
-
 ### Mesh
 
-`Mesh` 负责维护：
-
-- 一个完整网格 `sourceBlock`。
-- 多个分块后的 `MeshBlock`。
-
-主要接口：
+`Mesh` 是全局容器，只维护：
 
 ```cpp
-void loadMeshFile(const std::string& meshFileName,
-                  const ClusteringParams& params = {});
-
-void saveBlocks(const std::string& outputDirectory,
-                const std::string& prefix = "block") const;
+std::vector<Vec3> verts;
+std::vector<MeshBlock::Hex> hexes;
 ```
 
-### ClusteringParams
+这使它适合传给前端做体网格展示、编辑和输出。`Mesh` 不长期保存 `MeshBlock`。
 
-当前分块参数位于：
+### RawMeshBlock
 
-```text
-include/clustering.h
-```
+`RawMeshBlock` 是计算阶段的中间量，保存一个局部块的：
 
-当前只保留块数量：
+- 局部点坐标。
+- 局部六面体顶点索引。
+- 局部体心。
+- 局部到全局点/体单元 id 映射。
+- `coreCellCount`，用于区分 core 和 ribbon cell。
 
-```cpp
-struct ClusteringParams {
-    uint32_t clusterCount = 4;
-    bool enableBoundaryRefinement = true;
-    uint32_t boundaryRefinementIterations = 2;
-    double boundaryRefinementBalanceTolerance = 0.45;
-};
-```
+### MeshBlock
 
-`enableBoundaryRefinement` 控制 AABB 初始分割之后是否执行边界平滑。该步骤会尝试移动共享面边界上的少量 cell，以降低局部切边和 ribbon 冗余，同时保持 donor block 连通。它会增加一定聚类时间，必要时可以关闭。
+`MeshBlock` 在算法真正需要局部拓扑时构建，内部保存：
 
-## 当前假设与限制
+- TCSR top-down：`edge -> vertex`、`face -> edge`、`cell -> face`。
+- TCSC bottom-up：`vertex -> edge`、`edge -> face`、`face -> cell`。
+- 表面标记：`vertOnSurf`、`edgeOnSurf`、`faceOnSurf`。
+- `globalVertIds`、`globalCellIds`，用于多 block 合并。
 
-- 只处理六面体网格。
-- `.mesh` reader 只解析：
-  - `Vertices`
-  - `Hexahedra`
-  - `End`
-- 默认输入 hex 顶点顺序与当前内部约定一致。
-- AABB tree 是空间分割，不直接优化拓扑边界长度。
-- 单连通修复优先保证每个 block 的 core cells 共享面连通，因此可能破坏严格大小均衡。
-- ribbon 规则是：core cells 的所有顶点 incident 到的体单元都会加入当前 block。
-- PyVista 对体网格显示的是可见表面，不是完整体渲染。
+## CUDA 使用位置
 
-## 后续建议
+启用 `PROJECTMESH_ENABLE_CUDA=ON` 后，当前 CUDA 路径包括：
 
-- 增加更严格的 hex orientation/Jacobian 检查。
-- 将 face adjacency 从 `unordered_map` 改为排序数组以提升大模型稳定性和内存效率。
-- 对单连通修复后过大/过小的块增加保守的二次平衡。
-- 增加 vertex/edge/face 级 owning 信息，便于后续 GPU 分块计算。
-- 后续 CUDA 版本可以直接使用 `MeshBlock` 的连续数组上传 GPU。
+- 大网格体心计算。
+- 超过阈值的 MeshBlock TCSR/TCSC 连接关系构建。
+- MeshBlock 上的 CC 体细分点计算和 child hex 拓扑生成。
+
+未启用 CUDA 时，这些步骤全部回退到 CPU 实现。
+
+## 运行时调参
+
+可用环境变量：
+
+- `PROJECTMESH_SINGLE_BLOCK_MAX_CELLS`：覆盖 auto 模式的单 block 阈值。
+- `PROJECTMESH_DISABLE_SINGLE_BLOCK_FAST_PATH=1`：禁用单 block fast path，用于消融实验。
+- `PROJECTMESH_SUBDIV_PIPELINE_DEPTH`：覆盖 GPU 多 block 流水线深度，默认 8。
+- `PROJECTMESH_TRACE_CLUSTERING=1`：打印聚类阶段细分计时。
+
+## 当前限制
+
+- 只支持六面体体单元。
+- `.mesh` reader 只解析 `Vertices`、`Hexahedra`、`End` 以及基础头字段。
+- 当前输出仍为文本 `.mesh`，超大细分结果写盘会很慢；交互应用中建议优先直接使用内存中的点 + hex。
+- 多 block 合并仍有较重的 global edge/face/cell id 映射成本，这是后续优化重点。
+
+## 推荐后续优化
+
+- 将多 block 的 global edge/face slot id 生成进一步并行化或 GPU 化。
+- 对超大网格增加二进制缓存，避免重复文本解析和写出。
+- 根据目标机器显存和 CPU 内存，把 `singleBlockFastPathMaxCells` 做成应用侧配置。
