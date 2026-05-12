@@ -415,6 +415,8 @@ int main(int argc, char** argv) {
         }
         params.targetCellsPerCluster = static_cast<uint32_t>(std::stoul(
             optionValue(argc, argv, "--target-cells-per-block", "200000")));
+        params.singleBlockFastPathMaxCells = static_cast<uint32_t>(std::stoul(
+            optionValue(argc, argv, "--single-block-max-cells", "2000000")));
         if (hasFlag(argc, argv, "--disable-boundary-refinement")) {
             params.enableBoundaryRefinement = false;
         }

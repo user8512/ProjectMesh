@@ -19,6 +19,11 @@ namespace meshblock {
 inline constexpr uint32_t CONFIG_DEFAULT_CLUSTER_COUNT = 0;
 inline constexpr uint32_t CONFIG_DEFAULT_TARGET_CELLS_PER_CLUSTER = 200000;
 
+// In auto mode, meshes up to this size use one block and the single-block
+// subdivision fast path. Larger meshes are partitioned to avoid oversized
+// TCSR/TCSC construction and peak memory pressure.
+inline constexpr uint32_t CONFIG_DEFAULT_SINGLE_BLOCK_FAST_PATH_MAX_CELLS = 2000000;
+
 // Fast CC subdivision path: AABB labels plus vertex-ribbon blocks are enough.
 // Connected-label repair and boundary smoothing can be enabled explicitly when
 // block shape quality is more important than preprocessing time.

@@ -152,6 +152,12 @@ def main():
         help="Adaptive clustering target used when --clusters=auto.",
     )
     parser.add_argument(
+        "--single-block-max-cells",
+        type=int,
+        default=2000000,
+        help="Use one block in auto mode up to this cell count. Use 0 to always partition by target.",
+    )
+    parser.add_argument(
         "--device",
         choices=["cpu", "gpu"],
         default="gpu",
@@ -256,6 +262,8 @@ def main():
         str(args.clusters),
         "--target-cells-per-block",
         str(args.target_cells_per_block),
+        "--single-block-max-cells",
+        str(args.single_block_max_cells),
     ]
     if args.disable_boundary_refinement:
         cmd += ["--disable-boundary-refinement"]
@@ -293,6 +301,7 @@ def main():
         "note": "GPU mode enables existing CUDA kernels and uses CUDA MeshBlock subdivision when subdivision profiling/output is requested.",
         "clusters": args.clusters,
         "target_cells_per_block": args.target_cells_per_block,
+        "single_block_max_cells": args.single_block_max_cells,
         "output_mesh": str(output_mesh),
         "blocks_dir": str(blocks_dir),
         "subdivided_mesh": str(subdiv_mesh) if args.write_subdiv and not args.no_subdiv_output else None,

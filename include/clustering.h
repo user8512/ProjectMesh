@@ -11,6 +11,7 @@ namespace meshblock {
 struct ClusteringParams {
     uint32_t clusterCount = CONFIG_DEFAULT_CLUSTER_COUNT;
     uint32_t targetCellsPerCluster = CONFIG_DEFAULT_TARGET_CELLS_PER_CLUSTER;
+    uint32_t singleBlockFastPathMaxCells = CONFIG_DEFAULT_SINGLE_BLOCK_FAST_PATH_MAX_CELLS;
     bool enableBoundaryRefinement = CONFIG_DEFAULT_ENABLE_BOUNDARY_REFINEMENT;
     bool enforceConnected = CONFIG_DEFAULT_ENFORCE_CONNECTED_CLUSTERS;
     uint32_t boundaryRefinementIterations = CONFIG_DEFAULT_BOUNDARY_REFINEMENT_ITERATIONS;

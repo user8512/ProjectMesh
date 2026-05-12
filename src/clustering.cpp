@@ -10,6 +10,7 @@
 #include <deque>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -27,6 +28,19 @@ bool clusteringTraceEnabled() {
     return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
 
+uint32_t automaticSingleBlockMaxCells(const ClusteringParams& params) {
+    if (const char* value = std::getenv("PROJECTMESH_SINGLE_BLOCK_MAX_CELLS")) {
+        char* end = nullptr;
+        const unsigned long parsed = std::strtoul(value, &end, 10);
+        if (end != value) {
+            return static_cast<uint32_t>(std::min<unsigned long>(
+                parsed,
+                std::numeric_limits<uint32_t>::max()));
+        }
+    }
+    return params.singleBlockFastPathMaxCells;
+}
+
 // 与 MeshBlock 中一致的六面体局部面定义。
 // 输入 hex 顶点顺序假设与当前内部约定一致。
 uint32_t effectiveClusterCount(std::size_t cellCount, const ClusteringParams& params) {
@@ -37,6 +51,11 @@ uint32_t effectiveClusterCount(std::size_t cellCount, const ClusteringParams& pa
         return std::max<uint32_t>(
             1,
             std::min<uint32_t>(params.clusterCount, static_cast<uint32_t>(cellCount)));
+    }
+
+    const uint32_t singleBlockMaxCells = automaticSingleBlockMaxCells(params);
+    if (singleBlockMaxCells > 0 && cellCount <= singleBlockMaxCells) {
+        return 1;
     }
 
     const uint32_t target = std::max<uint32_t>(1, params.targetCellsPerCluster);
@@ -124,6 +143,25 @@ std::vector<Vec3> computeCellCentroids(const std::vector<Vec3>& verts,
         centroids.push_back(computeHexCentroid(verts, cell));
     }
     return centroids;
+}
+
+RawMeshBlock buildSingleRawMeshBlock(const std::vector<Vec3>& verts,
+                                     const std::vector<MeshBlock::Hex>& cells) {
+    RawMeshBlock raw;
+    raw.blockId = 0;
+    raw.coreCellCount = static_cast<uint32_t>(cells.size());
+    raw.verts = verts;
+    raw.cells = cells;
+    raw.cellCentroids = computeCellCentroids(verts, cells);
+    raw.globalVertIds.resize(verts.size());
+    for (uint32_t v = 0; v < raw.globalVertIds.size(); ++v) {
+        raw.globalVertIds[v] = v;
+    }
+    raw.globalCellIds.resize(cells.size());
+    for (uint32_t c = 0; c < raw.globalCellIds.size(); ++c) {
+        raw.globalCellIds[c] = c;
+    }
+    return raw;
 }
 
 FaceKey makeFaceKey(const MeshBlock::Hex& cell, uint32_t localFace) {
@@ -535,6 +573,9 @@ std::vector<uint32_t> aabbTreePartitionHexes(
     }
 
     const uint32_t clusterCount = effectiveClusterCount(cells.size(), params);
+    if (clusterCount == 1) {
+        return std::vector<uint32_t>(cells.size(), 0);
+    }
     const std::vector<Vec3> centroids = computeCellCentroids(verts, cells);
     std::vector<uint32_t> labels = aabbTreePartitionCentroids(centroids, clusterCount);
     const std::vector<std::vector<uint32_t>> adjacency = buildCellFaceAdjacency(cells);
@@ -559,6 +600,19 @@ std::vector<RawMeshBlock> buildClusteredRawMeshBlocks(
     const uint32_t activeClusterCount = effectiveClusterCount(cells.size(), params);
     const bool trace = clusteringTraceEnabled();
     const auto totalBegin = std::chrono::steady_clock::now();
+
+    if (activeClusterCount == 1) {
+        const auto blockBegin = std::chrono::steady_clock::now();
+        std::vector<RawMeshBlock> blocks;
+        blocks.push_back(buildSingleRawMeshBlock(verts, cells));
+        if (trace) {
+            std::cerr << "clustering detail\n";
+            std::cerr << "  mode:            single-block fast path\n";
+            std::cerr << "  raw block:       " << elapsedMs(blockBegin, std::chrono::steady_clock::now()) << " ms\n";
+            std::cerr << "  total:           " << elapsedMs(totalBegin, std::chrono::steady_clock::now()) << " ms\n";
+        }
+        return blocks;
+    }
 
     const auto centroidsBegin = std::chrono::steady_clock::now();
     const std::vector<Vec3> centroids = computeCellCentroids(verts, cells);

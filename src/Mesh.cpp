@@ -539,6 +539,55 @@ ProcessedSubdivisionBlock processSubdivisionBlock(RawMeshBlock rawBlock,
     return processed;
 }
 
+bool singleBlockFastPathDisabled() {
+    const char* value = std::getenv("PROJECTMESH_DISABLE_SINGLE_BLOCK_FAST_PATH");
+    return value != nullptr && std::string(value) != "0";
+}
+
+std::size_t onlyNonEmptyBlockIndex(const std::vector<RawMeshBlock>& blocks) {
+    std::size_t found = blocks.size();
+    for (std::size_t i = 0; i < blocks.size(); ++i) {
+        if (blocks[i].cells.empty()) {
+            continue;
+        }
+        if (found != blocks.size()) {
+            return blocks.size();
+        }
+        found = i;
+    }
+    return found;
+}
+
+Mesh singleBlockSubdivideFastPath(RawMeshBlock rawBlock,
+                                  bool useGpu,
+                                  const ClusteringParams& clusteringParams,
+                                  MeshSubdivisionTiming& timing,
+                                  std::chrono::steady_clock::time_point totalBegin) {
+    const auto blockBuildBegin = std::chrono::steady_clock::now();
+    MeshBlock parent = makeMeshBlockForSubdivision(std::move(rawBlock));
+    const auto blockBuildEnd = std::chrono::steady_clock::now();
+    const double blockConnectivityMs = elapsedMs(blockBuildBegin, blockBuildEnd);
+
+    MeshBlockSubdivisionTiming blockTiming;
+    MeshBlockSubdivisionResult subdivided = useGpu
+        ? meshblock::catmullClarkSubdivideGpuRaw(parent, &blockTiming)
+        : meshblock::catmullClarkSubdivideCpuRaw(parent, &blockTiming);
+    blockTiming.buildTcsrTcscMs += blockConnectivityMs;
+    blockTiming.totalMs += blockConnectivityMs;
+
+    Mesh result;
+    const auto finalBuildBegin = std::chrono::steady_clock::now();
+    result = Mesh(std::move(subdivided.verts), std::move(subdivided.cells), clusteringParams);
+    const auto finalBuildEnd = std::chrono::steady_clock::now();
+
+    timing.blocks.add(blockTiming);
+    timing.processedBlocks = 1;
+    timing.pipelineDepth = 1;
+    timing.finalRawAssemblyMs = elapsedMs(finalBuildBegin, finalBuildEnd);
+    timing.totalMs = elapsedMs(totalBegin, std::chrono::steady_clock::now());
+    return result;
+}
+
 } // namespace
 
 Mesh::Mesh(const std::string& meshFileName, const ClusteringParams& params) {
@@ -595,6 +644,22 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
         : buildClusteredRawMeshBlocks(verts, hexes, clusteringParams);
     const auto buildBlocksEnd = std::chrono::steady_clock::now();
     localTiming.buildBlocksMs = elapsedMs(buildBlocksBegin, buildBlocksEnd);
+
+    const std::size_t singleBlock = onlyNonEmptyBlockIndex(inputBlocks);
+    if (!singleBlockFastPathDisabled() &&
+        singleBlock < inputBlocks.size() &&
+        inputBlocks[singleBlock].coreCellCount == inputBlocks[singleBlock].cells.size()) {
+        Mesh result = singleBlockSubdivideFastPath(
+            std::move(inputBlocks[singleBlock]),
+            useGpu,
+            clusteringParams,
+            localTiming,
+            totalBegin);
+        if (timing != nullptr) {
+            *timing = localTiming;
+        }
+        return result;
+    }
 
     const auto globalIndexBegin = std::chrono::steady_clock::now();
     const GlobalSubdivisionIndex globalIndex = buildGlobalSubdivisionIndex(verts, hexes);
