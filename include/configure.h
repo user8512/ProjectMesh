@@ -17,7 +17,7 @@ namespace meshblock {
 // Default clustering target. A cluster count of 0 means "choose automatically"
 // from CONFIG_DEFAULT_TARGET_CELLS_PER_CLUSTER.
 inline constexpr uint32_t CONFIG_DEFAULT_CLUSTER_COUNT = 0;
-inline constexpr uint32_t CONFIG_DEFAULT_TARGET_CELLS_PER_CLUSTER = 100000;
+inline constexpr uint32_t CONFIG_DEFAULT_TARGET_CELLS_PER_CLUSTER = 200000;
 
 // Fast CC subdivision path: AABB labels plus vertex-ribbon blocks are enough.
 // Connected-label repair and boundary smoothing can be enabled explicitly when

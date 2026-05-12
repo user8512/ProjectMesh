@@ -482,7 +482,7 @@ uint32_t subdivisionPipelineDepth(bool useGpu, std::size_t blockCount) {
         // Existing CUDA kernels use the default stream internally. A small
         // queue still overlaps host-side block construction/download/merge
         // without multiplying peak device memory too aggressively.
-        return static_cast<uint32_t>(std::min<std::size_t>(4, blockCount));
+        return static_cast<uint32_t>(std::min<std::size_t>(8, blockCount));
     }
 
     const uint32_t hardwareThreads = std::max(1u, std::thread::hardware_concurrency());

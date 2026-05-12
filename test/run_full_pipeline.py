@@ -148,7 +148,7 @@ def main():
     parser.add_argument(
         "--target-cells-per-block",
         type=int,
-        default=100000,
+        default=200000,
         help="Adaptive clustering target used when --clusters=auto.",
     )
     parser.add_argument(

@@ -374,6 +374,15 @@ MeshBlockSubdivisionResult catmullClarkSubdivideGpuRaw(const MeshBlock& block,
 #endif
 }
 
+MeshBlockSubdivisionResult catmullClarkSubdivideGpuPointsRaw(const MeshBlock& block,
+                                                             MeshBlockSubdivisionTiming* timing) {
+#ifdef PROJECTMESH_ENABLE_CUDA
+    return catmullClarkSubdivideCudaPointsRaw(block, timing);
+#else
+    return catmullClarkSubdivideCpuRaw(block, timing);
+#endif
+}
+
 MeshBlock catmullClarkSubdivideGpu(const MeshBlock& block) {
     return catmullClarkSubdivideGpu(block, nullptr);
 }

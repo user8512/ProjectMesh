@@ -414,7 +414,7 @@ int main(int argc, char** argv) {
             params.clusterCount = static_cast<uint32_t>(std::stoul(argv[4]));
         }
         params.targetCellsPerCluster = static_cast<uint32_t>(std::stoul(
-            optionValue(argc, argv, "--target-cells-per-block", "100000")));
+            optionValue(argc, argv, "--target-cells-per-block", "200000")));
         if (hasFlag(argc, argv, "--disable-boundary-refinement")) {
             params.enableBoundaryRefinement = false;
         }

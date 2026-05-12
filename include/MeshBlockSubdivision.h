@@ -44,5 +44,7 @@ MeshBlockSubdivisionResult catmullClarkSubdivideCpuRaw(const MeshBlock& block,
                                                        MeshBlockSubdivisionTiming* timing);
 MeshBlockSubdivisionResult catmullClarkSubdivideGpuRaw(const MeshBlock& block,
                                                        MeshBlockSubdivisionTiming* timing);
+MeshBlockSubdivisionResult catmullClarkSubdivideGpuPointsRaw(const MeshBlock& block,
+                                                             MeshBlockSubdivisionTiming* timing);
 
 } // namespace meshblock
