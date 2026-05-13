@@ -2,6 +2,7 @@ import argparse
 import json
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 
@@ -23,6 +24,19 @@ def run_command(cmd, cwd, capture=False, echo=True, print_captured=True):
 
     subprocess.run(cmd, cwd=cwd, check=True)
     return ""
+
+
+def timed_run_command(cmd, cwd, capture=False, echo=True, print_captured=True):
+    begin = time.perf_counter()
+    output = run_command(
+        cmd,
+        cwd=cwd,
+        capture=capture,
+        echo=echo,
+        print_captured=print_captured,
+    )
+    elapsed_ms = (time.perf_counter() - begin) * 1000.0
+    return output, elapsed_ms
 
 
 def configure_command(root, build_dir, device):
@@ -75,6 +89,17 @@ def parse_timing(output):
     return timings
 
 
+def user_compute_wall_ms(executable_wall_ms, timings):
+    excluded = 0.0
+    for key in ("write subdivided mesh", "write source mesh"):
+        value = timings.get(key)
+        if value is not None:
+            excluded += value
+    # The C++ executable now skips source mesh output by default. If optional
+    # output is enabled, subtract only the measured output phases.
+    return max(0.0, executable_wall_ms - excluded)
+
+
 def parse_mesh_sizes(output):
     mesh_size = {}
     subdivided_size = {}
@@ -91,7 +116,7 @@ def parse_mesh_sizes(output):
     return mesh_size, subdivided_size
 
 
-def print_concise_timing(mesh_size, subdivided_size, timings, detail_path):
+def print_concise_timing(mesh_size, subdivided_size, timings, wall_timings, detail_path):
     if mesh_size:
         print("Mesh")
         if "vertices" in mesh_size:
@@ -109,6 +134,14 @@ def print_concise_timing(mesh_size, subdivided_size, timings, detail_path):
         value = timings.get(key)
         if value is not None:
             print(f"  {key}: {value} ms")
+    user_compute = wall_timings.get("user compute")
+    if user_compute is not None:
+        print(f"  user compute wall: {user_compute:.3f} ms")
+    print("Wall Timing")
+    for key in ("script total", "configure", "build", "test executable", "subdivide entry"):
+        value = wall_timings.get(key)
+        if value is not None:
+            print(f"  {key}: {value:.3f} ms")
     print(f"[detail] {detail_path}")
 
 
@@ -135,6 +168,7 @@ def parse_blocks(output):
 
 
 def main():
+    script_begin = time.perf_counter()
     parser = argparse.ArgumentParser(
         description="Run mesh read, clustering, TCSR/TCSC build, and optional CC subdivision."
     )
@@ -169,6 +203,11 @@ def main():
         help="Write the subdivided global mesh under output/.",
     )
     parser.add_argument(
+        "--write-source",
+        action="store_true",
+        help="Write source.mesh. Disabled by default because it is output overhead, not compute time.",
+    )
+    parser.add_argument(
         "--profile-subdiv",
         action="store_true",
         help="Compatibility flag. CC subdivision profiling is enabled by default.",
@@ -184,6 +223,11 @@ def main():
         help="Run subdivision timing but skip writing after_subdiv.mesh.",
     )
     parser.add_argument("--build-dir", default=None, help="Override CMake build directory.")
+    parser.add_argument(
+        "--output-root",
+        default=None,
+        help="Override output directory. Defaults to output/<input_stem>.",
+    )
     parser.add_argument("--config", default="Release", help="CMake config for multi-config generators.")
     parser.add_argument("--skip-build", action="store_true", help="Skip CMake configure/build.")
     parser.add_argument("--keep-output", action="store_true", help="Do not remove previous output files first.")
@@ -192,7 +236,9 @@ def main():
     root = Path(__file__).resolve().parents[1]
     input_path = Path(args.mesh)
     input_stem = input_path.stem
-    output_root = root / "output" / input_stem
+    output_root = Path(args.output_root) if args.output_root is not None else root / "output" / input_stem
+    if not output_root.is_absolute():
+        output_root = root / output_root
     blocks_dir = output_root / "blocks"
     output_mesh = output_root / "source.mesh"
     subdiv_mesh = output_root / "after_subdiv.mesh"
@@ -214,14 +260,14 @@ def main():
         clean_path(summary_path)
 
     if not args.skip_build:
-        configure_output = run_command(
+        configure_output, configure_wall_ms = timed_run_command(
             configure_command(root, build_dir, args.device),
             cwd=root,
             capture=True,
             echo=False,
             print_captured=False,
         )
-        build_output = run_command(
+        build_output, build_wall_ms = timed_run_command(
             ["cmake", "--build", str(build_dir), "--config", args.config],
             cwd=root,
             capture=True,
@@ -229,6 +275,9 @@ def main():
             print_captured=False,
         )
         build_log_path.write_text(configure_output + build_output, encoding="utf-8")
+    else:
+        configure_wall_ms = None
+        build_wall_ms = None
 
     exe = executable_path(build_dir, args.config)
     if not exe.exists():
@@ -245,6 +294,8 @@ def main():
         "--single-block-max-cells",
         str(args.single_block_max_cells),
     ]
+    if args.write_source:
+        cmd += ["--write-source"]
     run_subdivision = not args.no_profile_subdiv
     if args.write_subdiv or run_subdivision:
         if run_subdivision:
@@ -260,12 +311,30 @@ def main():
             args.device,
         ]
 
-    output = run_command(cmd, cwd=root, capture=True, echo=False, print_captured=False)
+    output, executable_wall_ms = timed_run_command(
+        cmd,
+        cwd=root,
+        capture=True,
+        echo=False,
+        print_captured=False,
+    )
     log_path.write_text(output, encoding="utf-8")
     detail_path.write_text(output, encoding="utf-8")
     timings = parse_timing(output)
     mesh_size, subdivided_size = parse_mesh_sizes(output)
-    print_concise_timing(mesh_size, subdivided_size, timings, detail_path)
+    script_total_ms = (time.perf_counter() - script_begin) * 1000.0
+    user_compute_ms = user_compute_wall_ms(executable_wall_ms, timings)
+    wall_timings = {
+        "script total": script_total_ms,
+        "configure": configure_wall_ms,
+        "build": build_wall_ms,
+        "test executable": executable_wall_ms,
+        "user compute": user_compute_ms,
+        # C++ measures this around Mesh::catmullClarkSubdivide*() itself,
+        # i.e. from entering the subdivision entrypoint to returning the mesh.
+        "subdivide entry": timings.get("subdivide mesh"),
+    }
+    print_concise_timing(mesh_size, subdivided_size, timings, wall_timings, detail_path)
 
     summary = {
         "input": str(input_path),
@@ -274,12 +343,13 @@ def main():
         "clusters": args.clusters,
         "target_cells_per_block": args.target_cells_per_block,
         "single_block_max_cells": args.single_block_max_cells,
-        "output_mesh": str(output_mesh),
+        "output_mesh": str(output_mesh) if args.write_source else None,
         "blocks_dir": str(blocks_dir),
         "subdivided_mesh": str(subdiv_mesh) if args.write_subdiv and not args.no_subdiv_output else None,
         "mesh_size": mesh_size,
         "subdivided_mesh_size": subdivided_size,
         "timing_ms": timings,
+        "wall_timing_ms": wall_timings,
         "blocks": parse_blocks(output),
         "log": str(log_path),
         "detail": str(detail_path),

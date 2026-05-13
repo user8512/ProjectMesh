@@ -7,6 +7,9 @@
 #include <chrono>
 #include <cstdlib>
 #include <deque>
+#ifdef _MSC_VER
+#include <execution>
+#endif
 #include <fstream>
 #include <future>
 #include <iomanip>
@@ -211,6 +214,34 @@ struct FaceKeyItem {
     uint32_t id = 0;
 };
 
+auto edgeKeyItemLess() {
+    return [](const EdgeKeyItem& lhs, const EdgeKeyItem& rhs) {
+        return lhs.a != rhs.a ? lhs.a < rhs.a : lhs.b < rhs.b;
+    };
+}
+
+auto faceKeyItemLess() {
+    return [](const FaceKeyItem& lhs, const FaceKeyItem& rhs) {
+        return lhs.v < rhs.v;
+    };
+}
+
+void sortEdgeKeyItems(std::vector<EdgeKeyItem>& items) {
+#ifdef _MSC_VER
+    std::sort(std::execution::par, items.begin(), items.end(), edgeKeyItemLess());
+#else
+    std::sort(items.begin(), items.end(), edgeKeyItemLess());
+#endif
+}
+
+void sortFaceKeyItems(std::vector<FaceKeyItem>& items) {
+#ifdef _MSC_VER
+    std::sort(std::execution::par, items.begin(), items.end(), faceKeyItemLess());
+#else
+    std::sort(items.begin(), items.end(), faceKeyItemLess());
+#endif
+}
+
 struct GlobalSubdivisionIndex {
     uint32_t vertexCount = 0;
     uint32_t edgeCount = 0;
@@ -311,9 +342,7 @@ GlobalSubdivisionIndex buildGlobalSubdivisionIndex(const std::vector<Vec3>& vert
         }
     }
 
-    std::sort(edgeItems.begin(), edgeItems.end(), [](const EdgeKeyItem& lhs, const EdgeKeyItem& rhs) {
-        return lhs.a != rhs.a ? lhs.a < rhs.a : lhs.b < rhs.b;
-    });
+    sortEdgeKeyItems(edgeItems);
     edgeItems.erase(
         std::unique(edgeItems.begin(), edgeItems.end(), [](const EdgeKeyItem& lhs, const EdgeKeyItem& rhs) {
             return lhs.a == rhs.a && lhs.b == rhs.b;
@@ -323,9 +352,7 @@ GlobalSubdivisionIndex buildGlobalSubdivisionIndex(const std::vector<Vec3>& vert
         edgeItems[i].id = i;
     }
 
-    std::sort(faceItems.begin(), faceItems.end(), [](const FaceKeyItem& lhs, const FaceKeyItem& rhs) {
-        return lhs.v < rhs.v;
-    });
+    sortFaceKeyItems(faceItems);
     faceItems.erase(
         std::unique(faceItems.begin(), faceItems.end(), [](const FaceKeyItem& lhs, const FaceKeyItem& rhs) {
             return lhs.v == rhs.v;
@@ -468,6 +495,71 @@ struct ProcessedSubdivisionBlock {
     std::vector<MeshBlock::Hex> cells;
 };
 
+constexpr uint32_t GLOBAL_ID_PARALLEL_MIN_VERTS = 200000;
+
+uint32_t parallelGlobalIdsThreadCount() {
+    const uint32_t hardwareThreads = std::max(1u, std::thread::hardware_concurrency());
+    return std::min<uint32_t>(4, hardwareThreads);
+}
+
+template <typename Fn>
+void parallelForRanges(uint32_t count, uint32_t threadCount, Fn&& fn) {
+    if (count == 0) {
+        return;
+    }
+    threadCount = std::max<uint32_t>(1, std::min(threadCount, count));
+    if (threadCount == 1) {
+        fn(0, count);
+        return;
+    }
+
+    std::vector<std::future<void>> tasks;
+    tasks.reserve(threadCount - 1);
+    const uint32_t chunk = (count + threadCount - 1) / threadCount;
+    uint32_t begin = 0;
+    for (uint32_t t = 1; t < threadCount; ++t) {
+        const uint32_t end = std::min(count, begin + chunk);
+        if (begin >= end) {
+            break;
+        }
+        tasks.push_back(std::async(std::launch::async, [begin, end, &fn]() {
+            fn(begin, end);
+        }));
+        begin = end;
+    }
+    if (begin < count) {
+        fn(begin, count);
+    }
+    for (std::future<void>& task : tasks) {
+        task.get();
+    }
+}
+
+uint32_t localSubdivisionVertexCount(const MeshBlock& parentBlock) {
+    const uint32_t vertexCount = static_cast<uint32_t>(parentBlock.vertsPos.size());
+    const uint32_t edgeCount = static_cast<uint32_t>(parentBlock.edgeVerts.size());
+    const uint32_t faceCount = static_cast<uint32_t>(
+        parentBlock.faceEdgesOffset.empty() ? 0 : parentBlock.faceEdgesOffset.size() - 1);
+    const uint32_t cellCount = static_cast<uint32_t>(parentBlock.cellVerts.size());
+    return vertexCount + edgeCount + faceCount + cellCount;
+}
+
+std::vector<uint32_t> buildLocalSubdivisionGlobalIds(const MeshBlock& parentBlock,
+                                                     const GlobalSubdivisionIndex& globalIndex,
+                                                     bool parallel) {
+    const uint32_t localVertexCount = localSubdivisionVertexCount(parentBlock);
+    std::vector<uint32_t> localToGlobal(localVertexCount, std::numeric_limits<uint32_t>::max());
+    const uint32_t threadCount = parallel ? parallelGlobalIdsThreadCount() : 1;
+
+    parallelForRanges(localVertexCount, threadCount, [&](uint32_t begin, uint32_t end) {
+        for (uint32_t localVertex = begin; localVertex < end; ++localVertex) {
+            localToGlobal[localVertex] =
+                deterministicSubdivisionVertexId(parentBlock, globalIndex, localVertex);
+        }
+    });
+    return localToGlobal;
+}
+
 uint32_t subdivisionPipelineDepth(bool useGpu, std::size_t blockCount) {
     if (blockCount == 0) {
         return 0;
@@ -482,6 +574,9 @@ uint32_t subdivisionPipelineDepth(bool useGpu, std::size_t blockCount) {
         // Existing CUDA kernels use the default stream internally. A small
         // queue still overlaps host-side block construction/download/merge
         // without multiplying peak device memory too aggressively.
+        if (blockCount > 8) {
+            return static_cast<uint32_t>(std::min<std::size_t>(4, blockCount));
+        }
         return static_cast<uint32_t>(std::min<std::size_t>(8, blockCount));
     }
 
@@ -499,6 +594,19 @@ ProcessedSubdivisionBlock processSubdivisionBlock(RawMeshBlock rawBlock,
     const auto blockBuildEnd = std::chrono::steady_clock::now();
     const double blockConnectivityMs = elapsedMs(blockBuildBegin, blockBuildEnd);
 
+    const bool precomputeGlobalIds = useGpu;
+    const bool parallelGlobalIds =
+        precomputeGlobalIds && localSubdivisionVertexCount(parent) >= GLOBAL_ID_PARALLEL_MIN_VERTS;
+    std::future<std::vector<uint32_t>> prefetchedLocalToGlobal;
+    if (precomputeGlobalIds) {
+        // Global ids depend only on parent-block topology, so this can overlap CUDA subdivision.
+        prefetchedLocalToGlobal = std::async(
+            std::launch::async,
+            [&parent, globalIndex, parallelGlobalIds]() {
+                return buildLocalSubdivisionGlobalIds(parent, *globalIndex, parallelGlobalIds);
+            });
+    }
+
     MeshBlockSubdivisionResult subdivided = useGpu
         ? meshblock::catmullClarkSubdivideGpuRaw(parent, &processed.timing)
         : meshblock::catmullClarkSubdivideCpuRaw(parent, &processed.timing);
@@ -508,28 +616,50 @@ ProcessedSubdivisionBlock processSubdivisionBlock(RawMeshBlock rawBlock,
     const auto remapBegin = std::chrono::steady_clock::now();
     const uint32_t coreChildCells = static_cast<uint32_t>(
         std::min<std::size_t>(std::size_t(parent.coreCellCount) * 8, subdivided.cells.size()));
-    std::vector<uint32_t> localToGlobal(subdivided.verts.size(), std::numeric_limits<uint32_t>::max());
+    std::vector<uint32_t> localToGlobal = precomputeGlobalIds
+        ? prefetchedLocalToGlobal.get()
+        : std::vector<uint32_t>(subdivided.verts.size(), std::numeric_limits<uint32_t>::max());
     processed.cells.resize(coreChildCells);
     processed.cellIds.resize(coreChildCells);
     processed.vertexIds.reserve(subdivided.verts.size());
     processed.vertexPositions.reserve(subdivided.verts.size());
 
-    for (uint32_t childCell = 0; childCell < coreChildCells; ++childCell) {
-        MeshBlock::Hex globalHex{};
-        const MeshBlock::Hex& localHex = subdivided.cells[childCell];
-        for (uint32_t i = 0; i < 8; ++i) {
-            const uint32_t localVertex = localHex[i];
-            uint32_t globalVertex = localToGlobal[localVertex];
-            if (globalVertex == std::numeric_limits<uint32_t>::max()) {
-                globalVertex = deterministicSubdivisionVertexId(parent, *globalIndex, localVertex);
-                localToGlobal[localVertex] = globalVertex;
-                processed.vertexIds.push_back(globalVertex);
-                processed.vertexPositions.push_back(subdivided.verts[localVertex]);
+    if (precomputeGlobalIds) {
+        std::vector<uint8_t> emittedLocalVertex(subdivided.verts.size(), 0);
+        for (uint32_t childCell = 0; childCell < coreChildCells; ++childCell) {
+            MeshBlock::Hex globalHex{};
+            const MeshBlock::Hex& localHex = subdivided.cells[childCell];
+            for (uint32_t i = 0; i < 8; ++i) {
+                const uint32_t localVertex = localHex[i];
+                const uint32_t globalVertex = localToGlobal[localVertex];
+                if (emittedLocalVertex[localVertex] == 0) {
+                    emittedLocalVertex[localVertex] = 1;
+                    processed.vertexIds.push_back(globalVertex);
+                    processed.vertexPositions.push_back(subdivided.verts[localVertex]);
+                }
+                globalHex[i] = globalVertex;
             }
-            globalHex[i] = globalVertex;
+            processed.cells[childCell] = globalHex;
+            processed.cellIds[childCell] = subdividedGlobalCellId(parent, childCell / 8, childCell % 8);
         }
-        processed.cells[childCell] = globalHex;
-        processed.cellIds[childCell] = subdividedGlobalCellId(parent, childCell / 8, childCell % 8);
+    } else {
+        for (uint32_t childCell = 0; childCell < coreChildCells; ++childCell) {
+            MeshBlock::Hex globalHex{};
+            const MeshBlock::Hex& localHex = subdivided.cells[childCell];
+            for (uint32_t i = 0; i < 8; ++i) {
+                const uint32_t localVertex = localHex[i];
+                uint32_t globalVertex = localToGlobal[localVertex];
+                if (globalVertex == std::numeric_limits<uint32_t>::max()) {
+                    globalVertex = deterministicSubdivisionVertexId(parent, *globalIndex, localVertex);
+                    localToGlobal[localVertex] = globalVertex;
+                    processed.vertexIds.push_back(globalVertex);
+                    processed.vertexPositions.push_back(subdivided.verts[localVertex]);
+                }
+                globalHex[i] = globalVertex;
+            }
+            processed.cells[childCell] = globalHex;
+            processed.cellIds[childCell] = subdividedGlobalCellId(parent, childCell / 8, childCell % 8);
+        }
     }
 
     const auto remapEnd = std::chrono::steady_clock::now();

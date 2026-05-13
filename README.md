@@ -188,7 +188,7 @@ std::vector<MeshBlock::Hex> hexes;
 
 - `PROJECTMESH_SINGLE_BLOCK_MAX_CELLS`：覆盖 auto 模式的单 block 阈值。
 - `PROJECTMESH_DISABLE_SINGLE_BLOCK_FAST_PATH=1`：禁用单 block fast path，用于消融实验。
-- `PROJECTMESH_SUBDIV_PIPELINE_DEPTH`：覆盖 GPU 多 block 流水线深度，默认 8。
+- `PROJECTMESH_SUBDIV_PIPELINE_DEPTH`：覆盖 GPU 多 block 流水线深度；默认小规模 8，大规模 4。
 - `PROJECTMESH_TRACE_CLUSTERING=1`：打印聚类阶段细分计时。
 
 ## 当前限制

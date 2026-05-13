@@ -435,6 +435,7 @@ int main(int argc, char** argv) {
         const bool writeSubdividedMesh = hasFlag(argc, argv, "--subdivide");
         const bool profileSubdivision = hasFlag(argc, argv, "--profile-subdivide");
         const bool skipSubdivisionOutput = hasFlag(argc, argv, "--no-subdivide-output");
+        const bool writeSourceMesh = hasFlag(argc, argv, "--write-source");
         const std::string subdividedMeshPath =
             optionValue(argc, argv, "--subdivide-output", "after_subdiv.mesh");
         const std::string subdivideDevice =
@@ -485,9 +486,11 @@ int main(int argc, char** argv) {
             clearPathIfExists(blockOutputDir);
         }
 
-        if (argc > 2) {
+        if (writeSourceMesh && argc > 2) {
             source.saveMeshFile(argv[2]);
             std::cout << "  wrote: " << argv[2] << '\n';
+        } else {
+            std::cout << "  source mesh output: skipped\n";
         }
 
         bool ok = true;
