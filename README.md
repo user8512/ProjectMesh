@@ -91,7 +91,7 @@ python test\run_full_pipeline.py input\rockerarm_subdiv_2.mesh -k 1 --no-subdiv-
 python test\run_full_pipeline.py input\rockerarm_subdiv_2.mesh --single-block-max-cells 0 --no-subdiv-output
 python test\run_full_pipeline.py input\cow.mesh --write-subdiv
 python test\run_full_pipeline.py input\cow_subdiv_4.mesh --profile-memory --no-subdiv-output
-python test\run_full_pipeline.py input\cow.mesh --write-blocks --no-profile-subdiv
+python test\run_full_pipeline.py input\cow_subdiv_4.mesh --write-blocks --no-profile-subdiv
 ```
 
 默认行为：
@@ -117,6 +117,47 @@ output/<input_stem>/after_subdiv.mesh  # 仅 --write-subdiv 且未 --no-subdiv-o
 ```
 
 `--write-blocks` 会在 `pipeline.log` 同级创建 `blocks/`，把当前输入网格按同一套 `ClusteringParams` 划分后的局部块写成 `.mesh`，文件名为 `block_001.mesh`、`block_002.mesh` 等，并同时输出 `block_001_labels.txt` 这类 core/ribbon 标签文件。该选项默认关闭；不传时不会构建或写出这些检查用 blocks。
+
+### 分块可视化
+
+先用 pipeline 脚本写出 blocks：
+
+```powershell
+python test\run_full_pipeline.py input\cow_subdiv_4.mesh --write-blocks --no-profile-subdiv
+```
+
+再可视化：
+
+```powershell
+python test\visualize_blocks.py cow_subdiv_4
+```
+
+`visualize_blocks.py` 的位置参数可以是 output case 名称，也可以是路径：
+
+```powershell
+python test\visualize_blocks.py output\cow_subdiv_4
+python test\visualize_blocks.py output\cow_subdiv_4\blocks
+```
+
+默认只展示分块后的整个网格。常用参数：
+
+```powershell
+python test\visualize_blocks.py cow_subdiv_4 --show-blocks
+python test\visualize_blocks.py cow_subdiv_4 --block 1 --show-blocks
+python test\visualize_blocks.py cow_subdiv_4 --show-edges
+python test\visualize_blocks.py cow_subdiv_4 --save output\cow_subdiv_4\vis
+python test\visualize_blocks.py cow_subdiv_4 --save output\cow_subdiv_4\vis --show-blocks
+python test\visualize_blocks.py cow_subdiv_4 --no-global --show-blocks
+```
+
+说明：
+
+- 默认行为：直接展示 global partition。
+- `--show-blocks`：先逐个展示/保存 `block_001`、`block_002` 等局部块，再展示/保存 global partition。
+- `--block N`：只选择一个 block；配合 `--show-blocks` 时只展示该 block。
+- `--save <dir>`：不打开窗口，保存截图；默认只保存 `global_partition.png`，传 `--show-blocks` 时还会保存每个 block 的截图。
+- `--no-global`：不展示/保存整体分块视图。
+- `--show-edges`：显示 hex cell 边线，大模型上会更慢。
 
 ### 多级连续细分
 
