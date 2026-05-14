@@ -1,7 +1,10 @@
 import argparse
+import ctypes
 import json
+import platform
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -37,6 +40,255 @@ def timed_run_command(cmd, cwd, capture=False, echo=True, print_captured=True):
     )
     elapsed_ms = (time.perf_counter() - begin) * 1000.0
     return output, elapsed_ms
+
+
+def _process_memory_bytes_windows(pid):
+    class ProcessMemoryCountersEx(ctypes.Structure):
+        _fields_ = [
+            ("cb", ctypes.c_ulong),
+            ("PageFaultCount", ctypes.c_ulong),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+            ("PrivateUsage", ctypes.c_size_t),
+        ]
+
+    process_query_limited_information = 0x1000
+    process_vm_read = 0x0010
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_bool, ctypes.c_ulong]
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_bool
+    psapi.GetProcessMemoryInfo.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ProcessMemoryCountersEx),
+        ctypes.c_ulong,
+    ]
+    psapi.GetProcessMemoryInfo.restype = ctypes.c_bool
+    handle = kernel32.OpenProcess(
+        process_query_limited_information | process_vm_read,
+        False,
+        int(pid),
+    )
+    if not handle:
+        return None
+
+    try:
+        counters = ProcessMemoryCountersEx()
+        counters.cb = ctypes.sizeof(counters)
+        ok = psapi.GetProcessMemoryInfo(
+            handle,
+            ctypes.byref(counters),
+            counters.cb,
+        )
+        if not ok:
+            return None
+        return {
+            "working_set": int(counters.WorkingSetSize),
+            "peak_working_set": int(counters.PeakWorkingSetSize),
+            "private": int(counters.PrivateUsage),
+            "peak_pagefile": int(counters.PeakPagefileUsage),
+        }
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _process_memory_bytes_procfs(pid):
+    status_path = Path("/proc") / str(pid) / "status"
+    if not status_path.exists():
+        return None
+    values = {}
+    for line in status_path.read_text(errors="ignore").splitlines():
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        parts = value.strip().split()
+        if len(parts) >= 2 and parts[1] == "kB":
+            values[key] = int(parts[0]) * 1024
+    if not values:
+        return None
+    return {
+        "working_set": values.get("VmRSS"),
+        "peak_working_set": values.get("VmHWM"),
+        "private": values.get("VmData"),
+        "peak_pagefile": values.get("VmPeak"),
+    }
+
+
+def process_memory_bytes(pid):
+    if platform.system() == "Windows":
+        return _process_memory_bytes_windows(pid)
+    return _process_memory_bytes_procfs(pid)
+
+
+def process_gpu_memory_mib(pid):
+    try:
+        result = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-compute-apps=pid,used_memory",
+                "--format=csv,noheader,nounits",
+            ],
+            check=False,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+    except (FileNotFoundError, subprocess.SubprocessError, OSError):
+        return None
+    if result.returncode != 0:
+        return None
+
+    total = 0
+    found = False
+    for line in result.stdout.splitlines():
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) < 2:
+            continue
+        try:
+            item_pid = int(parts[0])
+            used_mib = int(parts[1].split()[0])
+        except ValueError:
+            continue
+        if item_pid == pid:
+            total += used_mib
+            found = True
+    return total if found else 0
+
+
+def total_gpu_memory_used_mib():
+    try:
+        result = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,memory.used",
+                "--format=csv,noheader,nounits",
+            ],
+            check=False,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+    except (FileNotFoundError, subprocess.SubprocessError, OSError):
+        return None
+    if result.returncode != 0:
+        return None
+
+    total = 0
+    found = False
+    for line in result.stdout.splitlines():
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) < 2:
+            continue
+        try:
+            total += int(parts[1].split()[0])
+        except ValueError:
+            continue
+        found = True
+    return total if found else None
+
+
+def empty_memory_metrics(enabled=False, sample_interval_s=0.5):
+    return {
+        "enabled": enabled,
+        "sample_interval_s": sample_interval_s,
+        "samples": 0,
+        "peak_cpu_working_set_mb": None,
+        "peak_cpu_private_mb": None,
+        "peak_gpu_used_mb": None,
+        "peak_gpu_total_delta_mb": None,
+        "gpu_memory_source": None,
+        "gpu_monitor": "nvidia-smi per-process query with total-memory fallback",
+    }
+
+
+def _bytes_to_mb(value):
+    return None if value is None else value / (1024.0 * 1024.0)
+
+
+def timed_run_command_with_memory(
+    cmd,
+    cwd,
+    capture=False,
+    echo=True,
+    print_captured=True,
+    sample_interval_s=0.5,
+):
+    if echo:
+        print("[run]", " ".join(str(x) for x in cmd))
+
+    stdout_pipe = subprocess.PIPE if capture else None
+    stderr_pipe = subprocess.STDOUT if capture else None
+    baseline_gpu_total = total_gpu_memory_used_mib()
+    begin = time.perf_counter()
+    process = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        text=True,
+        stdout=stdout_pipe,
+        stderr=stderr_pipe,
+    )
+
+    stop_event = threading.Event()
+    metrics = empty_memory_metrics(True, sample_interval_s)
+    peak_working_set = 0
+    peak_private = 0
+    peak_gpu_process = None
+    peak_gpu_total_delta = None
+
+    def monitor():
+        nonlocal peak_working_set, peak_private, peak_gpu_process, peak_gpu_total_delta
+        interval = max(0.05, float(sample_interval_s))
+        while not stop_event.is_set():
+            mem = process_memory_bytes(process.pid)
+            if mem is not None:
+                working_set = mem.get("peak_working_set") or mem.get("working_set") or 0
+                private = mem.get("private") or 0
+                peak_working_set = max(peak_working_set, int(working_set))
+                peak_private = max(peak_private, int(private))
+            gpu = process_gpu_memory_mib(process.pid)
+            if gpu is not None and gpu > 0:
+                peak_gpu_process = gpu if peak_gpu_process is None else max(peak_gpu_process, gpu)
+            total_gpu = total_gpu_memory_used_mib()
+            if total_gpu is not None and baseline_gpu_total is not None:
+                delta = max(0, total_gpu - baseline_gpu_total)
+                peak_gpu_total_delta = (
+                    delta if peak_gpu_total_delta is None else max(peak_gpu_total_delta, delta)
+                )
+            metrics["samples"] += 1
+            stop_event.wait(interval)
+
+    monitor_thread = threading.Thread(target=monitor, daemon=True)
+    monitor_thread.start()
+    output, _ = process.communicate()
+    elapsed_ms = (time.perf_counter() - begin) * 1000.0
+    stop_event.set()
+    monitor_thread.join(timeout=max(1.0, sample_interval_s * 2.0))
+
+    output = output or ""
+    metrics["peak_cpu_working_set_mb"] = _bytes_to_mb(peak_working_set) if peak_working_set else None
+    metrics["peak_cpu_private_mb"] = _bytes_to_mb(peak_private) if peak_private else None
+    metrics["peak_gpu_total_delta_mb"] = peak_gpu_total_delta
+    if peak_gpu_process is not None:
+        metrics["peak_gpu_used_mb"] = peak_gpu_process
+        metrics["gpu_memory_source"] = "per-process"
+    elif peak_gpu_total_delta is not None:
+        metrics["peak_gpu_used_mb"] = peak_gpu_total_delta
+        metrics["gpu_memory_source"] = "total-device-delta"
+    if print_captured and output:
+        print(output, end="")
+    if process.returncode != 0:
+        raise subprocess.CalledProcessError(process.returncode, cmd, output=output)
+    return output, elapsed_ms, metrics
 
 
 def configure_command(root, build_dir, device):
@@ -120,7 +372,28 @@ def single_level_user_timing_ms(timings):
     return timings.get("total measured") or timings.get("subdivide mesh")
 
 
-def print_concise_timing(mesh_size, subdivided_size, timings, wall_timings, detail_path):
+def print_memory_summary(memory_metrics):
+    if not memory_metrics or not memory_metrics.get("enabled"):
+        return
+    print("Memory")
+    peak_cpu = memory_metrics.get("peak_cpu_working_set_mb")
+    if peak_cpu is not None:
+        print(f"  peak CPU working set: {peak_cpu:.1f} MB")
+    peak_private = memory_metrics.get("peak_cpu_private_mb")
+    if peak_private is not None:
+        print(f"  peak CPU private: {peak_private:.1f} MB")
+    peak_gpu = memory_metrics.get("peak_gpu_used_mb")
+    if peak_gpu is not None:
+        source = memory_metrics.get("gpu_memory_source")
+        suffix = f" ({source})" if source else ""
+        print(f"  peak GPU memory: {peak_gpu} MiB{suffix}")
+    total_delta = memory_metrics.get("peak_gpu_total_delta_mb")
+    if total_delta is not None and memory_metrics.get("gpu_memory_source") != "total-device-delta":
+        print(f"  peak GPU total delta: {total_delta} MiB")
+    print(f"  samples: {memory_metrics.get('samples', 0)}")
+
+
+def print_concise_timing(mesh_size, subdivided_size, timings, wall_timings, detail_path, memory_metrics=None):
     if mesh_size:
         print("Mesh")
         if "vertices" in mesh_size:
@@ -141,6 +414,7 @@ def print_concise_timing(mesh_size, subdivided_size, timings, wall_timings, deta
     user_compute = wall_timings.get("user compute")
     if user_compute is not None:
         print(f"  user compute wall: {user_compute:.3f} ms")
+    print_memory_summary(memory_metrics)
     print(f"[detail] {detail_path}")
 
 
@@ -230,6 +504,17 @@ def main():
     parser.add_argument("--config", default="Release", help="CMake config for multi-config generators.")
     parser.add_argument("--skip-build", action="store_true", help="Skip CMake configure/build.")
     parser.add_argument("--keep-output", action="store_true", help="Do not remove previous output files first.")
+    parser.add_argument(
+        "--profile-memory",
+        action="store_true",
+        help="Sample peak process memory and per-process NVIDIA GPU memory for meshblock_test only.",
+    )
+    parser.add_argument(
+        "--memory-sample-interval",
+        type=float,
+        default=0.5,
+        help="Seconds between memory samples when --profile-memory is enabled.",
+    )
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parents[1]
@@ -310,13 +595,24 @@ def main():
             args.device,
         ]
 
-    output, executable_wall_ms = timed_run_command(
-        cmd,
-        cwd=root,
-        capture=True,
-        echo=False,
-        print_captured=False,
-    )
+    if args.profile_memory:
+        output, executable_wall_ms, memory_metrics = timed_run_command_with_memory(
+            cmd,
+            cwd=root,
+            capture=True,
+            echo=False,
+            print_captured=False,
+            sample_interval_s=args.memory_sample_interval,
+        )
+    else:
+        output, executable_wall_ms = timed_run_command(
+            cmd,
+            cwd=root,
+            capture=True,
+            echo=False,
+            print_captured=False,
+        )
+        memory_metrics = empty_memory_metrics(False, args.memory_sample_interval)
     log_path.write_text(output, encoding="utf-8")
     detail_path.write_text(output, encoding="utf-8")
     timings = parse_timing(output)
@@ -333,7 +629,7 @@ def main():
         # i.e. from entering the subdivision entrypoint to returning the mesh.
         "subdivide entry": timings.get("subdivide mesh"),
     }
-    print_concise_timing(mesh_size, subdivided_size, timings, wall_timings, detail_path)
+    print_concise_timing(mesh_size, subdivided_size, timings, wall_timings, detail_path, memory_metrics)
 
     summary = {
         "input": str(input_path),
@@ -349,6 +645,7 @@ def main():
         "subdivided_mesh_size": subdivided_size,
         "timing_ms": timings,
         "wall_timing_ms": wall_timings,
+        "memory": memory_metrics,
         "blocks": parse_blocks(output),
         "log": str(log_path),
         "detail": str(detail_path),

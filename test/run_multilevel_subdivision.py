@@ -6,11 +6,14 @@ from pathlib import Path
 from run_full_pipeline import (
     clean_path,
     configure_command,
+    empty_memory_metrics,
     executable_path,
     parse_blocks,
     parse_mesh_sizes,
     parse_timing,
+    print_memory_summary,
     timed_run_command,
+    timed_run_command_with_memory,
     user_compute_wall_ms,
 )
 
@@ -32,7 +35,15 @@ def parse_level_timings(output):
     return levels
 
 
-def print_multilevel_summary(mesh_size, subdivided_size, timings, wall_timings, level_timings, detail_path):
+def print_multilevel_summary(
+    mesh_size,
+    subdivided_size,
+    timings,
+    wall_timings,
+    level_timings,
+    detail_path,
+    memory_metrics=None,
+):
     if mesh_size:
         print("Origin Mesh")
         if "vertices" in mesh_size:
@@ -60,6 +71,7 @@ def print_multilevel_summary(mesh_size, subdivided_size, timings, wall_timings, 
     for item in level_timings:
         print(f"Timing{item['level']}")
         print(f"  user compute wall: {item['user_compute_wall_ms']:.3f} ms")
+    print_memory_summary(memory_metrics)
     print(f"[detail] {detail_path}")
 
 
@@ -84,6 +96,17 @@ def main():
     parser.add_argument("--config", default="Release")
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--keep-output", action="store_true")
+    parser.add_argument(
+        "--profile-memory",
+        action="store_true",
+        help="Sample peak process memory and per-process NVIDIA GPU memory for meshblock_test only.",
+    )
+    parser.add_argument(
+        "--memory-sample-interval",
+        type=float,
+        default=0.5,
+        help="Seconds between memory samples when --profile-memory is enabled.",
+    )
     args = parser.parse_args()
 
     if args.subdivision_levels < 1:
@@ -159,13 +182,24 @@ def main():
         cmd += ["--subdivide"]
         cmd.remove("--no-subdivide-output")
 
-    output, executable_wall_ms = timed_run_command(
-        cmd,
-        cwd=root,
-        capture=True,
-        echo=False,
-        print_captured=False,
-    )
+    if args.profile_memory:
+        output, executable_wall_ms, memory_metrics = timed_run_command_with_memory(
+            cmd,
+            cwd=root,
+            capture=True,
+            echo=False,
+            print_captured=False,
+            sample_interval_s=args.memory_sample_interval,
+        )
+    else:
+        output, executable_wall_ms = timed_run_command(
+            cmd,
+            cwd=root,
+            capture=True,
+            echo=False,
+            print_captured=False,
+        )
+        memory_metrics = empty_memory_metrics(False, args.memory_sample_interval)
     log_path.write_text(output, encoding="utf-8")
     detail_path.write_text(output, encoding="utf-8")
 
@@ -184,7 +218,15 @@ def main():
         "user compute": user_compute_wall_ms(executable_wall_ms, timings),
         "subdivide entry": timings.get("subdivide mesh"),
     }
-    print_multilevel_summary(mesh_size, subdivided_size, timings, wall_timings, level_timings, detail_path)
+    print_multilevel_summary(
+        mesh_size,
+        subdivided_size,
+        timings,
+        wall_timings,
+        level_timings,
+        detail_path,
+        memory_metrics,
+    )
 
     summary = {
         "input": str(input_path),
@@ -199,6 +241,7 @@ def main():
         "subdivided_mesh_size": subdivided_size,
         "timing_ms": timings,
         "wall_timing_ms": wall_timings,
+        "memory": memory_metrics,
         "level_timings": level_timings,
         "blocks": parse_blocks(output),
         "log": str(log_path),

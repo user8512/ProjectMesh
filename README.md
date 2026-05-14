@@ -90,6 +90,7 @@ python test\run_full_pipeline.py input\cow.mesh --device cpu
 python test\run_full_pipeline.py input\rockerarm_subdiv_2.mesh -k 1 --no-subdiv-output
 python test\run_full_pipeline.py input\rockerarm_subdiv_2.mesh --single-block-max-cells 0 --no-subdiv-output
 python test\run_full_pipeline.py input\cow.mesh --write-subdiv
+python test\run_full_pipeline.py input\cow_subdiv_4.mesh --profile-memory --no-subdiv-output
 ```
 
 默认行为：
@@ -100,6 +101,7 @@ python test\run_full_pipeline.py input\cow.mesh --write-subdiv
 - 默认不写细分后网格；传入 `--write-subdiv` 才写 `after_subdiv.mesh`。
 - `--no-subdiv-output` 只影响写盘，不影响细分计算。
 - `--no-profile-subdiv` 会跳过细分，只做读取和基础流程。
+- `--profile-memory` 会在 Python 测试脚本外层采样 `meshblock_test.exe` 的 CPU 内存和 NVIDIA GPU 显存峰值；默认关闭。
 
 输出位置：
 
@@ -115,6 +117,7 @@ output/<input_stem>/after_subdiv.mesh  # 仅 --write-subdiv 且未 --no-subdiv-o
 
 ```powershell
 python test\run_multilevel_subdivision.py input\cow.mesh --subdivision-levels 5
+python test\run_multilevel_subdivision.py input\cow.mesh --subdivision-levels 5 --profile-memory
 ```
 
 该脚本会在同一个 C++ 进程里连续调用多级细分。每一级结束后得到的新 `Mesh` 会作为下一级输入，并重新执行自动分块策略。例如 cow 初始为 3,424 cells，连续 5 级时第 5 级的输入为 14,024,704 cells，因此默认会触发约 71 个 block 的 clustering + 多块细分。
@@ -212,6 +215,45 @@ subdivision level 1: 115.297 ms
 ```
 
 也就是该级的 `MeshSubdivisionTiming::totalMs`，不是 Python 对该级单独掐表的 wall time。每一级的详细分解仍在 `timing_detail.txt` 的对应 `subdivision level N` 后面。
+
+### 内存和显存监控
+
+`run_full_pipeline.py` 和 `run_multilevel_subdivision.py` 都支持可选外层采样：
+
+```powershell
+python test\run_full_pipeline.py input\cow_subdiv_4.mesh --profile-memory --no-subdiv-output
+python test\run_multilevel_subdivision.py input\cow.mesh --subdivision-levels 5 --profile-memory
+```
+
+默认采样间隔是 0.5 秒，可用 `--memory-sample-interval` 调整：
+
+```powershell
+python test\run_full_pipeline.py input\cow_subdiv_4.mesh --profile-memory --memory-sample-interval 0.2
+```
+
+该功能只在 Python 测试脚本中监控 `meshblock_test` 子进程，不会在 `Mesh`、`MeshBlock`、clustering 或 subdivision 核心函数中插入计时代码或内存查询，因此不会影响项目作为库集成时的用户体验。
+
+终端会额外打印：
+
+```text
+Memory
+  peak CPU working set: 4980.2 MB
+  peak CPU private: 4712.8 MB
+  peak GPU memory: 2034 MiB (per-process)
+  samples: 186
+```
+
+字段说明：
+
+- `peak CPU working set`：采样到的进程工作集峰值，Windows 下来自 `GetProcessMemoryInfo`，Linux 下来自 `/proc/<pid>/status`。
+- `peak CPU private`：采样到的进程私有内存指标，平台含义略有差异，主要用于同机同脚本对比。
+- `peak GPU memory`：优先通过 `nvidia-smi --query-compute-apps=pid,used_memory` 按进程采样 NVIDIA 显存峰值；如果驱动不暴露 per-process compute memory，则退化为整卡 `memory.used` 相对测试启动前 baseline 的峰值增量，并在括号中标为 `total-device-delta`。
+- `peak GPU total delta`：当 per-process 查询可用时，额外给出整卡显存相对 baseline 的峰值增量，便于对照。
+- `samples`：采样次数。
+
+这些峰值是外部采样结果，可能漏掉持续时间短于采样间隔的尖峰。`total-device-delta` 还会受到桌面、其他 CUDA 进程或驱动缓存波动影响。它适合比较 single-block fast path 和自动分块路径的内存/显存压力，不适合作为逐 kernel 精确显存分析。
+
+同样的数据会写入 `summary.json` 的 `memory` 字段。
 
 ## C++ 用法
 
