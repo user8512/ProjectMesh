@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.18)
 
 option(PROJECTMESH_ENABLE_CUDA "Enable CUDA acceleration for selected mesh kernels" OFF)
+option(PROJECTMESH_BUILD_VIEWER "Build the OpenGL mesh viewer" ON)
 
 if(PROJECTMESH_ENABLE_CUDA)
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
@@ -86,3 +87,58 @@ target_link_libraries(meshblock_test
     PRIVATE
         meshblock
 )
+
+if(PROJECTMESH_BUILD_VIEWER)
+    set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+    set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(GLFW_INSTALL OFF CACHE BOOL "" FORCE)
+    set(USE_MSVC_RUNTIME_LIBRARY_DLL ON CACHE BOOL "" FORCE)
+    add_subdirectory(external/glfw)
+
+    add_library(glad STATIC
+        external/glad/src/glad.c
+    )
+    target_include_directories(glad
+        PUBLIC
+            "${CMAKE_CURRENT_SOURCE_DIR}/external/glad/include"
+    )
+
+    add_library(imgui STATIC
+        external/imgui/imgui.cpp
+        external/imgui/imgui_draw.cpp
+        external/imgui/imgui_tables.cpp
+        external/imgui/imgui_widgets.cpp
+        external/imgui/backends/imgui_impl_glfw.cpp
+        external/imgui/backends/imgui_impl_opengl3.cpp
+    )
+    target_include_directories(imgui
+        PUBLIC
+            "${CMAKE_CURRENT_SOURCE_DIR}/external/imgui"
+            "${CMAKE_CURRENT_SOURCE_DIR}/external/imgui/backends"
+    )
+    target_compile_definitions(imgui
+        PUBLIC
+            IMGUI_IMPL_OPENGL_LOADER_GLAD
+    )
+    target_link_libraries(imgui
+        PUBLIC
+            glfw
+            glad
+    )
+
+    add_executable(meshblock_viewer
+        viewer/main.cpp
+    )
+    target_include_directories(meshblock_viewer
+        PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/external/glm"
+    )
+    target_link_libraries(meshblock_viewer
+        PRIVATE
+            meshblock
+            glfw
+            glad
+            imgui
+    )
+endif()

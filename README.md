@@ -41,6 +41,9 @@ src/
   clustering.cpp                 # AABB 分块、ribbon 构建、RawMeshBlock 构建
   *Cuda.cu                       # CUDA 加速实现
 
+viewer/
+  main.cpp                       # OpenGL/ImGui 体网格查看器
+
 test.cpp                         # 命令行测试程序
 test/run_full_pipeline.py        # 单次细分测试脚本
 test/run_multilevel_subdivision.py # 多级连续细分测试脚本
@@ -67,6 +70,12 @@ cmake -S . -B build_cpu -DPROJECTMESH_ENABLE_CUDA=OFF
 cmake --build build_cpu --config Release
 ```
 
+默认会构建 OpenGL viewer；如只需要命令行测试程序，可以关闭：
+
+```powershell
+cmake -S . -B build_cpu -DPROJECTMESH_ENABLE_CUDA=OFF -DPROJECTMESH_BUILD_VIEWER=OFF
+```
+
 CUDA 版本：
 
 ```powershell
@@ -82,6 +91,31 @@ cmake -S . -B build_cuda -G "Visual Studio 16 2019" -A x64 -T cuda="D:\CUDA" `
   -DCUDAToolkit_ROOT="D:\CUDA" `
   -DCMAKE_CUDA_ARCHITECTURES=86
 ```
+
+## OpenGL Viewer
+
+`meshblock_viewer` 是第一阶段 GPU 展示入口：读取全局 `verts + hexes`，在 CPU 侧提取只属于一个 hex 的边界四边形面，生成 triangle/line render buffers，然后上传到 OpenGL 绘制。
+
+运行示例：
+
+```powershell
+python test\run_viewer.py cow.mesh
+```
+
+命令行 smoke test 不创建窗口，只验证 mesh 读取和边界面提取：
+
+```powershell
+python test\run_viewer.py cow.mesh --extract-only
+```
+
+当前 viewer 支持：
+
+- 外表面 shaded rendering。
+- 边界线框 overlay。
+- 鼠标左键旋转网格，中键平移视图，右键缩放，滚轮缩放。
+- ImGui 面板显示顶点数、hex 数、边界面数，并可切换 surface/wireframe、调整线宽和颜色。
+
+当前 viewer 还没有做 cut surface、质量标量着色、cell picking 或 CUDA/OpenGL interop。后续如果边界提取、动态过滤或剖切成为瓶颈，再把 render buffer 生成迁移到 CUDA/compute shader。
 
 ## 测试脚本
 
