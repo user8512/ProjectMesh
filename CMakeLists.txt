@@ -25,7 +25,7 @@ if(MSVC)
     add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
 endif()
 
-set(EIGEN_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/eigen-5.0.0")
+set(EIGEN_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/eigen")
 
 if(NOT EXISTS "${EIGEN_INCLUDE_DIR}/Eigen/Core")
     message(FATAL_ERROR "Eigen headers not found at: ${EIGEN_INCLUDE_DIR}")

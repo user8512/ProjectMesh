@@ -48,6 +48,16 @@ input/                           # 示例网格
 output/                          # 测试输出
 ```
 
+## 外部依赖
+
+`external/` 中的第三方库按无版本号目录保存，当前对应版本如下：
+
+- `external/eigen`：Eigen 5.0.0。
+- `external/glfw`：GLFW 3.4。
+- `external/glad`：GLAD 1，OpenGL 4.5 Core Profile loader。
+- `external/imgui`：Dear ImGui v1.91.9b。
+- `external/glm`：GLM 1.0。
+
 ## 构建
 
 CPU 版本：
