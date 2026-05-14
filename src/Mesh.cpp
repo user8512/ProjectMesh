@@ -874,6 +874,38 @@ Mesh Mesh::catmullClarkSubdivideGpu(MeshSubdivisionTiming* timing) const {
     return catmullClarkSubdivideImpl(true, timing);
 }
 
+Mesh Mesh::catmullClarkSubdivideCpu(uint32_t levels, std::vector<MeshSubdivisionTiming>* timings) const {
+    Mesh current = *this;
+    if (timings != nullptr) {
+        timings->clear();
+        timings->reserve(levels);
+    }
+    for (uint32_t level = 0; level < levels; ++level) {
+        MeshSubdivisionTiming levelTiming;
+        current = current.catmullClarkSubdivideCpu(timings != nullptr ? &levelTiming : nullptr);
+        if (timings != nullptr) {
+            timings->push_back(levelTiming);
+        }
+    }
+    return current;
+}
+
+Mesh Mesh::catmullClarkSubdivideGpu(uint32_t levels, std::vector<MeshSubdivisionTiming>* timings) const {
+    Mesh current = *this;
+    if (timings != nullptr) {
+        timings->clear();
+        timings->reserve(levels);
+    }
+    for (uint32_t level = 0; level < levels; ++level) {
+        MeshSubdivisionTiming levelTiming;
+        current = current.catmullClarkSubdivideGpu(timings != nullptr ? &levelTiming : nullptr);
+        if (timings != nullptr) {
+            timings->push_back(levelTiming);
+        }
+    }
+    return current;
+}
+
 Mesh Mesh::catmullClarkSubdivideCpu(std::vector<RawMeshBlock> rawBlocks,
                                     MeshSubdivisionTiming* timing) const {
     return catmullClarkSubdivideImpl(false, timing, &rawBlocks);

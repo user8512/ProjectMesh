@@ -1,44 +1,49 @@
 # ProjectMesh
 
-ProjectMesh 是一个面向六面体体网格的 C++/CUDA 原型项目。当前主流程是：
+ProjectMesh 是一个面向六面体体网格的 C++/CUDA 原型项目。当前代码的主表示是完整网格的“点坐标 + 六面体顶点索引”；`MeshBlock`、TCSR/TCSC 和分块结构只在细分等计算阶段临时构建。
+
+当前主流程：
 
 1. 读取 MEDIT `.mesh` 文件中的 `Vertices` 和 `Hexahedra`。
-2. 以完整网格的“点坐标 + 六面体顶点索引”作为主表示。
-3. 执行 Catmull-Clark 体细分时，按需要临时构建 `MeshBlock` 的 TCSR/TCSC 拓扑。
-4. 小/中等网格走单 block fast path；超大网格走 AABB 聚类分块并在 block 上流水化细分。
-5. 合并得到新的“点坐标 + 六面体顶点索引”网格，可输出为 `.mesh`。
+2. 在 `Mesh` 中保存全局 `verts + hexes`。
+3. 执行 Catmull-Clark 体细分时，根据当前级别的 cell 数自动决定单块或多块。
+4. 单块 fast path 直接在一个 `MeshBlock` 上细分，跳过 global id 合并。
+5. 多块路径先做 AABB centroid 分块，给每个 core block 添加 1-ring vertex ribbon，再逐块构建 TCSR/TCSC、细分和合并。
+6. 输出新的全局 `verts + hexes`，可选写回 `.mesh`。
 
 ## 当前能力
 
-- 支持 MEDIT 风格 `.mesh` 文件读写。
-- 支持六面体体网格的 Catmull-Clark 体细分。
-- 支持纯 CPU 路径，便于没有 CUDA 环境的用户使用。
-- 支持 CUDA 路径，加速体心计算、局部 TCSR/TCSC 构建和 MeshBlock 上的 CC 细分核。
+- 支持 MEDIT 风格 `.mesh` 读写。
+- 支持六面体体网格 Catmull-Clark 体细分。
+- 支持 CPU 路径；未启用 CUDA 时，GPU API 会自动回退到 CPU 实现。
+- 支持 CUDA 路径，加速体心计算、局部 TCSR/TCSC 构建、单个 `MeshBlock` 上的细分点计算和 child hex 生成。
 - 支持自动执行策略：
-  - `cells <= 2,000,000`：默认不分块，直接走 single-block fast path，跳过跨 block 的 global id 合并。
-  - `cells > 2,000,000`：默认按每块约 `200,000` 个体单元分块，避免单个超大 TCSR/TCSC 构建失控。
-- 支持显式指定分块数，用于消融实验或应用侧控制。
+  - `clusterCount > 0`：显式使用指定块数。
+  - `clusterCount == 0` 且 `cells <= singleBlockFastPathMaxCells`：单块 fast path，默认阈值 `2,000,000`。
+  - `clusterCount == 0` 且超过阈值：按 `targetCellsPerCluster` 自动分块，默认每块约 `200,000` 个 core cells。
+- 支持多级细分。每一级都会对该级输入网格重新应用上述策略，所以早期级别可能单块，后期级别可能触发 clustering 和多块细分。
 
 ## 目录结构
 
 ```text
 include/
-  configure.h                    # 默认参数和 CUDA 开关说明
+  configure.h                    # 默认参数
   Mesh.h                         # 全局 Mesh 容器，主表示为点 + hex
   MeshBlock.h                    # 局部块、TCSR/TCSC 拓扑和 .mesh 输出
   MeshBlockSubdivision.h         # CPU/GPU CC 体细分接口
   clustering.h                   # AABB 聚类和 RawMeshBlock 接口
-  *Cuda.cuh                      # CUDA 声明，仅在 PROJECTMESH_ENABLE_CUDA=ON 时使用
+  *Cuda.cuh                      # CUDA 声明
 
 src/
-  Mesh.cpp                       # 顶层读写、自动策略、分块细分和合并
+  Mesh.cpp                       # 顶层读写、自动策略、多块细分和合并
   MeshBlock.cpp                  # MeshBlock/TCSR/TCSC 构建
   MeshBlockSubdivision.cpp       # CPU CC 体细分和 GPU fallback 包装
-  clustering.cpp                 # AABB 聚类、ribbon 构建、单 block raw block 快速构建
+  clustering.cpp                 # AABB 分块、ribbon 构建、RawMeshBlock 构建
   *Cuda.cu                       # CUDA 加速实现
 
 test.cpp                         # 命令行测试程序
-test/run_full_pipeline.py        # 构建、运行、记录输出的测试脚本
+test/run_full_pipeline.py        # 单次细分测试脚本
+test/run_multilevel_subdivision.py # 多级连续细分测试脚本
 input/                           # 示例网格
 output/                          # 测试输出
 ```
@@ -55,30 +60,28 @@ cmake --build build_cpu --config Release
 CUDA 版本：
 
 ```powershell
+cmake -S . -B build_cuda -DPROJECTMESH_ENABLE_CUDA=ON -DCUDAToolkit_ROOT=D:/CUDA -DCMAKE_CUDA_ARCHITECTURES=86
+cmake --build build_cuda --config Release
+```
+
+Visual Studio + CUDA toolkit 环境下也可以显式指定 toolset：
+
+```powershell
 cmake -S . -B build_cuda -G "Visual Studio 16 2019" -A x64 -T cuda="D:\CUDA" `
   -DPROJECTMESH_ENABLE_CUDA=ON `
   -DCUDAToolkit_ROOT="D:\CUDA" `
   -DCMAKE_CUDA_ARCHITECTURES=86
-
-cmake --build build_cuda --config Release
 ```
 
-如果使用其他 CUDA 安装路径或 GPU 架构，请相应修改 `CUDAToolkit_ROOT`、`-T cuda=...` 和 `CMAKE_CUDA_ARCHITECTURES`。
+## 测试脚本
 
-## 命令行测试
+### 单次细分
 
-推荐使用脚本：
+推荐入口：
 
 ```powershell
-python test\run_full_pipeline.py input\rockerarm_subdiv_2.mesh --no-subdiv-output
+python test\run_full_pipeline.py input\cow.mesh --device gpu --no-subdiv-output
 ```
-
-脚本默认行为：
-
-- 默认构建/运行 CUDA 版本。
-- 默认执行 CC 体细分并输出计时。
-- 默认不写细分后网格，除非传入 `--write-subdiv`。
-- 默认使用 `clusters=auto`、`target-cells-per-block=200000`、`single-block-max-cells=2000000`。
 
 常用参数：
 
@@ -89,26 +92,128 @@ python test\run_full_pipeline.py input\rockerarm_subdiv_2.mesh --single-block-ma
 python test\run_full_pipeline.py input\cow.mesh --write-subdiv
 ```
 
+默认行为：
+
+- 默认 `--device gpu`，会配置并构建 CUDA 版本。
+- 默认执行一次 CC 细分 profiling。
+- 默认不写 `source.mesh`，除非传入 `--write-source`。
+- 默认不写细分后网格；传入 `--write-subdiv` 才写 `after_subdiv.mesh`。
+- `--no-subdiv-output` 只影响写盘，不影响细分计算。
+- `--no-profile-subdiv` 会跳过细分，只做读取和基础流程。
+
 输出位置：
 
 ```text
-output/<input_stem>/source.mesh
-output/<input_stem>/after_subdiv.mesh
+output/<input_stem>/pipeline.log
 output/<input_stem>/timing_detail.txt
 output/<input_stem>/summary.json
+output/<input_stem>/source.mesh        # 仅 --write-source
+output/<input_stem>/after_subdiv.mesh  # 仅 --write-subdiv 且未 --no-subdiv-output
 ```
 
-终端只打印核心信息：
+### 多级连续细分
 
-- 输入网格点数和体单元数。
-- 细分后网格点数和体单元数。
-- `read mesh`、`clustering`、`subdivide mesh` 三段总时间。
+```powershell
+python test\run_multilevel_subdivision.py input\cow.mesh --subdivision-levels 5
+```
 
-详细计时在 `timing_detail.txt` 中，包括 block 构建、GPU upload/download、点计算、child topology、global ids、merge 等。
+该脚本会在同一个 C++ 进程里连续调用多级细分。每一级结束后得到的新 `Mesh` 会作为下一级输入，并重新执行自动分块策略。例如 cow 初始为 3,424 cells，连续 5 级时第 5 级的输入为 14,024,704 cells，因此默认会触发约 71 个 block 的 clustering + 多块细分。
 
-## C++ 应用侧用法
+输出位置默认是：
 
-最短路径：
+```text
+output/<input_stem>_levels_<N>/
+```
+
+## 终端计时含义
+
+脚本终端只打印摘要，完整原始输出在 `timing_detail.txt`。
+
+### 单次脚本摘要
+
+典型输出：
+
+```text
+Timing
+  read mesh: 51185.1 ms
+  clustering: 17346.2 ms
+  subdivide mesh: 40254.4 ms
+  user compute wall: 92105.677 ms
+```
+
+含义和包含关系：
+
+- `read mesh`：C++ 测试程序中 minimal `.mesh` reader 读取输入文件的时间。
+- `subdivide mesh`：C++ 中从进入 `Mesh::catmullClarkSubdivideCpu/Gpu()` 到返回结果 `Mesh` 的时间。
+- `clustering`：仅当单次细分实际处理多个 block 时打印；它是 `subdivide mesh` 的子阶段，来自 `MeshSubdivisionTiming::buildBlocksMs`，主要包括 `buildClusteredRawMeshBlocks()` 的 AABB 分块、ribbon/raw block 构建等。
+- `user compute wall`：Python 对整个 `meshblock_test.exe` 子进程掐表得到的 wall time，再减去可选写盘阶段。默认不写 source/subdivided mesh 时，它基本包含 `read mesh + subdivide mesh + 少量进程/输出/路径处理开销`。
+
+因此这些字段不能直接相加。通常：
+
+```text
+user compute wall ~= read mesh + subdivide mesh + small overhead
+subdivide mesh    包含 clustering
+```
+
+如果启用了 `--write-source` 或 `--write-subdiv`，脚本会从 `user compute wall` 中扣除 C++ 输出的 `write source mesh` / `write subdivided mesh` 时间，让这个字段更接近读取和计算本身。
+
+### 细分明细
+
+`timing_detail.txt` 中的 `subdivide detail` 来自 C++ 的 `MeshSubdivisionTiming`：
+
+```text
+subdivide detail
+  processed blocks:        71
+  pipeline depth:          4
+  build compute blocks:    20781.2 ms
+  block total:             42494.6 ms
+  block host prepare:      4398.65 ms
+  block GPU upload:        3284.54 ms
+  block point compute:     1063.99 ms
+  block child topology:    321.974 ms
+  block GPU download:      3323.93 ms
+  block build TCSR/TCSC:   18515.8 ms
+  block global ids:        18489.9 ms
+  merge/dedup:             4162.25 ms
+  final raw assembly:      0.0001 ms
+  total measured:          46423.5 ms
+```
+
+字段说明：
+
+- `processed blocks`：实际处理的非空 raw blocks 数。
+- `pipeline depth`：多块细分时并发/流水队列深度。GPU 默认最多 4 或 8，受 block 数和 `PROJECTMESH_SUBDIV_PIPELINE_DEPTH` 限制。
+- `build compute blocks`：进入细分后构建 `RawMeshBlock` 的时间。多块时包含 clustering、ribbon 和 raw block 组装；单块时是单个 raw block 构建。
+- `block total`：所有 block 内部处理时间的累计值。多块并发时它是各块累计时间，不等同于 wall time。
+- `block host prepare`：CUDA raw subdivision 中主机侧输入打包准备时间。
+- `block GPU upload`：上传 block 数据到 GPU 的时间。
+- `block point compute`：计算 vertex/edge/face/cell points 的时间。
+- `block child topology`：生成 child hex 拓扑的时间。
+- `block GPU download`：下载细分结果的时间。
+- `block build TCSR/TCSC`：每个 raw block 转成 `MeshBlock` 并构建局部 TCSR/TCSC 的累计时间。
+- `block global ids`：为局部细分结果生成全局 vertex/cell id 的累计时间；多块合并依赖它。
+- `merge/dedup`：把各 block 的 core child cells 和顶点写入全局结果数组的 wall time 累计。
+- `final raw assembly`：构造最终 `Mesh` 容器的时间。
+- `total measured`：本级 `Mesh::catmullClarkSubdivide*()` 内部测得的总时间。
+
+### 多级脚本摘要
+
+多级脚本摘要中的：
+
+```text
+Timing1
+  user compute wall: 115.297 ms
+```
+
+这里的 `user compute wall` 名称有历史原因，实际解析自 C++ 输出的：
+
+```text
+subdivision level 1: 115.297 ms
+```
+
+也就是该级的 `MeshSubdivisionTiming::totalMs`，不是 Python 对该级单独掐表的 wall time。每一级的详细分解仍在 `timing_detail.txt` 的对应 `subdivision level N` 后面。
+
+## C++ 用法
 
 ```cpp
 #include "Mesh.h"
@@ -126,80 +231,86 @@ int main() {
 meshblock::Mesh subdivided = mesh.catmullClarkSubdivideCpu();
 ```
 
-如果需要自定义策略：
+自定义分块策略：
 
 ```cpp
 meshblock::ClusteringParams params;
-params.clusterCount = 0;                    // auto
-params.targetCellsPerCluster = 200000;      // 大网格分块目标大小
+params.clusterCount = 0;
+params.targetCellsPerCluster = 200000;
 params.singleBlockFastPathMaxCells = 2000000;
 
 meshblock::Mesh mesh("input/rockerarm_subdiv_2.mesh", params);
 meshblock::Mesh subdivided = mesh.catmullClarkSubdivideGpu();
 ```
 
-显式指定 `clusterCount > 0` 时会尊重该块数，不再由 `singleBlockFastPathMaxCells` 自动决定。
+多级细分：
+
+```cpp
+std::vector<meshblock::MeshSubdivisionTiming> timings;
+meshblock::Mesh result = mesh.catmullClarkSubdivideGpu(5, &timings);
+```
 
 ## 核心数据结构
 
 ### Mesh
 
-`Mesh` 是全局容器，只维护：
+`Mesh` 是全局容器，只长期维护：
 
 ```cpp
 std::vector<Vec3> verts;
 std::vector<MeshBlock::Hex> hexes;
 ```
 
-这使它适合传给前端做体网格展示、编辑和输出。`Mesh` 不长期保存 `MeshBlock`。
+`Mesh` 不长期保存 `MeshBlock`。每次细分时才按当前参数构建 raw blocks 和临时 `MeshBlock`。
 
 ### RawMeshBlock
 
-`RawMeshBlock` 是计算阶段的中间量，保存一个局部块的：
+`RawMeshBlock` 是计算阶段中间量，保存一个局部块的：
 
 - 局部点坐标。
 - 局部六面体顶点索引。
 - 局部体心。
 - 局部到全局点/体单元 id 映射。
-- `coreCellCount`，用于区分 core 和 ribbon cell。
+- `coreCellCount`，用于区分 core 和 ribbon cells。
 
 ### MeshBlock
 
-`MeshBlock` 在算法真正需要局部拓扑时构建，内部保存：
+`MeshBlock` 在算法需要局部拓扑时构建，内部保存：
 
 - TCSR top-down：`edge -> vertex`、`face -> edge`、`cell -> face`。
 - TCSC bottom-up：`vertex -> edge`、`edge -> face`、`face -> cell`。
 - 表面标记：`vertOnSurf`、`edgeOnSurf`、`faceOnSurf`。
-- `globalVertIds`、`globalCellIds`，用于多 block 合并。
+- `globalVertIds`、`globalCellIds`，用于多块细分后的全局合并。
 
 ## CUDA 使用位置
 
-启用 `PROJECTMESH_ENABLE_CUDA=ON` 后，当前 CUDA 路径包括：
+启用 `PROJECTMESH_ENABLE_CUDA=ON` 后，CUDA 路径包括：
 
 - 大网格体心计算。
-- 超过阈值的 MeshBlock TCSR/TCSC 连接关系构建。
-- MeshBlock 上的 CC 体细分点计算和 child hex 拓扑生成。
+- `MeshBlock` TCSR/TCSC 连接关系构建。
+- `MeshBlock` 上的 Catmull-Clark 点计算和 child hex 拓扑生成。
 
-未启用 CUDA 时，这些步骤全部回退到 CPU 实现。
+未启用 CUDA 时，相关 GPU API 回退到 CPU 实现。
 
 ## 运行时调参
 
 可用环境变量：
 
 - `PROJECTMESH_SINGLE_BLOCK_MAX_CELLS`：覆盖 auto 模式的单 block 阈值。
-- `PROJECTMESH_DISABLE_SINGLE_BLOCK_FAST_PATH=1`：禁用单 block fast path，用于消融实验。
-- `PROJECTMESH_SUBDIV_PIPELINE_DEPTH`：覆盖 GPU 多 block 流水线深度；默认小规模 8，大规模 4。
-- `PROJECTMESH_TRACE_CLUSTERING=1`：打印聚类阶段细分计时。
+- `PROJECTMESH_DISABLE_SINGLE_BLOCK_FAST_PATH=1`：禁用单 block fast path。
+- `PROJECTMESH_SUBDIV_PIPELINE_DEPTH`：覆盖多 block 细分流水线深度。
+- `PROJECTMESH_TRACE_CLUSTERING=1`：向 stderr 打印 clustering 阶段细分计时。
 
 ## 当前限制
 
 - 只支持六面体体单元。
-- `.mesh` reader 只解析 `Vertices`、`Hexahedra`、`End` 以及基础头字段。
-- 当前输出仍为文本 `.mesh`，超大细分结果写盘会很慢；交互应用中建议优先直接使用内存中的点 + hex。
-- 多 block 合并仍有较重的 global edge/face/cell id 映射成本，这是后续优化重点。
+- `.mesh` reader 只解析 `Vertices`、`Hexahedra`、`End` 和基础头字段。
+- 输出仍为文本 `.mesh`，超大细分结果写盘会很慢；性能测试默认不写输出网格。
+- 多块路径中 global edge/face/cell id 生成和 raw block 构建成本较高，是后续优化重点。
 
-## 推荐后续优化
+## 后续优化方向
 
-- 将多 block 的 global edge/face slot id 生成进一步并行化或 GPU 化。
-- 对超大网格增加二进制缓存，避免重复文本解析和写出。
-- 根据目标机器显存和 CPU 内存，把 `singleBlockFastPathMaxCells` 做成应用侧配置。
+- 进一步并行化或 GPU 化多块 global id 生成。
+- 降低多级细分中大网格 raw block 构建和文本读取成本。
+- 增加二进制缓存或内存复用，避免重复文本解析和大规模重组。
+- 根据目标机器显存和 CPU 内存，把自动分块阈值做成应用侧配置。

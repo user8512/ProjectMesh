@@ -116,6 +116,10 @@ def parse_mesh_sizes(output):
     return mesh_size, subdivided_size
 
 
+def single_level_user_timing_ms(timings):
+    return timings.get("total measured") or timings.get("subdivide mesh")
+
+
 def print_concise_timing(mesh_size, subdivided_size, timings, wall_timings, detail_path):
     if mesh_size:
         print("Mesh")
@@ -137,11 +141,6 @@ def print_concise_timing(mesh_size, subdivided_size, timings, wall_timings, deta
     user_compute = wall_timings.get("user compute")
     if user_compute is not None:
         print(f"  user compute wall: {user_compute:.3f} ms")
-    print("Wall Timing")
-    for key in ("script total", "configure", "build", "test executable", "subdivide entry"):
-        value = wall_timings.get(key)
-        if value is not None:
-            print(f"  {key}: {value:.3f} ms")
     print(f"[detail] {detail_path}")
 
 

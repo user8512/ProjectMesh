@@ -440,6 +440,9 @@ int main(int argc, char** argv) {
             optionValue(argc, argv, "--subdivide-output", "after_subdiv.mesh");
         const std::string subdivideDevice =
             optionValue(argc, argv, "--subdivide-device", "cpu");
+        const uint32_t subdivisionLevels = static_cast<uint32_t>(std::max<unsigned long>(
+            1,
+            std::stoul(optionValue(argc, argv, "--subdivision-levels", "1"))));
         const bool runSubdivision = writeSubdividedMesh || profileSubdivision;
 
         std::vector<meshblock::Vec3> verts;
@@ -449,14 +452,6 @@ int main(int argc, char** argv) {
         const auto readBegin = std::chrono::steady_clock::now();
         readMeshFileRaw(meshPath, verts, cells);
         const auto readEnd = std::chrono::steady_clock::now();
-
-        // 阶段 2：AABB tree 分割，并修复每个 label 的单连通性。
-        std::vector<meshblock::RawMeshBlock> rawBlocks;
-        const auto clusterBegin = std::chrono::steady_clock::now();
-        if (runSubdivision) {
-            rawBlocks = meshblock::buildClusteredRawMeshBlocks(verts, cells, params);
-        }
-        const auto clusterEnd = std::chrono::steady_clock::now();
 
         // 阶段 3：构建完整 source block 和各分块 MeshBlock 的 TCSR/TCSC。
         meshblock::MeshBlock source;
@@ -474,10 +469,6 @@ int main(int argc, char** argv) {
         printSummary(source, {});
         std::cout << "Timing\n";
         std::cout << "  read mesh:        " << elapsedMs(readBegin, readEnd) << " ms\n";
-        if (runSubdivision) {
-            std::cout << "  clustering:       " << elapsedMs(clusterBegin, clusterEnd) << " ms\n";
-        }
-
         const std::string blockOutputDir = argc > 3 ? argv[3] : "output/blocks";
         if (argc > 2) {
             clearPathIfExists(argv[2]);
@@ -499,10 +490,19 @@ int main(int argc, char** argv) {
         if (runSubdivision) {
             meshblock::Mesh mesh(std::move(verts), std::move(cells), params);
             const auto subdivBegin = std::chrono::steady_clock::now();
-            meshblock::MeshSubdivisionTiming subdivisionTiming;
-            meshblock::Mesh subdivided = subdivideDevice == "gpu"
-                ? mesh.catmullClarkSubdivideGpu(std::move(rawBlocks), &subdivisionTiming)
-                : mesh.catmullClarkSubdivideCpu(std::move(rawBlocks), &subdivisionTiming);
+            std::vector<meshblock::MeshSubdivisionTiming> subdivisionTimings;
+            meshblock::Mesh subdivided;
+            if (subdivisionLevels == 1) {
+                meshblock::MeshSubdivisionTiming subdivisionTiming;
+                subdivided = subdivideDevice == "gpu"
+                    ? mesh.catmullClarkSubdivideGpu(&subdivisionTiming)
+                    : mesh.catmullClarkSubdivideCpu(&subdivisionTiming);
+                subdivisionTimings.push_back(subdivisionTiming);
+            } else {
+                subdivided = subdivideDevice == "gpu"
+                    ? mesh.catmullClarkSubdivideGpu(subdivisionLevels, &subdivisionTimings)
+                    : mesh.catmullClarkSubdivideCpu(subdivisionLevels, &subdivisionTimings);
+            }
             const auto subdivEnd = std::chrono::steady_clock::now();
             std::cout << "  subdivided vertices: " << subdivided.positions().size() << '\n';
             std::cout << "  subdivided cells:    " << subdivided.cells().size() << '\n';
@@ -517,8 +517,19 @@ int main(int argc, char** argv) {
             } else {
                 std::cout << "  subdivided mesh output: skipped\n";
             }
+            if (subdivisionTimings.size() == 1 && subdivisionTimings.front().processedBlocks > 1) {
+                std::cout << "  clustering:       " << subdivisionTimings.front().buildBlocksMs << " ms\n";
+            }
             std::cout << "  subdivide mesh:   " << elapsedMs(subdivBegin, subdivEnd) << " ms\n";
-            printSubdivisionTiming(subdivisionTiming);
+            if (subdivisionTimings.size() == 1) {
+                printSubdivisionTiming(subdivisionTimings.front());
+            } else {
+                for (std::size_t level = 0; level < subdivisionTimings.size(); ++level) {
+                    std::cout << "  subdivision level " << (level + 1) << ": "
+                              << subdivisionTimings[level].totalMs << " ms\n";
+                    printSubdivisionTiming(subdivisionTimings[level]);
+                }
+            }
         }
         return ok ? 0 : 2;
     } catch (const std::exception& e) {

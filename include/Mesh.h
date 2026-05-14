@@ -40,6 +40,8 @@ public:
     Mesh catmullClarkSubdivideGpu() const;
     Mesh catmullClarkSubdivideCpu(MeshSubdivisionTiming* timing) const;
     Mesh catmullClarkSubdivideGpu(MeshSubdivisionTiming* timing) const;
+    Mesh catmullClarkSubdivideCpu(uint32_t levels, std::vector<MeshSubdivisionTiming>* timings = nullptr) const;
+    Mesh catmullClarkSubdivideGpu(uint32_t levels, std::vector<MeshSubdivisionTiming>* timings = nullptr) const;
     Mesh catmullClarkSubdivideCpu(std::vector<RawMeshBlock> rawBlocks,
                                   MeshSubdivisionTiming* timing) const;
     Mesh catmullClarkSubdivideGpu(std::vector<RawMeshBlock> rawBlocks,
