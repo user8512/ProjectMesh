@@ -3,18 +3,14 @@
 #include "clustering.h"
 
 #include <algorithm>
-#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <exception>
 #include <fstream>
-#include <iomanip>
 #include <iostream>
 #include <limits>
-#include <sstream>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -22,31 +18,10 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <direct.h>
 #include <windows.h>
-#else
-#include <sys/stat.h>
-#include <sys/types.h>
 #endif
 
 namespace {
-
-// 检查 MeshBlock 内部 CSR/TCSR/TCSC 数组是否自洽，作为测试入口的轻量 sanity check。
-bool validateBlock(const meshblock::MeshBlock& block) {
-    const auto stats = block.stats();
-    return
-        block.edgeVerts.size() * 2 == block.edgeVertsOffset.back() &&
-        block.faceEdges.size() == block.faceEdgesOffset.back() &&
-        block.cellFaces.size() == block.cellFacesOffset.back() &&
-        block.vertEdges.size() == block.vertEdgesOffset.back() &&
-        block.edgeFaces.size() == block.edgeFacesOffset.back() &&
-        block.faceCells.size() == block.faceCellsOffset.back() &&
-        block.faceEdges.size() == stats.numFaces * 4 &&
-        block.cellFaces.size() == stats.numCells * 6 &&
-        stats.duplicateCellVerts == 0 &&
-        stats.invalidFaceOrientation == 0 &&
-        stats.sharedFaceOrientationConflicts == 0;
-}
 
 // test.cpp 中单独实现一份 minimal .mesh reader，用于分阶段计时：
 // read mesh / clustering / build TCSR-TCSC。
@@ -309,18 +284,6 @@ bool isFlagArgument(const char* arg) {
     return arg != nullptr && arg[0] == '-';
 }
 
-void saveBlocks(const std::vector<meshblock::MeshBlock>& blocks,
-                const std::string& outputDirectory,
-                const std::string& prefix = "block") {
-    makeDirectories(outputDirectory);
-
-    for (std::size_t i = 0; i < blocks.size(); ++i) {
-        const std::string base = blockBaseName(prefix, i);
-        blocks[i].saveMeshFile(joinPath(outputDirectory, base + ".mesh"));
-        blocks[i].saveCellLabelsFile(joinPath(outputDirectory, base + "_labels.txt"));
-    }
-}
-
 void clearPathIfExists(const std::string& path) {
     if (path.empty()) {
         return;
@@ -436,6 +399,7 @@ int main(int argc, char** argv) {
         const bool profileSubdivision = hasFlag(argc, argv, "--profile-subdivide");
         const bool skipSubdivisionOutput = hasFlag(argc, argv, "--no-subdivide-output");
         const bool writeSourceMesh = hasFlag(argc, argv, "--write-source");
+        const bool writeBlocks = hasFlag(argc, argv, "--write-blocks");
         const std::string subdividedMeshPath =
             optionValue(argc, argv, "--subdivide-output", "after_subdiv.mesh");
         const std::string subdivideDevice =
@@ -473,7 +437,7 @@ int main(int argc, char** argv) {
         if (argc > 2) {
             clearPathIfExists(argv[2]);
         }
-        if (!runSubdivision) {
+        if (writeBlocks) {
             clearPathIfExists(blockOutputDir);
         }
 
@@ -487,8 +451,22 @@ int main(int argc, char** argv) {
         bool ok = true;
         std::cout << "  validation: " << (ok ? "PASS" : "FAIL") << '\n';
 
-        if (runSubdivision) {
+        if (writeBlocks || runSubdivision) {
             meshblock::Mesh mesh(std::move(verts), std::move(cells), params);
+
+            if (writeBlocks) {
+                const auto writeBlocksBegin = std::chrono::steady_clock::now();
+                mesh.saveBlocks(blockOutputDir);
+                const auto writeBlocksEnd = std::chrono::steady_clock::now();
+                std::cout << "  wrote blocks: " << blockOutputDir << '\n';
+                std::cout << "  write blocks:     "
+                          << elapsedMs(writeBlocksBegin, writeBlocksEnd) << " ms\n";
+            }
+
+            if (!runSubdivision) {
+                return ok ? 0 : 2;
+            }
+
             const auto subdivBegin = std::chrono::steady_clock::now();
             std::vector<meshblock::MeshSubdivisionTiming> subdivisionTimings;
             meshblock::Mesh subdivided;

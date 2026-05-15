@@ -212,6 +212,7 @@ python test\visualize_blocks.py cow_subdiv_4 --no-global --show-blocks
 ```powershell
 python test\run_multilevel_subdivision.py input\cow.mesh --subdivision-levels 5
 python test\run_multilevel_subdivision.py input\cow.mesh --subdivision-levels 5 --profile-memory
+python test\run_multilevel_subdivision.py input\cow.mesh --subdivision-levels 5 --write-blocks
 ```
 
 该脚本会在同一个 C++ 进程里连续调用多级细分。每一级结束后得到的新 `Mesh` 会作为下一级输入，并重新执行自动分块策略。例如 cow 初始为 3,424 cells，连续 5 级时第 5 级的输入为 14,024,704 cells，因此默认会触发约 71 个 block 的 clustering + 多块细分。
@@ -241,6 +242,7 @@ Timing
 含义和包含关系：
 
 - `read mesh`：C++ 测试程序中 minimal `.mesh` reader 读取输入文件的时间。
+- `write blocks`：仅 `--write-blocks` 时出现，是构建并写出检查用分块 `.mesh` 和标签文件的时间；它是额外输出开销，不属于细分计算。
 - `subdivide mesh`：C++ 中从进入 `Mesh::catmullClarkSubdivideCpu/Gpu()` 到返回结果 `Mesh` 的时间。
 - `clustering`：仅当单次细分实际处理多个 block 时打印；它是 `subdivide mesh` 的子阶段，来自 `MeshSubdivisionTiming::buildBlocksMs`，主要包括 `buildClusteredRawMeshBlocks()` 的 AABB 分块、ribbon/raw block 构建等。
 - `user compute wall`：Python 对整个 `meshblock_test.exe` 子进程掐表得到的 wall time，再减去可选写盘阶段。默认不写 source/subdivided mesh 时，它基本包含 `read mesh + subdivide mesh + 少量进程/输出/路径处理开销`。
@@ -252,7 +254,7 @@ user compute wall ~= read mesh + subdivide mesh + small overhead
 subdivide mesh    包含 clustering
 ```
 
-如果启用了 `--write-source` 或 `--write-subdiv`，脚本会从 `user compute wall` 中扣除 C++ 输出的 `write source mesh` / `write subdivided mesh` 时间，让这个字段更接近读取和计算本身。
+如果启用了 `--write-source`、`--write-subdiv` 或 `--write-blocks`，脚本会从 `user compute wall` 中扣除 C++ 输出的 `write source mesh` / `write subdivided mesh` / `write blocks` 时间，让这个字段更接近读取和计算本身。
 
 ### 细分明细
 
