@@ -436,6 +436,7 @@ int main(int argc, char** argv) {
         const bool profileSubdivision = hasFlag(argc, argv, "--profile-subdivide");
         const bool skipSubdivisionOutput = hasFlag(argc, argv, "--no-subdivide-output");
         const bool writeSourceMesh = hasFlag(argc, argv, "--write-source");
+        const bool writeBlocks = hasFlag(argc, argv, "--write-blocks");
         const std::string subdividedMeshPath =
             optionValue(argc, argv, "--subdivide-output", "after_subdiv.mesh");
         const std::string subdivideDevice =
@@ -473,7 +474,7 @@ int main(int argc, char** argv) {
         if (argc > 2) {
             clearPathIfExists(argv[2]);
         }
-        if (!runSubdivision) {
+        if (writeBlocks) {
             clearPathIfExists(blockOutputDir);
         }
 
@@ -487,21 +488,37 @@ int main(int argc, char** argv) {
         bool ok = true;
         std::cout << "  validation: " << (ok ? "PASS" : "FAIL") << '\n';
 
-        if (runSubdivision) {
-            meshblock::Mesh mesh(std::move(verts), std::move(cells), params);
+        if (writeBlocks || runSubdivision) {
+            meshblock::Mesh meshForCompute(std::move(verts), std::move(cells), params);
+
+            if (writeBlocks) {
+                const auto writeBlocksBegin = std::chrono::steady_clock::now();
+                meshForCompute.saveBlocks(blockOutputDir);
+                const auto writeBlocksEnd = std::chrono::steady_clock::now();
+                std::cout << "  wrote blocks: " << blockOutputDir << '\n';
+                std::cout << "  write blocks: "
+                          << elapsedMs(writeBlocksBegin, writeBlocksEnd) << " ms\n";
+            } else {
+                std::cout << "  blocks output: skipped\n";
+            }
+
+            if (!runSubdivision) {
+                return ok ? 0 : 2;
+            }
+
             const auto subdivBegin = std::chrono::steady_clock::now();
             std::vector<meshblock::MeshSubdivisionTiming> subdivisionTimings;
             meshblock::Mesh subdivided;
             if (subdivisionLevels == 1) {
                 meshblock::MeshSubdivisionTiming subdivisionTiming;
                 subdivided = subdivideDevice == "gpu"
-                    ? mesh.catmullClarkSubdivideGpu(&subdivisionTiming)
-                    : mesh.catmullClarkSubdivideCpu(&subdivisionTiming);
+                    ? meshForCompute.catmullClarkSubdivideGpu(&subdivisionTiming)
+                    : meshForCompute.catmullClarkSubdivideCpu(&subdivisionTiming);
                 subdivisionTimings.push_back(subdivisionTiming);
             } else {
                 subdivided = subdivideDevice == "gpu"
-                    ? mesh.catmullClarkSubdivideGpu(subdivisionLevels, &subdivisionTimings)
-                    : mesh.catmullClarkSubdivideCpu(subdivisionLevels, &subdivisionTimings);
+                    ? meshForCompute.catmullClarkSubdivideGpu(subdivisionLevels, &subdivisionTimings)
+                    : meshForCompute.catmullClarkSubdivideCpu(subdivisionLevels, &subdivisionTimings);
             }
             const auto subdivEnd = std::chrono::steady_clock::now();
             std::cout << "  subdivided vertices: " << subdivided.positions().size() << '\n';
