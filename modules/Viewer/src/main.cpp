@@ -28,6 +28,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -148,6 +149,11 @@ struct ClipCacheKey {
     glm::vec3 objectNormal = glm::vec3(0.0f);
 };
 
+struct WorkRange {
+    std::size_t begin = 0;
+    std::size_t end = 0;
+};
+
 const std::array<std::array<uint32_t, 4>, 6> kHexFaces = {{
     {{0, 3, 2, 1}},
     {{4, 5, 6, 7}},
@@ -181,6 +187,51 @@ glm::vec3 faceNormal(const std::array<glm::vec3, 4>& p) {
         return glm::vec3(0.0f, 0.0f, 1.0f);
     }
     return glm::normalize(n);
+}
+
+std::vector<WorkRange> makeWorkRanges(std::size_t count, std::size_t minItemsPerThread) {
+    if (count == 0) {
+        return {};
+    }
+
+    const uint32_t hardwareThreads = std::max(1u, std::thread::hardware_concurrency());
+    const std::size_t maxThreadsByWork = std::max<std::size_t>(1, (count + minItemsPerThread - 1) / minItemsPerThread);
+    const std::size_t threadCount = std::min<std::size_t>(hardwareThreads, maxThreadsByWork);
+    std::vector<WorkRange> ranges;
+    ranges.reserve(threadCount);
+
+    const std::size_t base = count / threadCount;
+    const std::size_t extra = count % threadCount;
+    std::size_t begin = 0;
+    for (std::size_t thread = 0; thread < threadCount; ++thread) {
+        const std::size_t size = base + (thread < extra ? 1 : 0);
+        ranges.push_back(WorkRange{begin, begin + size});
+        begin += size;
+    }
+    return ranges;
+}
+
+template <typename Fn>
+void parallelForRanges(const std::vector<WorkRange>& ranges, Fn&& fn) {
+    if (ranges.empty()) {
+        return;
+    }
+    if (ranges.size() == 1) {
+        fn(0, ranges[0].begin, ranges[0].end);
+        return;
+    }
+
+    std::vector<std::thread> workers;
+    workers.reserve(ranges.size() - 1);
+    for (std::size_t i = 1; i < ranges.size(); ++i) {
+        workers.emplace_back([&, i]() {
+            fn(i, ranges[i].begin, ranges[i].end);
+        });
+    }
+    fn(0, ranges[0].begin, ranges[0].end);
+    for (std::thread& worker : workers) {
+        worker.join();
+    }
 }
 
 RenderSource buildRenderSource(const std::vector<Vec3>& positions,
@@ -286,21 +337,28 @@ void rebuildRenderMesh(const RenderSource& source,
     if (clip.enabled) {
         visibleCells.assign(cells.size(), 0);
         const glm::vec3 meshCenter = 0.5f * (source.bounds.min + source.bounds.max);
-        for (uint32_t cellId = 0; cellId < cells.size(); ++cellId) {
-            const MeshBlock::Hex& cell = cells[cellId];
-            bool visible = true;
-            for (uint32_t v : cell) {
-                if (v >= source.positions.size()) {
-                    throw std::runtime_error("Cell vertex index out of range while clipping render mesh");
+        const std::vector<WorkRange> cellRanges = makeWorkRanges(cells.size(), 32768);
+        std::vector<uint32_t> visibleCellCounts(cellRanges.size(), 0);
+        parallelForRanges(cellRanges, [&](std::size_t rangeId, std::size_t begin, std::size_t end) {
+            uint32_t localVisibleCells = 0;
+            for (std::size_t cellId = begin; cellId < end; ++cellId) {
+                const MeshBlock::Hex& cell = cells[cellId];
+                bool visible = true;
+                for (uint32_t v : cell) {
+                    const float signedDistance = glm::dot(source.positions[v] - meshCenter, clip.normal) - clip.offset;
+                    if (signedDistance < 0.0f) {
+                        visible = false;
+                        break;
+                    }
                 }
-                const float signedDistance = glm::dot(source.positions[v] - meshCenter, clip.normal) - clip.offset;
-                if (signedDistance < 0.0f) {
-                    visible = false;
-                    break;
-                }
+                visibleCells[cellId] = visible ? 1 : 0;
+                localVisibleCells += visible ? 1u : 0u;
             }
-            visibleCells[cellId] = visible ? 1 : 0;
-            render.visibleCells += visible ? 1u : 0u;
+            visibleCellCounts[rangeId] = localVisibleCells;
+        });
+
+        for (uint32_t count : visibleCellCounts) {
+            render.visibleCells += count;
         }
     } else {
         visibleCells.clear();
@@ -323,10 +381,24 @@ void rebuildRenderMesh(const RenderSource& source,
         return visibleIncidentCount;
     };
 
-    uint32_t visibleFaceCount = 0;
-    for (const SourceFace& face : source.faces) {
-        visibleFaceCount += visibleIncidentCountForFace(face) == 1 ? 1u : 0u;
+    const std::vector<WorkRange> faceRanges = makeWorkRanges(source.faces.size(), 32768);
+    std::vector<uint32_t> visibleFaceCounts(faceRanges.size(), 0);
+    parallelForRanges(faceRanges, [&](std::size_t rangeId, std::size_t begin, std::size_t end) {
+        uint32_t localVisibleFaces = 0;
+        for (std::size_t faceId = begin; faceId < end; ++faceId) {
+            localVisibleFaces += visibleIncidentCountForFace(source.faces[faceId]) == 1 ? 1u : 0u;
+        }
+        visibleFaceCounts[rangeId] = localVisibleFaces;
+    });
+
+    uint64_t visibleFaceCount64 = 0;
+    for (uint32_t count : visibleFaceCounts) {
+        visibleFaceCount64 += count;
     }
+    if (visibleFaceCount64 > std::numeric_limits<uint32_t>::max() / 8) {
+        throw std::runtime_error("Visible render mesh exceeds 32-bit index limits");
+    }
+    const uint32_t visibleFaceCount = static_cast<uint32_t>(visibleFaceCount64);
     render.boundaryFaces = visibleFaceCount;
 
     const std::size_t vertexCount = static_cast<std::size_t>(visibleFaceCount) * 4;
@@ -341,34 +413,57 @@ void rebuildRenderMesh(const RenderSource& source,
     if (render.lineIndices.capacity() < lineIndexCount) {
         render.lineIndices.reserve(lineIndexCount);
     }
+    render.vertices.resize(vertexCount);
+    render.triangleIndices.resize(triangleIndexCount);
+    render.lineIndices.resize(lineIndexCount);
 
-    for (const SourceFace& face : source.faces) {
-        if (visibleIncidentCountForFace(face) != 1) {
-            continue;
-        }
-
-        std::array<glm::vec3, 4> p{};
-        for (uint32_t i = 0; i < 4; ++i) {
-            p[i] = source.positions[face.verts[i]];
-        }
-
-        const glm::vec3 n = faceNormal(p);
-        const uint32_t base = static_cast<uint32_t>(render.vertices.size());
-        for (uint32_t i = 0; i < 4; ++i) {
-            render.vertices.push_back(RenderVertex{p[i], n});
-        }
-
-        render.triangleIndices.insert(render.triangleIndices.end(), {
-            base + 0, base + 1, base + 2,
-            base + 0, base + 2, base + 3,
-        });
-        render.lineIndices.insert(render.lineIndices.end(), {
-            base + 0, base + 1,
-            base + 1, base + 2,
-            base + 2, base + 3,
-            base + 3, base + 0,
-        });
+    std::vector<uint32_t> faceWriteOffsets(faceRanges.size(), 0);
+    uint32_t faceWriteOffset = 0;
+    for (std::size_t i = 0; i < faceRanges.size(); ++i) {
+        faceWriteOffsets[i] = faceWriteOffset;
+        faceWriteOffset += visibleFaceCounts[i];
     }
+
+    parallelForRanges(faceRanges, [&](std::size_t rangeId, std::size_t begin, std::size_t end) {
+        uint32_t outputFace = faceWriteOffsets[rangeId];
+        for (std::size_t faceId = begin; faceId < end; ++faceId) {
+            const SourceFace& face = source.faces[faceId];
+            if (visibleIncidentCountForFace(face) != 1) {
+                continue;
+            }
+
+            std::array<glm::vec3, 4> p{};
+            for (uint32_t i = 0; i < 4; ++i) {
+                p[i] = source.positions[face.verts[i]];
+            }
+
+            const glm::vec3 n = faceNormal(p);
+            const uint32_t base = outputFace * 4;
+            for (uint32_t i = 0; i < 4; ++i) {
+                render.vertices[base + i] = RenderVertex{p[i], n};
+            }
+
+            const uint32_t triangleBase = outputFace * 6;
+            render.triangleIndices[triangleBase + 0] = base + 0;
+            render.triangleIndices[triangleBase + 1] = base + 1;
+            render.triangleIndices[triangleBase + 2] = base + 2;
+            render.triangleIndices[triangleBase + 3] = base + 0;
+            render.triangleIndices[triangleBase + 4] = base + 2;
+            render.triangleIndices[triangleBase + 5] = base + 3;
+
+            const uint32_t lineBase = outputFace * 8;
+            render.lineIndices[lineBase + 0] = base + 0;
+            render.lineIndices[lineBase + 1] = base + 1;
+            render.lineIndices[lineBase + 2] = base + 1;
+            render.lineIndices[lineBase + 3] = base + 2;
+            render.lineIndices[lineBase + 4] = base + 2;
+            render.lineIndices[lineBase + 5] = base + 3;
+            render.lineIndices[lineBase + 6] = base + 3;
+            render.lineIndices[lineBase + 7] = base + 0;
+
+            ++outputFace;
+        }
+    });
 }
 
 GLuint compileShader(GLenum type, const char* source) {
