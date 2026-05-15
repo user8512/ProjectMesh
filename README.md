@@ -26,23 +26,26 @@ ProjectMesh 是一个面向六面体体网格的 C++/CUDA 原型项目。当前�
 ## 目录结构
 
 ```text
-include/
-  configure.h                    # 默认参数
-  Mesh.h                         # 全局 Mesh 容器，主表示为点 + hex
-  MeshBlock.h                    # 局部块、TCSR/TCSC 拓扑和 .mesh 输出
-  MeshBlockSubdivision.h         # CPU/GPU CC 体细分接口
-  clustering.h                   # AABB 聚类和 RawMeshBlock 接口
-  *Cuda.cuh                      # CUDA 声明
-
-src/
-  Mesh.cpp                       # 顶层读写、自动策略、多块细分和合并
-  MeshBlock.cpp                  # MeshBlock/TCSR/TCSC 构建
-  MeshBlockSubdivision.cpp       # CPU CC 体细分和 GPU fallback 包装
-  clustering.cpp                 # AABB 分块、ribbon 构建、RawMeshBlock 构建
-  *Cuda.cu                       # CUDA 加速实现
-
-viewer/
-  main.cpp                       # OpenGL/ImGui 体网格查看器
+modules/
+  Core/include/
+    configure.h                  # 默认参数
+    Mesh.h                       # 全局 Mesh 容器，主表示为点 + hex
+    MeshBlock.h                  # 局部块、TCSR/TCSC 拓扑和 .mesh 输出
+  Core/src/
+    Mesh.cpp                     # 顶层读写、自动策略、多块细分和合并
+    MeshBlock.cpp                # MeshBlock/TCSR/TCSC 构建
+  Clustering/include/
+    clustering.h                 # AABB 聚类和 RawMeshBlock 接口
+  Clustering/src/
+    clustering.cpp               # AABB 分块、ribbon 构建、RawMeshBlock 构建
+  CCSubdiv/include/
+    MeshBlockSubdivision.h       # CPU/GPU CC 体细分接口
+    *Cuda.cuh                    # CUDA 声明
+  CCSubdiv/src/
+    MeshBlockSubdivision.cpp     # CPU CC 体细分和 GPU fallback 包装
+    *Cuda.cu                     # CUDA 加速实现
+  Viewer/src/
+    main.cpp                     # OpenGL/ImGui 体网格查看器
 
 test.cpp                         # 命令行测试程序
 test/run_full_pipeline.py        # 单次细分测试脚本

@@ -132,7 +132,7 @@ std::vector<std::vector<uint32_t>> buildVertexCells(
 }
 
 // 测试代码中的 labels -> MeshBlock 转换。
-// 这里与 src/clustering.cpp 中的 buildClusteredMeshBlocks() 保持相同规则，
+// 这里与 modules/Clustering/src/clustering.cpp 中的 buildClusteredMeshBlocks() 保持相同规则，
 // 但放在 test.cpp 中是为了把分割和 TCSR/TCSC 构建分开计时。
 std::vector<meshblock::MeshBlock> buildBlocksFromLabels(
     const std::vector<meshblock::Vec3>& verts,
