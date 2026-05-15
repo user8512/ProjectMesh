@@ -26,20 +26,26 @@ ProjectMesh 是一个面向六面体体网格的 C++/CUDA 原型项目。当前�
 ## 目录结构
 
 ```text
-include/
-  configure.h                    # 默认参数
-  Mesh.h                         # 全局 Mesh 容器，主表示为点 + hex
-  MeshBlock.h                    # 局部块、TCSR/TCSC 拓扑和 .mesh 输出
-  MeshBlockSubdivision.h         # CPU/GPU CC 体细分接口
-  clustering.h                   # AABB 聚类和 RawMeshBlock 接口
-  *Cuda.cuh                      # CUDA 声明
-
-src/
-  Mesh.cpp                       # 顶层读写、自动策略、多块细分和合并
-  MeshBlock.cpp                  # MeshBlock/TCSR/TCSC 构建
-  MeshBlockSubdivision.cpp       # CPU CC 体细分和 GPU fallback 包装
-  clustering.cpp                 # AABB 分块、ribbon 构建、RawMeshBlock 构建
-  *Cuda.cu                       # CUDA 加速实现
+modules/
+  Core/include/
+    configure.h                  # 默认参数
+    Mesh.h                       # 全局 Mesh 容器，主表示为点 + hex
+    MeshBlock.h                  # 局部块、TCSR/TCSC 拓扑和 .mesh 输出
+  Core/src/
+    Mesh.cpp                     # 顶层读写、自动策略、多块细分和合并
+    MeshBlock.cpp                # MeshBlock/TCSR/TCSC 构建
+  Clustering/include/
+    clustering.h                 # AABB 聚类和 RawMeshBlock 接口
+  Clustering/src/
+    clustering.cpp               # AABB 分块、ribbon 构建、RawMeshBlock 构建
+  CCSubdiv/include/
+    MeshBlockSubdivision.h       # CPU/GPU CC 体细分接口
+    *Cuda.cuh                    # CUDA 声明
+  CCSubdiv/src/
+    MeshBlockSubdivision.cpp     # CPU CC 体细分和 GPU fallback 包装
+    *Cuda.cu                     # CUDA 加速实现
+  Viewer/src/
+    main.cpp                     # OpenGL/ImGui 体网格查看器
 
 test.cpp                         # 命令行测试程序
 test/run_full_pipeline.py        # 单次细分测试脚本
@@ -48,6 +54,16 @@ input/                           # 示例网格
 output/                          # 测试输出
 ```
 
+## 外部依赖
+
+`external/` 中的第三方库按无版本号目录保存，当前对应版本如下：
+
+- `external/eigen`：Eigen 5.0.0。
+- `external/glfw`：GLFW 3.4。
+- `external/glad`：GLAD 1，OpenGL 4.5 Core Profile loader。
+- `external/imgui`：Dear ImGui v1.91.9b。
+- `external/glm`：GLM 1.0。
+
 ## 构建
 
 CPU 版本：
@@ -55,6 +71,12 @@ CPU 版本：
 ```powershell
 cmake -S . -B build_cpu -DPROJECTMESH_ENABLE_CUDA=OFF
 cmake --build build_cpu --config Release
+```
+
+默认会构建 OpenGL viewer；如只需要命令行测试程序，可以关闭：
+
+```powershell
+cmake -S . -B build_cpu -DPROJECTMESH_ENABLE_CUDA=OFF -DPROJECTMESH_BUILD_VIEWER=OFF
 ```
 
 CUDA 版本：
@@ -72,6 +94,32 @@ cmake -S . -B build_cuda -G "Visual Studio 16 2019" -A x64 -T cuda="D:\CUDA" `
   -DCUDAToolkit_ROOT="D:\CUDA" `
   -DCMAKE_CUDA_ARCHITECTURES=86
 ```
+
+## OpenGL Viewer
+
+`meshblock_viewer` 是第一阶段 GPU 展示入口：读取全局 `verts + hexes`，在 CPU 侧提取只属于一个 hex 的边界四边形面，生成 triangle/line render buffers，然后上传到 OpenGL 绘制。
+
+运行示例：
+
+```powershell
+python test\run_viewer.py cow.mesh
+```
+
+命令行 smoke test 不创建窗口，只验证 mesh 读取和边界面提取：
+
+```powershell
+python test\run_viewer.py cow.mesh --extract-only
+```
+
+当前 viewer 支持：
+
+- 外表面 shaded rendering。
+- 边界线框 overlay。
+- 鼠标左键旋转网格，中键平移视图，右键缩放，滚轮缩放。
+- ImGui 面板显示顶点数、hex 数、可见 cell/face 数，并可切换 surface/wireframe、调整线宽和颜色。
+- 视角剖面：`View clip` 根据当前视角方向启用裁剪，`Clip position` 沿视线方向推进平面，只保留完全在平面前方的 hex，并显示被裁开的内部暴露面。
+
+当前 viewer 的剖面仍是 CPU 侧重建 render buffer。后续如果边界提取、动态过滤或剖切成为瓶颈，再把 cell visibility 和 face emission 迁移到 CUDA/OpenGL interop 或 compute shader。
 
 ## 测试脚本
 
