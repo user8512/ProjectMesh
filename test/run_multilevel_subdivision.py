@@ -61,9 +61,6 @@ def print_multilevel_summary(
     value = timings.get("read mesh")
     if value is not None:
         print(f"  read mesh: {value} ms")
-    value = timings.get("write blocks")
-    if value is not None:
-        print(f"  write blocks: {value} ms")
     value = timings.get("subdivide mesh")
     if value is not None:
         print(f"  subdivide mesh: {value} ms")
@@ -94,7 +91,6 @@ def main():
     parser.add_argument("--device", choices=["cpu", "gpu"], default="gpu")
     parser.add_argument("--write-subdiv", action="store_true", help="Write final after_subdiv.mesh.")
     parser.add_argument("--write-source", action="store_true", help="Write source.mesh.")
-    parser.add_argument("--write-blocks", action="store_true", help="Write clustered input blocks under output/blocks.")
     parser.add_argument("--build-dir", default=None)
     parser.add_argument("--output-root", default=None)
     parser.add_argument("--config", default="Release")
@@ -134,10 +130,7 @@ def main():
 
     output_root.mkdir(parents=True, exist_ok=True)
     if not args.keep_output:
-        paths = [output_mesh, subdiv_mesh, log_path, detail_path, build_log_path, summary_path]
-        if args.write_blocks:
-            paths.append(blocks_dir)
-        for path in paths:
+        for path in (output_mesh, blocks_dir, subdiv_mesh, log_path, detail_path, build_log_path, summary_path):
             clean_path(path)
 
     if not args.skip_build:
@@ -185,8 +178,6 @@ def main():
     ]
     if args.write_source:
         cmd += ["--write-source"]
-    if args.write_blocks:
-        cmd += ["--write-blocks"]
     if args.write_subdiv:
         cmd += ["--subdivide"]
         cmd.remove("--no-subdivide-output")
@@ -245,7 +236,6 @@ def main():
         "single_block_max_cells": args.single_block_max_cells,
         "subdivision_levels": args.subdivision_levels,
         "output_mesh": str(output_mesh) if args.write_source else None,
-        "blocks_dir": str(blocks_dir) if args.write_blocks else None,
         "subdivided_mesh": str(subdiv_mesh) if args.write_subdiv else None,
         "mesh_size": mesh_size,
         "subdivided_mesh_size": subdivided_size,

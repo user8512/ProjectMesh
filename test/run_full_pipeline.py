@@ -347,9 +347,6 @@ def user_compute_wall_ms(executable_wall_ms, timings):
         value = timings.get(key)
         if value is not None:
             excluded += value
-    value = timings.get("write blocks")
-    if value is not None:
-        excluded += value
     # The C++ executable now skips source mesh output by default. If optional
     # output is enabled, subtract only the measured output phases.
     return max(0.0, executable_wall_ms - excluded)
@@ -410,7 +407,7 @@ def print_concise_timing(mesh_size, subdivided_size, timings, wall_timings, deta
         if "cells" in subdivided_size:
             print(f"  cells: {subdivided_size['cells']}")
     print("Timing")
-    for key in ("read mesh", "write blocks", "clustering", "subdivide mesh"):
+    for key in ("read mesh", "clustering", "subdivide mesh"):
         value = timings.get(key)
         if value is not None:
             print(f"  {key}: {value} ms")
@@ -484,11 +481,6 @@ def main():
         help="Write source.mesh. Disabled by default because it is output overhead, not compute time.",
     )
     parser.add_argument(
-        "--write-blocks",
-        action="store_true",
-        help="Write clustered blocks as .mesh files under output/<input_stem>/blocks.",
-    )
-    parser.add_argument(
         "--profile-subdiv",
         action="store_true",
         help="Compatibility flag. CC subdivision profiling is enabled by default.",
@@ -544,8 +536,7 @@ def main():
     output_root.mkdir(parents=True, exist_ok=True)
     if not args.keep_output:
         clean_path(output_mesh)
-        if args.write_blocks:
-            clean_path(blocks_dir)
+        clean_path(blocks_dir)
         clean_path(subdiv_mesh)
         clean_path(log_path)
         clean_path(detail_path)
@@ -589,8 +580,6 @@ def main():
     ]
     if args.write_source:
         cmd += ["--write-source"]
-    if args.write_blocks:
-        cmd += ["--write-blocks"]
     run_subdivision = not args.no_profile_subdiv
     if args.write_subdiv or run_subdivision:
         if run_subdivision:
@@ -650,7 +639,7 @@ def main():
         "target_cells_per_block": args.target_cells_per_block,
         "single_block_max_cells": args.single_block_max_cells,
         "output_mesh": str(output_mesh) if args.write_source else None,
-        "blocks_dir": str(blocks_dir) if args.write_blocks else None,
+        "blocks_dir": str(blocks_dir),
         "subdivided_mesh": str(subdiv_mesh) if args.write_subdiv and not args.no_subdiv_output else None,
         "mesh_size": mesh_size,
         "subdivided_mesh_size": subdivided_size,

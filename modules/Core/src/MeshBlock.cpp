@@ -70,6 +70,20 @@ struct FaceRecord {
     std::array<uint32_t, 4> orientedVerts{};
 };
 
+struct FaceOccurrence {
+    FaceKey key;
+    std::array<uint32_t, 4> orientedVerts{};
+    uint32_t cell = 0;
+    uint32_t localFace = 0;
+};
+
+struct FaceEdgeRef {
+    EdgeKey key;
+    uint32_t face = 0;
+    uint32_t localEdge = 0;
+    bool positive = true;
+};
+
 #ifdef PROJECTMESH_ENABLE_CUDA
 constexpr std::size_t CUDA_CENTROID_MIN_CELLS = 1000000;
 constexpr std::size_t CUDA_CONNECTIVITY_MIN_CELLS = 1;
@@ -547,6 +561,216 @@ void MeshBlock::buildConnectivityCpuHash() {
     }
 
     finalizeTcsrTcsc(*this);
+}
+
+void MeshBlock::buildConnectivityCpuSortBased() {
+    std::vector<FaceOccurrence> faceOccurrences;
+    faceOccurrences.reserve(cellVerts.size() * 6);
+    cellFaces.assign(cellVerts.size() * 6, 0);
+
+    for (uint32_t c = 0; c < cellVerts.size(); ++c) {
+        const Hex& hex = cellVerts[c];
+        if (hasDuplicateVerts(hex)) {
+            ++duplicateCellVerts;
+        }
+
+        for (uint32_t lf = 0; lf < 6; ++lf) {
+            std::array<uint32_t, 4> currentFace = {
+                hex[HEX_FACES[lf][0]],
+                hex[HEX_FACES[lf][1]],
+                hex[HEX_FACES[lf][2]],
+                hex[HEX_FACES[lf][3]]
+            };
+
+            for (uint32_t v : currentFace) {
+                if (v >= vertsPos.size()) {
+                    throw std::runtime_error("Hexahedra vertex index out of range");
+                }
+            }
+
+            faceOccurrences.push_back(FaceOccurrence{makeFaceKey(currentFace), currentFace, c, lf});
+        }
+    }
+
+    auto faceKeyLess = [](const FaceKey& a, const FaceKey& b) {
+        return a.v < b.v;
+    };
+    std::sort(faceOccurrences.begin(), faceOccurrences.end(), [&](const FaceOccurrence& a, const FaceOccurrence& b) {
+        if (faceKeyLess(a.key, b.key)) return true;
+        if (faceKeyLess(b.key, a.key)) return false;
+        if (a.cell != b.cell) return a.cell < b.cell;
+        return a.localFace < b.localFace;
+    });
+
+    std::vector<std::array<uint32_t, 4>> canonicalFaces;
+    canonicalFaces.reserve(faceOccurrences.size());
+
+    for (std::size_t begin = 0; begin < faceOccurrences.size();) {
+        std::size_t end = begin + 1;
+        while (end < faceOccurrences.size() &&
+               faceOccurrences[end].key == faceOccurrences[begin].key) {
+            ++end;
+        }
+
+        const uint32_t faceId = static_cast<uint32_t>(canonicalFaces.size());
+        const std::array<uint32_t, 4> canonical = faceOccurrences[begin].orientedVerts;
+        canonicalFaces.push_back(canonical);
+
+        for (std::size_t i = begin; i < end; ++i) {
+            const std::array<uint32_t, 4>& currentFace = faceOccurrences[i].orientedVerts;
+            bool positive = true;
+            if (i == begin) {
+                positive = true;
+            } else if (sameOrientedQuad(currentFace, canonical)) {
+                positive = true;
+                ++sharedFaceOrientationConflicts;
+            } else if (reversedOrientedQuad(currentFace, canonical)) {
+                positive = false;
+            } else {
+                positive = true;
+                ++invalidFaceOrientation;
+            }
+
+            const uint32_t cellFacePos = faceOccurrences[i].cell * 6 + faceOccurrences[i].localFace;
+            cellFaces[cellFacePos] = encode(faceId, positive);
+        }
+
+        begin = end;
+    }
+
+    faceEdgesOffset.reserve(canonicalFaces.size() + 1);
+    faceEdgesOffset.push_back(0);
+    for (std::size_t f = 0; f < canonicalFaces.size(); ++f) {
+        faceEdgesOffset.push_back(static_cast<uint32_t>((f + 1) * 4));
+    }
+    faceEdges.assign(canonicalFaces.size() * 4, 0);
+
+    cellFacesOffset.reserve(cellVerts.size() + 1);
+    cellFacesOffset.push_back(0);
+    for (std::size_t c = 0; c < cellVerts.size(); ++c) {
+        cellFacesOffset.push_back(static_cast<uint32_t>((c + 1) * 6));
+    }
+
+    std::vector<FaceEdgeRef> faceEdgeRefs;
+    faceEdgeRefs.reserve(canonicalFaces.size() * 4);
+    for (uint32_t f = 0; f < canonicalFaces.size(); ++f) {
+        const auto& face = canonicalFaces[f];
+        for (uint32_t le = 0; le < 4; ++le) {
+            const uint32_t a = face[le];
+            const uint32_t b = face[(le + 1) % 4];
+            const EdgeKey key = makeEdgeKey(a, b);
+            const bool positive = key.v0 == a && key.v1 == b;
+            faceEdgeRefs.push_back(FaceEdgeRef{key, f, le, positive});
+        }
+    }
+
+    auto edgeKeyLess = [](const EdgeKey& a, const EdgeKey& b) {
+        return a.v0 != b.v0 ? a.v0 < b.v0 : a.v1 < b.v1;
+    };
+    std::sort(faceEdgeRefs.begin(), faceEdgeRefs.end(), [&](const FaceEdgeRef& a, const FaceEdgeRef& b) {
+        if (edgeKeyLess(a.key, b.key)) return true;
+        if (edgeKeyLess(b.key, a.key)) return false;
+        if (a.face != b.face) return a.face < b.face;
+        return a.localEdge < b.localEdge;
+    });
+
+    for (std::size_t begin = 0; begin < faceEdgeRefs.size();) {
+        std::size_t end = begin + 1;
+        while (end < faceEdgeRefs.size() &&
+               faceEdgeRefs[end].key == faceEdgeRefs[begin].key) {
+            ++end;
+        }
+
+        const uint32_t edgeId = static_cast<uint32_t>(edgeVerts.size());
+        edgeVerts.push_back({faceEdgeRefs[begin].key.v0, faceEdgeRefs[begin].key.v1});
+
+        for (std::size_t i = begin; i < end; ++i) {
+            const FaceEdgeRef& ref = faceEdgeRefs[i];
+            faceEdges[ref.face * 4 + ref.localEdge] = encode(edgeId, ref.positive);
+        }
+
+        begin = end;
+    }
+
+    edgeVertsOffset.reserve(edgeVerts.size() + 1);
+    edgeVertsOffset.push_back(0);
+    for (std::size_t e = 0; e < edgeVerts.size(); ++e) {
+        edgeVertsOffset.push_back(static_cast<uint32_t>((e + 1) * 2));
+    }
+
+    fillNumsFromOffsets(edgeVertsOffset, edgeNums);
+    fillNumsFromOffsets(faceEdgesOffset, faceEdgesNums);
+    fillNumsFromOffsets(cellFacesOffset, cellFacesNums);
+
+    // 通过转置 top-down 关系得到 bottom-up TCSC。
+    TCSRStorage edgeFaceStorage = transposeTCSR(TCSRView{
+        static_cast<uint32_t>(faceEdgesOffset.size() - 1),
+        static_cast<uint32_t>(edgeVerts.size()),
+        &faceEdgesOffset,
+        &faceEdges
+    });
+    edgeFacesOffset = std::move(edgeFaceStorage.offsets);
+    edgeFaces = std::move(edgeFaceStorage.indices);
+
+    TCSRStorage faceCellStorage = transposeTCSR(TCSRView{
+        static_cast<uint32_t>(cellFacesOffset.size() - 1),
+        static_cast<uint32_t>(faceEdgesOffset.size() - 1),
+        &cellFacesOffset,
+        &cellFaces
+    });
+    faceCellsOffset = std::move(faceCellStorage.offsets);
+    faceCells = std::move(faceCellStorage.indices);
+
+    // vertEdges 不能由前面的矩阵直接转置得到，这里按 edgeVerts 手动建立。
+    vertEdgesOffset.assign(vertsPos.size() + 1, 0);
+    for (uint32_t e = 0; e < edgeVerts.size(); ++e) {
+        ++vertEdgesOffset[std::size_t(edgeVerts[e][0]) + 1];
+        ++vertEdgesOffset[std::size_t(edgeVerts[e][1]) + 1];
+    }
+    for (std::size_t i = 1; i < vertEdgesOffset.size(); ++i) {
+        vertEdgesOffset[i] += vertEdgesOffset[i - 1];
+    }
+    vertEdges.resize(edgeVerts.size() * 2);
+    std::vector<uint32_t> cursor = vertEdgesOffset;
+    for (uint32_t e = 0; e < edgeVerts.size(); ++e) {
+        const uint32_t v0 = edgeVerts[e][0];
+        const uint32_t v1 = edgeVerts[e][1];
+        vertEdges[cursor[v0]++] = encode(e, true);
+        vertEdges[cursor[v1]++] = encode(e, false);
+    }
+
+    fillNumsFromOffsets(vertEdgesOffset, vertEdgesNums);
+    fillNumsFromOffsets(edgeFacesOffset, edgeFacesNums);
+    fillNumsFromOffsets(faceCellsOffset, faceCellsNums);
+
+    // 边界标记：只有一个 incident cell 的 face 是表面 face。
+    faceOnSurf.assign(faceEdgesOffset.size() - 1, false);
+    for (uint32_t f = 0; f < faceOnSurf.size(); ++f) {
+        const uint32_t incidentCells = faceCellsOffset[f + 1] - faceCellsOffset[f];
+        faceOnSurf[f] = incidentCells == 1;
+    }
+
+    edgeOnSurf.assign(edgeVerts.size(), false);
+    for (uint32_t e = 0; e < edgeOnSurf.size(); ++e) {
+        for (uint32_t p = edgeFacesOffset[e]; p < edgeFacesOffset[e + 1]; ++p) {
+            const uint32_t f = decodeIndex(edgeFaces[p]);
+            if (faceOnSurf[f]) {
+                edgeOnSurf[e] = true;
+                break;
+            }
+        }
+    }
+
+    vertOnSurf.assign(vertsPos.size(), false);
+    for (uint32_t v = 0; v < vertOnSurf.size(); ++v) {
+        for (uint32_t p = vertEdgesOffset[v]; p < vertEdgesOffset[v + 1]; ++p) {
+            const uint32_t e = decodeIndex(vertEdges[p]);
+            if (edgeOnSurf[e]) {
+                vertOnSurf[v] = true;
+                break;
+            }
+        }
+    }
 }
 
 MeshBlockStats MeshBlock::stats() const {
