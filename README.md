@@ -113,9 +113,10 @@ python test\run_viewer.py cow.mesh --extract-only
 - 外表面 shaded rendering。
 - 边界线框 overlay。
 - 鼠标左键旋转网格，中键平移视图，右键缩放，滚轮缩放。
-- ImGui 面板显示顶点数、hex 数、边界面数，并可切换 surface/wireframe、调整线宽和颜色。
+- ImGui 面板显示顶点数、hex 数、可见 cell/face 数，并可切换 surface/wireframe、调整线宽和颜色。
+- 视角剖面：`View clip` 根据当前视角方向启用裁剪，`Clip position` 沿视线方向推进平面，只保留完全在平面前方的 hex，并显示被裁开的内部暴露面。
 
-当前 viewer 还没有做 cut surface、质量标量着色、cell picking 或 CUDA/OpenGL interop。后续如果边界提取、动态过滤或剖切成为瓶颈，再把 render buffer 生成迁移到 CUDA/compute shader。
+当前 viewer 的剖面仍是 CPU 侧重建 render buffer。后续如果边界提取、动态过滤或剖切成为瓶颈，再把 cell visibility 和 face emission 迁移到 CUDA/OpenGL interop 或 compute shader。
 
 ## 测试脚本
 

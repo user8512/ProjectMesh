@@ -51,6 +51,7 @@ struct RenderMesh {
     std::vector<uint32_t> triangleIndices;
     std::vector<uint32_t> lineIndices;
     uint32_t boundaryFaces = 0;
+    uint32_t visibleCells = 0;
     Bounds bounds;
 };
 
@@ -76,6 +77,12 @@ struct FaceKeyHash {
 struct FaceOccurrence {
     std::array<uint32_t, 4> verts{};
     uint32_t count = 0;
+};
+
+struct ClipPlane {
+    bool enabled = false;
+    glm::vec3 normal = glm::vec3(0.0f, 0.0f, 1.0f);
+    float offset = 0.0f;
 };
 
 struct GpuMesh {
@@ -108,6 +115,8 @@ struct ViewerState {
     bool showSurface = true;
     bool showWireframe = true;
     bool showStats = true;
+    bool enableClip = false;
+    float clipPosition = -1.1f;
     float lineWidth = 1.0f;
     glm::vec3 surfaceColor = glm::vec3(0.70f, 0.76f, 0.82f);
     glm::vec3 wireColor = glm::vec3(0.05f, 0.07f, 0.09f);
@@ -148,8 +157,9 @@ glm::vec3 faceNormal(const std::array<glm::vec3, 4>& p) {
     return glm::normalize(n);
 }
 
-RenderMesh buildBoundaryRenderMesh(const std::vector<Vec3>& positions,
-                                   const std::vector<MeshBlock::Hex>& cells) {
+RenderMesh buildRenderMesh(const std::vector<Vec3>& positions,
+                           const std::vector<MeshBlock::Hex>& cells,
+                           const ClipPlane& clip) {
     RenderMesh render;
     if (positions.empty() || cells.empty()) {
         return render;
@@ -160,11 +170,36 @@ RenderMesh buildBoundaryRenderMesh(const std::vector<Vec3>& positions,
         render.bounds.min = glm::min(render.bounds.min, gp);
         render.bounds.max = glm::max(render.bounds.max, gp);
     }
+    const glm::vec3 meshCenter = 0.5f * (render.bounds.min + render.bounds.max);
+
+    std::vector<uint8_t> visibleCells(cells.size(), 1);
+    if (clip.enabled) {
+        for (uint32_t cellId = 0; cellId < cells.size(); ++cellId) {
+            const MeshBlock::Hex& cell = cells[cellId];
+            bool visible = true;
+            for (uint32_t v : cell) {
+                if (v >= positions.size()) {
+                    throw std::runtime_error("Cell vertex index out of range while clipping render mesh");
+                }
+                const float signedDistance = glm::dot(toGlm(positions[v]) - meshCenter, clip.normal) - clip.offset;
+                if (signedDistance < 0.0f) {
+                    visible = false;
+                    break;
+                }
+            }
+            visibleCells[cellId] = visible ? 1 : 0;
+        }
+    }
 
     std::unordered_map<FaceKey, FaceOccurrence, FaceKeyHash> faces;
     faces.reserve(cells.size() * kHexFaces.size());
 
-    for (const MeshBlock::Hex& cell : cells) {
+    for (uint32_t cellId = 0; cellId < cells.size(); ++cellId) {
+        if (!visibleCells[cellId]) {
+            continue;
+        }
+        ++render.visibleCells;
+        const MeshBlock::Hex& cell = cells[cellId];
         for (const auto& face : kHexFaces) {
             std::array<uint32_t, 4> faceVerts{};
             for (uint32_t i = 0; i < 4; ++i) {
@@ -298,6 +333,23 @@ GpuMesh uploadRenderMesh(const RenderMesh& render) {
     return gpu;
 }
 
+void updateGpuMesh(GpuMesh& gpu, const RenderMesh& render) {
+    gpu.triangleIndexCount = static_cast<GLsizei>(render.triangleIndices.size());
+    gpu.lineIndexCount = static_cast<GLsizei>(render.lineIndices.size());
+    glNamedBufferData(gpu.vbo,
+                      static_cast<GLsizeiptr>(render.vertices.size() * sizeof(RenderVertex)),
+                      render.vertices.empty() ? nullptr : render.vertices.data(),
+                      GL_DYNAMIC_DRAW);
+    glNamedBufferData(gpu.triangleEbo,
+                      static_cast<GLsizeiptr>(render.triangleIndices.size() * sizeof(uint32_t)),
+                      render.triangleIndices.empty() ? nullptr : render.triangleIndices.data(),
+                      GL_DYNAMIC_DRAW);
+    glNamedBufferData(gpu.lineEbo,
+                      static_cast<GLsizeiptr>(render.lineIndices.size() * sizeof(uint32_t)),
+                      render.lineIndices.empty() ? nullptr : render.lineIndices.data(),
+                      GL_DYNAMIC_DRAW);
+}
+
 void destroyGpuMesh(GpuMesh& gpu) {
     glDeleteBuffers(1, &gpu.lineEbo);
     glDeleteBuffers(1, &gpu.triangleEbo);
@@ -314,6 +366,20 @@ void resetCameraToBounds(ViewerState& state, const Bounds& bounds) {
     state.camera.yaw = 0.75f;
     state.camera.pitch = 0.45f;
     state.modelRotation = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+}
+
+float boundsRadius(const Bounds& bounds) {
+    return std::max(0.001f, 0.5f * glm::length(bounds.max - bounds.min));
+}
+
+ClipPlane makeViewClipPlane(const ViewerState& state, const Bounds& bounds) {
+    const glm::vec3 cameraForward = glm::normalize(state.camera.target - state.camera.position());
+    const glm::vec3 objectNormal = glm::normalize(glm::inverse(state.modelRotation) * cameraForward);
+    return ClipPlane{
+        state.enableClip,
+        objectNormal,
+        state.clipPosition * boundsRadius(bounds),
+    };
 }
 
 void updateCameraFromInput(GLFWwindow* window, ViewerState& state, float viewportWidth, float viewportHeight) {
@@ -454,7 +520,7 @@ int main(int argc, char** argv) {
 
     try {
         meshblock::Mesh mesh(meshPath);
-        const RenderMesh render = buildBoundaryRenderMesh(mesh.positions(), mesh.cells());
+        RenderMesh render = buildRenderMesh(mesh.positions(), mesh.cells(), ClipPlane{});
         if (render.vertices.empty()) {
             throw std::runtime_error("No boundary faces were extracted from the mesh");
         }
@@ -510,6 +576,7 @@ int main(int argc, char** argv) {
 
         const GLuint program = createProgram(kVertexShader, kFragmentShader);
         GpuMesh gpu = uploadRenderMesh(render);
+        bool wasClipEnabled = false;
 
         glEnable(GL_DEPTH_TEST);
         glDisable(GL_CULL_FACE);
@@ -533,12 +600,19 @@ int main(int argc, char** argv) {
                 ImGui::Text("File: %s", meshPath.c_str());
                 ImGui::Text("Vertices: %zu", mesh.positions().size());
                 ImGui::Text("Hex cells: %zu", mesh.cells().size());
-                ImGui::Text("Boundary faces: %u", render.boundaryFaces);
+                ImGui::Text("Visible cells: %u", render.visibleCells);
+                ImGui::Text("Visible faces: %u", render.boundaryFaces);
                 ImGui::Separator();
                 ImGui::Checkbox("Surface", &state.showSurface);
                 bool hideWire = !state.showWireframe;
                 if (ImGui::Checkbox("Hide wire", &hideWire)) {
                     state.showWireframe = !hideWire;
+                }
+                if (ImGui::Checkbox("View clip", &state.enableClip) && state.enableClip) {
+                    state.clipPosition = -1.1f;
+                }
+                if (state.enableClip) {
+                    ImGui::SliderFloat("Clip position", &state.clipPosition, -1.1f, 1.1f, "%.3f");
                 }
                 ImGui::SliderFloat("Line width", &state.lineWidth, 1.0f, 4.0f, "%.1f");
                 ImGui::ColorEdit3("Surface color", glm::value_ptr(state.surfaceColor));
@@ -547,6 +621,12 @@ int main(int argc, char** argv) {
                     resetCameraToBounds(state, render.bounds);
                 }
                 ImGui::End();
+            }
+
+            if (state.enableClip || wasClipEnabled) {
+                render = buildRenderMesh(mesh.positions(), mesh.cells(), makeViewClipPlane(state, render.bounds));
+                updateGpuMesh(gpu, render);
+                wasClipEnabled = state.enableClip;
             }
 
             const glm::vec3 eye = state.camera.position();
