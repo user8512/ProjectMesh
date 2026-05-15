@@ -64,10 +64,12 @@ struct ViewerState {
     bool showWireframe = true;
     bool showStats = true;
     bool enableClip = false;
+    bool lockClipPlane = false;
     float clipPosition = -1.1f;
+    glm::vec3 lockedClipNormal = glm::vec3(0.0f, 0.0f, 1.0f);
     float lineWidth = 1.0f;
-    glm::vec3 surfaceColor = glm::vec3(0.70f, 0.76f, 0.82f);
-    glm::vec3 wireColor = glm::vec3(0.05f, 0.07f, 0.09f);
+    glm::vec3 surfaceColor = glm::vec3(1.0f);
+    glm::vec3 wireColor = glm::vec3(0.0f);
     uint32_t subdivisionLevel = 0;
     std::string operationStatus = "Ready";
 };
@@ -140,6 +142,17 @@ void resetCameraToBounds(ViewerState& state, const Bounds& bounds) {
     state.modelRotation = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
 }
 
+void resetDisplaySettings(ViewerState& state) {
+    state.showSurface = true;
+    state.showWireframe = true;
+    state.enableClip = false;
+    state.lockClipPlane = false;
+    state.clipPosition = -1.1f;
+    state.lineWidth = 1.0f;
+    state.surfaceColor = glm::vec3(1.0f);
+    state.wireColor = glm::vec3(0.0f);
+}
+
 void retargetCameraToBounds(ViewerState& state, const Bounds& bounds) {
     const glm::vec3 center = 0.5f * (bounds.min + bounds.max);
     const float radius = std::max(0.001f, 0.5f * glm::length(bounds.max - bounds.min));
@@ -151,9 +164,15 @@ float boundsRadius(const Bounds& bounds) {
     return std::max(0.001f, 0.5f * glm::length(bounds.max - bounds.min));
 }
 
-ClipPlane makeViewClipPlane(const ViewerState& state, const Bounds& bounds) {
+glm::vec3 makeViewClipNormal(const ViewerState& state) {
     const glm::vec3 cameraForward = glm::normalize(state.camera.target - state.camera.position());
-    const glm::vec3 objectNormal = glm::normalize(glm::inverse(state.modelRotation) * cameraForward);
+    return glm::normalize(glm::inverse(state.modelRotation) * cameraForward);
+}
+
+ClipPlane makeActiveClipPlane(const ViewerState& state, const Bounds& bounds) {
+    const glm::vec3 objectNormal = state.lockClipPlane
+        ? state.lockedClipNormal
+        : makeViewClipNormal(state);
     return ClipPlane{
         state.enableClip,
         objectNormal,
@@ -243,7 +262,7 @@ void rebuildViewerCaches(const meshblock::Mesh& mesh,
     gpu = uploadOrUpdateGpuMesh(gpu, render);
     recreateGpuClipper(source, clipper, clipperAvailable);
 
-    const ClipPlane activeClip = state.enableClip ? makeViewClipPlane(state, source.bounds) : ClipPlane{};
+    const ClipPlane activeClip = state.enableClip ? makeActiveClipPlane(state, source.bounds) : ClipPlane{};
     if (activeClip.enabled && clipperAvailable) {
         updateGpuMeshWithClipCompute(clipper, gpu, render, activeClip);
     } else if (activeClip.enabled) {
@@ -388,6 +407,45 @@ void scrollCallback(GLFWwindow* window, double, double yOffset) {
     state->camera.distance = std::max(0.001f, state->camera.distance * factor);
 }
 
+void drawAxisOverlay(const glm::mat4& view, const glm::quat& modelRotation, int width, int height) {
+    struct Axis {
+        glm::vec3 direction;
+        const char* label;
+        ImU32 color;
+    };
+
+    const std::array<Axis, 3> axes{{
+        {glm::vec3(1.0f, 0.0f, 0.0f), "X", IM_COL32(230, 72, 72, 255)},
+        {glm::vec3(0.0f, 1.0f, 0.0f), "Y", IM_COL32(90, 200, 100, 255)},
+        {glm::vec3(0.0f, 0.0f, 1.0f), "Z", IM_COL32(90, 145, 245, 255)},
+    }};
+
+    const glm::mat3 orientation = glm::mat3(view) * glm::mat3_cast(modelRotation);
+    const ImVec2 origin(static_cast<float>(width) - 72.0f, static_cast<float>(height) - 70.0f);
+    const float axisLength = 42.0f;
+
+    ImDrawList* drawList = ImGui::GetForegroundDrawList();
+    drawList->AddCircleFilled(origin, 3.0f, IM_COL32(240, 240, 240, 220));
+
+    std::array<std::pair<float, Axis>, 3> ordered{};
+    for (std::size_t i = 0; i < axes.size(); ++i) {
+        const glm::vec3 direction = glm::normalize(orientation * axes[i].direction);
+        ordered[i] = {direction.z, axes[i]};
+    }
+    std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) {
+        return a.first < b.first;
+    });
+
+    for (const auto& item : ordered) {
+        const Axis& axis = item.second;
+        const glm::vec3 direction = glm::normalize(orientation * axis.direction);
+        const ImVec2 end(origin.x + direction.x * axisLength, origin.y - direction.y * axisLength);
+        drawList->AddLine(origin, end, axis.color, 2.5f);
+        drawList->AddCircleFilled(end, 3.0f, axis.color);
+        drawList->AddText(ImVec2(end.x + 5.0f, end.y - 7.0f), axis.color, axis.label);
+    }
+}
+
 const char* kVertexShader = R"GLSL(
 #version 450 core
 layout(location = 0) in vec3 inPosition;
@@ -525,7 +583,7 @@ int main(int argc, char** argv) {
             }
             state.enableClip = true;
             state.clipPosition = 0.0f;
-            const ClipPlane smokeClip = makeViewClipPlane(state, renderSource.bounds);
+            const ClipPlane smokeClip = makeActiveClipPlane(state, renderSource.bounds);
             updateGpuMeshWithClipCompute(gpuClipper, gpu, render, smokeClip);
             std::cout << "GPU clip compute smoke\n";
             std::cout << "  file: " << currentMeshPath << '\n';
@@ -670,29 +728,40 @@ int main(int argc, char** argv) {
                         std::cerr << state.operationStatus << '\n';
                     }
                 }
+                ImGui::Separator();
                 ImGui::Text("Status: %s", state.operationStatus.c_str());
                 ImGui::Separator();
                 ImGui::Checkbox("Surface", &state.showSurface);
-                bool hideWire = !state.showWireframe;
-                if (ImGui::Checkbox("Hide wire", &hideWire)) {
-                    state.showWireframe = !hideWire;
-                }
-                if (ImGui::Checkbox("View clip", &state.enableClip) && state.enableClip) {
-                    state.clipPosition = -1.1f;
+                ImGui::SameLine();
+                ImGui::Checkbox("Wire", &state.showWireframe);
+                if (ImGui::Checkbox("View clip", &state.enableClip)) {
+                    if (state.enableClip) {
+                        state.clipPosition = -1.1f;
+                        if (state.lockClipPlane) {
+                            state.lockedClipNormal = makeViewClipNormal(state);
+                        }
+                    } else {
+                        state.lockClipPlane = false;
+                    }
                 }
                 if (state.enableClip) {
+                    ImGui::SameLine();
+                    if (ImGui::Checkbox("Lock clip plane", &state.lockClipPlane) && state.lockClipPlane) {
+                        state.lockedClipNormal = makeViewClipNormal(state);
+                    }
                     ImGui::SliderFloat("Clip position", &state.clipPosition, -1.1f, 1.1f, "%.3f");
                 }
                 ImGui::SliderFloat("Line width", &state.lineWidth, 1.0f, 4.0f, "%.1f");
                 ImGui::ColorEdit3("Surface color", glm::value_ptr(state.surfaceColor));
                 ImGui::ColorEdit3("Wire color", glm::value_ptr(state.wireColor));
-                if (ImGui::Button("Reset camera")) {
+                if (ImGui::Button("Reset")) {
                     resetCameraToBounds(state, renderSource.bounds);
+                    resetDisplaySettings(state);
                 }
                 ImGui::End();
             }
 
-            const ClipPlane currentClip = state.enableClip ? makeViewClipPlane(state, renderSource.bounds) : ClipPlane{};
+            const ClipPlane currentClip = state.enableClip ? makeActiveClipPlane(state, renderSource.bounds) : ClipPlane{};
             const ClipCacheKey currentClipKey = makeClipCacheKey(currentClip);
             if (clipCacheChanged(lastClipKey, currentClipKey)) {
                 if (currentClip.enabled && gpuClipperAvailable) {
@@ -746,6 +815,8 @@ int main(int argc, char** argv) {
                 glDrawElements(GL_LINES, gpu.lineIndexCount, GL_UNSIGNED_INT, nullptr);
                 glDepthFunc(GL_LESS);
             }
+
+            drawAxisOverlay(view, state.modelRotation, width, height);
 
             ImGui::Render();
             ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
