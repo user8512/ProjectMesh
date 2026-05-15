@@ -4,3 +4,4 @@
 /build_cuda/
 /build_cpu/
 /AI_CONTEXT.md
+/test/__pycache__/

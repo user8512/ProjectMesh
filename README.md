@@ -104,7 +104,7 @@ Viewer code is split into `ViewerApp` for the window/UI/draw loop and
 `ViewerRender` for render extraction, CPU clipping fallback, OpenGL buffers,
 and the GPU compute clipping path.
 
-`meshblock_viewer` 是第一阶段 GPU 展示入口：读取全局 `verts + hexes`，在 CPU 侧提取只属于一个 hex 的边界四边形面，生成 triangle/line render buffers，然后上传到 OpenGL 绘制。
+`meshblock_viewer` 是 OpenGL/ImGui 展示入口：读取全局 `verts + hexes`，构建可复用的渲染缓存，并用 OpenGL 绘制表面、线框和剖开的内部面。
 
 运行示例：
 
@@ -126,7 +126,15 @@ python test\run_viewer.py cow.mesh --extract-only
 - ImGui 面板显示顶点数、hex 数、可见 cell/face 数，并可切换 surface/wireframe、调整线宽和颜色。
 - 视角剖面：`View clip` 根据当前视角方向启用裁剪，`Clip position` 沿视线方向推进平面，只保留完全在平面前方的 hex，并显示被裁开的内部暴露面。
 
-当前 viewer 的剖面仍是 CPU 侧重建 render buffer。后续如果边界提取、动态过滤或剖切成为瓶颈，再把 cell visibility 和 face emission 迁移到 CUDA/OpenGL interop 或 compute shader。
+View clipping keeps the cut-open internal faces visible. The hot clipping path uses OpenGL compute shaders for cell visibility, face counting, and render-buffer emission; a CPU fallback remains in `ViewerRender`.
+
+GPU clipping smoke test:
+
+```powershell
+build_cpu\Release\meshblock_viewer.exe input\cow.mesh --clip-compute-smoke
+```
+
+Planned integrated-app direction: keep a single in-memory current `meshblock::Mesh` as the source of truth for loading, block inspection, subdivision, and display. Viewer render data should be treated as a cache rebuilt from the current mesh after load/subdivision.
 
 ## 测试脚本
 

@@ -13,14 +13,12 @@
 #include <fstream>
 #include <future>
 #include <iomanip>
-#include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <utility>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
-#include <unordered_map>
 
 #ifdef _WIN32
 #include <direct.h>
@@ -182,25 +180,6 @@ struct SubdivisionVertexKey {
     uint8_t type = 0;
     uint8_t count = 0;
     std::array<uint32_t, 4> ids{};
-
-    bool operator==(const SubdivisionVertexKey& other) const {
-        return type == other.type && count == other.count && ids == other.ids;
-    }
-};
-
-struct SubdivisionVertexKeyHash {
-    std::size_t operator()(const SubdivisionVertexKey& key) const {
-        std::size_t h = 1469598103934665603ull;
-        h ^= key.type;
-        h *= 1099511628211ull;
-        h ^= key.count;
-        h *= 1099511628211ull;
-        for (uint32_t id : key.ids) {
-            h ^= std::size_t(id);
-            h *= 1099511628211ull;
-        }
-        return h;
-    }
 };
 
 struct EdgeKeyItem {
@@ -261,24 +240,6 @@ uint32_t globalVertexId(const MeshBlock& block, uint32_t localVertex) {
 
 uint32_t globalCellId(const MeshBlock& block, uint32_t localCell) {
     return localCell < block.globalCellIds.size() ? block.globalCellIds[localCell] : localCell;
-}
-
-SubdivisionVertexKey makeVertexKey(uint8_t type, std::initializer_list<uint32_t> ids) {
-    SubdivisionVertexKey key;
-    key.type = type;
-    key.count = static_cast<uint8_t>(ids.size());
-    std::copy(ids.begin(), ids.end(), key.ids.begin());
-    std::sort(key.ids.begin(), key.ids.begin() + key.count);
-    return key;
-}
-
-SubdivisionVertexKey makeVertexKey(uint8_t type, const std::array<uint32_t, 4>& ids, uint8_t count) {
-    SubdivisionVertexKey key;
-    key.type = type;
-    key.count = count;
-    std::copy(ids.begin(), ids.begin() + count, key.ids.begin());
-    std::sort(key.ids.begin(), key.ids.begin() + key.count);
-    return key;
 }
 
 SubdivisionVertexKey makeFacePointKey(const MeshBlock& block, uint32_t face) {
@@ -439,32 +400,6 @@ uint32_t deterministicSubdivisionVertexId(const MeshBlock& parentBlock,
 
     const uint32_t localCell = subdividedLocalVertex - cellPointOffset;
     return globalIndex.cellPointOffset + globalCellId(parentBlock, localCell);
-}
-
-SubdivisionVertexKey makeSubdivisionVertexKey(const MeshBlock& parentBlock,
-                                              uint32_t subdividedLocalVertex) {
-    const uint32_t vertexCount = static_cast<uint32_t>(parentBlock.vertsPos.size());
-    const uint32_t edgeCount = static_cast<uint32_t>(parentBlock.edgeVerts.size());
-    const uint32_t faceCount = static_cast<uint32_t>(
-        parentBlock.faceEdgesOffset.empty() ? 0 : parentBlock.faceEdgesOffset.size() - 1);
-    const uint32_t edgePointOffset = vertexCount;
-    const uint32_t facePointOffset = edgePointOffset + edgeCount;
-    const uint32_t cellPointOffset = facePointOffset + faceCount;
-
-    if (subdividedLocalVertex < edgePointOffset) {
-        return makeVertexKey(0, {globalVertexId(parentBlock, subdividedLocalVertex)});
-    }
-    if (subdividedLocalVertex < facePointOffset) {
-        const uint32_t edge = subdividedLocalVertex - edgePointOffset;
-        return makeVertexKey(1, {
-            globalVertexId(parentBlock, parentBlock.edgeVerts[edge][0]),
-            globalVertexId(parentBlock, parentBlock.edgeVerts[edge][1])
-        });
-    }
-    if (subdividedLocalVertex < cellPointOffset) {
-        return makeFacePointKey(parentBlock, subdividedLocalVertex - facePointOffset);
-    }
-    return makeVertexKey(3, {globalCellId(parentBlock, subdividedLocalVertex - cellPointOffset)});
 }
 
 uint32_t subdividedGlobalCellId(const MeshBlock& parentBlock,
