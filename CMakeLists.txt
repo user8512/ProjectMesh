@@ -153,10 +153,13 @@ if(PROJECTMESH_BUILD_VIEWER)
     )
 
     add_executable(meshblock_viewer
-        modules/Viewer/src/main.cpp
+        modules/Viewer/src/ViewerApp.cpp
+        modules/Viewer/src/ViewerRender.cpp
+        modules/Viewer/include/ViewerRender.h
     )
     target_include_directories(meshblock_viewer
         PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/modules/Viewer/include"
             "${CMAKE_CURRENT_SOURCE_DIR}/external/glm"
     )
     target_link_libraries(meshblock_viewer

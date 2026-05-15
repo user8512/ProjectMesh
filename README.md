@@ -44,8 +44,11 @@ modules/
   CCSubdiv/src/
     MeshBlockSubdivision.cpp     # CPU CC 体细分和 GPU fallback 包装
     *Cuda.cu                     # CUDA 加速实现
+  Viewer/include/
+    ViewerRender.h               # viewer render mesh and clipping API
   Viewer/src/
-    main.cpp                     # OpenGL/ImGui 体网格查看器
+    ViewerApp.cpp                # executable entrypoint, window, ImGui, camera, and draw loop
+    ViewerRender.cpp             # render extraction, CPU/GPU clipping, OpenGL buffers
 
 test.cpp                         # 命令行测试程序
 test/run_full_pipeline.py        # 单次细分测试脚本
@@ -96,6 +99,10 @@ cmake -S . -B build_cuda -G "Visual Studio 16 2019" -A x64 -T cuda="D:\CUDA" `
 ```
 
 ## OpenGL Viewer
+
+Viewer code is split into `ViewerApp` for the window/UI/draw loop and
+`ViewerRender` for render extraction, CPU clipping fallback, OpenGL buffers,
+and the GPU compute clipping path.
 
 `meshblock_viewer` 是第一阶段 GPU 展示入口：读取全局 `verts + hexes`，在 CPU 侧提取只属于一个 hex 的边界四边形面，生成 triangle/line render buffers，然后上传到 OpenGL 绘制。
 

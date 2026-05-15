@@ -1,0 +1,819 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include "ViewerRender.h"
+
+#include <glm/gtc/type_ptr.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <unordered_map>
+
+namespace meshblock::viewer {
+
+struct FaceKey {
+    std::array<uint32_t, 4> verts{};
+
+    bool operator==(const FaceKey& other) const {
+        return verts == other.verts;
+    }
+};
+
+struct FaceKeyHash {
+    std::size_t operator()(const FaceKey& key) const {
+        std::size_t h = 1469598103934665603ull;
+        for (uint32_t v : key.verts) {
+            h ^= static_cast<std::size_t>(v);
+            h *= 1099511628211ull;
+        }
+        return h;
+    }
+};
+
+struct FaceOccurrence {
+    std::array<uint32_t, 4> verts{};
+    uint32_t incidentHead = std::numeric_limits<uint32_t>::max();
+    uint32_t incidentCount = 0;
+};
+
+struct FaceIncidentNode {
+    uint32_t cell = 0;
+    uint32_t next = std::numeric_limits<uint32_t>::max();
+};
+
+
+struct WorkRange {
+    std::size_t begin = 0;
+    std::size_t end = 0;
+};
+
+
+const std::array<std::array<uint32_t, 4>, 6> kHexFaces = {{
+    {{0, 3, 2, 1}},
+    {{4, 5, 6, 7}},
+    {{0, 1, 5, 4}},
+    {{1, 2, 6, 5}},
+    {{2, 3, 7, 6}},
+    {{3, 0, 4, 7}},
+}};
+
+
+glm::vec3 toGlm(const Vec3& p) {
+    return glm::vec3(static_cast<float>(p[0]),
+                     static_cast<float>(p[1]),
+                     static_cast<float>(p[2]));
+}
+
+FaceKey makeFaceKey(std::array<uint32_t, 4> verts) {
+    std::sort(verts.begin(), verts.end());
+    return FaceKey{verts};
+}
+
+glm::vec3 faceNormal(const std::array<glm::vec3, 4>& p) {
+    glm::vec3 n = glm::cross(p[1] - p[0], p[2] - p[0]);
+    if (glm::dot(n, n) < 1.0e-20f) {
+        n = glm::cross(p[2] - p[0], p[3] - p[0]);
+    }
+    if (glm::dot(n, n) < 1.0e-20f) {
+        return glm::vec3(0.0f, 0.0f, 1.0f);
+    }
+    return glm::normalize(n);
+}
+
+std::vector<WorkRange> makeWorkRanges(std::size_t count, std::size_t minItemsPerThread) {
+    if (count == 0) {
+        return {};
+    }
+
+    const uint32_t hardwareThreads = std::max(1u, std::thread::hardware_concurrency());
+    const std::size_t maxThreadsByWork = std::max<std::size_t>(1, (count + minItemsPerThread - 1) / minItemsPerThread);
+    const std::size_t threadCount = std::min<std::size_t>(hardwareThreads, maxThreadsByWork);
+    std::vector<WorkRange> ranges;
+    ranges.reserve(threadCount);
+
+    const std::size_t base = count / threadCount;
+    const std::size_t extra = count % threadCount;
+    std::size_t begin = 0;
+    for (std::size_t thread = 0; thread < threadCount; ++thread) {
+        const std::size_t size = base + (thread < extra ? 1 : 0);
+        ranges.push_back(WorkRange{begin, begin + size});
+        begin += size;
+    }
+    return ranges;
+}
+
+template <typename Fn>
+void parallelForRanges(const std::vector<WorkRange>& ranges, Fn&& fn) {
+    if (ranges.empty()) {
+        return;
+    }
+    if (ranges.size() == 1) {
+        fn(0, ranges[0].begin, ranges[0].end);
+        return;
+    }
+
+    std::vector<std::thread> workers;
+    workers.reserve(ranges.size() - 1);
+    for (std::size_t i = 1; i < ranges.size(); ++i) {
+        workers.emplace_back([&, i]() {
+            fn(i, ranges[i].begin, ranges[i].end);
+        });
+    }
+    fn(0, ranges[0].begin, ranges[0].end);
+    for (std::thread& worker : workers) {
+        worker.join();
+    }
+}
+
+RenderSource buildRenderSource(const std::vector<Vec3>& positions,
+                               const std::vector<MeshBlock::Hex>& cells) {
+    RenderSource source;
+    source.cells = &cells;
+    if (positions.empty() || cells.empty()) {
+        return source;
+    }
+
+    source.positions.reserve(positions.size());
+    for (const Vec3& p : positions) {
+        const glm::vec3 gp = toGlm(p);
+        source.positions.push_back(gp);
+        source.bounds.min = glm::min(source.bounds.min, gp);
+        source.bounds.max = glm::max(source.bounds.max, gp);
+    }
+
+    std::unordered_map<FaceKey, uint32_t, FaceKeyHash> faceMap;
+    std::vector<FaceOccurrence> occurrences;
+    std::vector<FaceIncidentNode> incidentNodes;
+    faceMap.reserve(cells.size() * kHexFaces.size());
+    occurrences.reserve(cells.size() * 3);
+    incidentNodes.reserve(cells.size() * kHexFaces.size());
+
+    for (uint32_t cellId = 0; cellId < cells.size(); ++cellId) {
+        const MeshBlock::Hex& cell = cells[cellId];
+        for (const auto& face : kHexFaces) {
+            std::array<uint32_t, 4> faceVerts{};
+            for (uint32_t i = 0; i < 4; ++i) {
+                const uint32_t v = cell[face[i]];
+                if (v >= source.positions.size()) {
+                    throw std::runtime_error("Cell vertex index out of range while building render source");
+                }
+                faceVerts[i] = v;
+            }
+
+            const FaceKey key = makeFaceKey(faceVerts);
+            const auto found = faceMap.find(key);
+            if (found == faceMap.end()) {
+                const uint32_t faceId = static_cast<uint32_t>(occurrences.size());
+                faceMap.emplace(key, faceId);
+                FaceOccurrence occurrence;
+                occurrence.verts = faceVerts;
+                occurrence.incidentHead = static_cast<uint32_t>(incidentNodes.size());
+                occurrence.incidentCount = 1;
+                incidentNodes.push_back(FaceIncidentNode{cellId, std::numeric_limits<uint32_t>::max()});
+                occurrences.push_back(occurrence);
+            } else {
+                FaceOccurrence& occurrence = occurrences[found->second];
+                incidentNodes.push_back(FaceIncidentNode{
+                    cellId,
+                    occurrence.incidentHead,
+                });
+                occurrence.incidentHead = static_cast<uint32_t>(incidentNodes.size() - 1);
+                ++occurrence.incidentCount;
+            }
+        }
+    }
+
+    source.faces.reserve(occurrences.size());
+    uint64_t incidentTotal = 0;
+    for (const FaceOccurrence& occurrence : occurrences) {
+        incidentTotal += occurrence.incidentCount;
+    }
+    if (incidentTotal > std::numeric_limits<uint32_t>::max()) {
+        throw std::runtime_error("Render source face incidence exceeds 32-bit indexing");
+    }
+    source.faceCells.reserve(static_cast<std::size_t>(incidentTotal));
+
+    for (const FaceOccurrence& occurrence : occurrences) {
+        SourceFace face;
+        face.verts = occurrence.verts;
+        face.incidentOffset = static_cast<uint32_t>(source.faceCells.size());
+        face.incidentCount = occurrence.incidentCount;
+        for (uint32_t node = occurrence.incidentHead;
+             node != std::numeric_limits<uint32_t>::max();
+             node = incidentNodes[node].next) {
+            source.faceCells.push_back(incidentNodes[node].cell);
+        }
+        source.faces.push_back(face);
+    }
+
+    return source;
+}
+
+void rebuildRenderMesh(const RenderSource& source,
+                       const ClipPlane& clip,
+                       RenderMesh& render,
+                       std::vector<uint8_t>& visibleCells) {
+    render.vertices.clear();
+    render.triangleIndices.clear();
+    render.lineIndices.clear();
+    render.boundaryFaces = 0;
+    render.visibleCells = 0;
+    render.bounds = source.bounds;
+
+    const auto& cells = *source.cells;
+    if (source.positions.empty() || cells.empty()) {
+        return;
+    }
+
+    if (clip.enabled) {
+        visibleCells.assign(cells.size(), 0);
+        const glm::vec3 meshCenter = 0.5f * (source.bounds.min + source.bounds.max);
+        const std::vector<WorkRange> cellRanges = makeWorkRanges(cells.size(), 32768);
+        std::vector<uint32_t> visibleCellCounts(cellRanges.size(), 0);
+        parallelForRanges(cellRanges, [&](std::size_t rangeId, std::size_t begin, std::size_t end) {
+            uint32_t localVisibleCells = 0;
+            for (std::size_t cellId = begin; cellId < end; ++cellId) {
+                const MeshBlock::Hex& cell = cells[cellId];
+                bool visible = true;
+                for (uint32_t v : cell) {
+                    const float signedDistance = glm::dot(source.positions[v] - meshCenter, clip.normal) - clip.offset;
+                    if (signedDistance < 0.0f) {
+                        visible = false;
+                        break;
+                    }
+                }
+                visibleCells[cellId] = visible ? 1 : 0;
+                localVisibleCells += visible ? 1u : 0u;
+            }
+            visibleCellCounts[rangeId] = localVisibleCells;
+        });
+
+        for (uint32_t count : visibleCellCounts) {
+            render.visibleCells += count;
+        }
+    } else {
+        visibleCells.clear();
+        render.visibleCells = static_cast<uint32_t>(cells.size());
+    }
+
+    const auto visibleIncidentCountForFace = [&](const SourceFace& face) {
+        uint32_t visibleIncidentCount = 0;
+        if (clip.enabled) {
+            for (uint32_t i = 0; i < face.incidentCount; ++i) {
+                const uint32_t cellId = source.faceCells[face.incidentOffset + i];
+                visibleIncidentCount += visibleCells[cellId] ? 1u : 0u;
+                if (visibleIncidentCount > 1) {
+                    break;
+                }
+            }
+        } else {
+            visibleIncidentCount = face.incidentCount;
+        }
+        return visibleIncidentCount;
+    };
+
+    const std::vector<WorkRange> faceRanges = makeWorkRanges(source.faces.size(), 32768);
+    std::vector<uint32_t> visibleFaceCounts(faceRanges.size(), 0);
+    parallelForRanges(faceRanges, [&](std::size_t rangeId, std::size_t begin, std::size_t end) {
+        uint32_t localVisibleFaces = 0;
+        for (std::size_t faceId = begin; faceId < end; ++faceId) {
+            localVisibleFaces += visibleIncidentCountForFace(source.faces[faceId]) == 1 ? 1u : 0u;
+        }
+        visibleFaceCounts[rangeId] = localVisibleFaces;
+    });
+
+    uint64_t visibleFaceCount64 = 0;
+    for (uint32_t count : visibleFaceCounts) {
+        visibleFaceCount64 += count;
+    }
+    if (visibleFaceCount64 > std::numeric_limits<uint32_t>::max() / 8) {
+        throw std::runtime_error("Visible render mesh exceeds 32-bit index limits");
+    }
+    const uint32_t visibleFaceCount = static_cast<uint32_t>(visibleFaceCount64);
+    render.boundaryFaces = visibleFaceCount;
+
+    const std::size_t vertexCount = static_cast<std::size_t>(visibleFaceCount) * 4;
+    const std::size_t triangleIndexCount = static_cast<std::size_t>(visibleFaceCount) * 6;
+    const std::size_t lineIndexCount = static_cast<std::size_t>(visibleFaceCount) * 8;
+    if (render.vertices.capacity() < vertexCount) {
+        render.vertices.reserve(vertexCount);
+    }
+    if (render.triangleIndices.capacity() < triangleIndexCount) {
+        render.triangleIndices.reserve(triangleIndexCount);
+    }
+    if (render.lineIndices.capacity() < lineIndexCount) {
+        render.lineIndices.reserve(lineIndexCount);
+    }
+    render.vertices.resize(vertexCount);
+    render.triangleIndices.resize(triangleIndexCount);
+    render.lineIndices.resize(lineIndexCount);
+
+    std::vector<uint32_t> faceWriteOffsets(faceRanges.size(), 0);
+    uint32_t faceWriteOffset = 0;
+    for (std::size_t i = 0; i < faceRanges.size(); ++i) {
+        faceWriteOffsets[i] = faceWriteOffset;
+        faceWriteOffset += visibleFaceCounts[i];
+    }
+
+    parallelForRanges(faceRanges, [&](std::size_t rangeId, std::size_t begin, std::size_t end) {
+        uint32_t outputFace = faceWriteOffsets[rangeId];
+        for (std::size_t faceId = begin; faceId < end; ++faceId) {
+            const SourceFace& face = source.faces[faceId];
+            if (visibleIncidentCountForFace(face) != 1) {
+                continue;
+            }
+
+            std::array<glm::vec3, 4> p{};
+            for (uint32_t i = 0; i < 4; ++i) {
+                p[i] = source.positions[face.verts[i]];
+            }
+
+            const glm::vec3 n = faceNormal(p);
+            const uint32_t base = outputFace * 4;
+            for (uint32_t i = 0; i < 4; ++i) {
+                render.vertices[base + i] = RenderVertex{p[i], n};
+            }
+
+            const uint32_t triangleBase = outputFace * 6;
+            render.triangleIndices[triangleBase + 0] = base + 0;
+            render.triangleIndices[triangleBase + 1] = base + 1;
+            render.triangleIndices[triangleBase + 2] = base + 2;
+            render.triangleIndices[triangleBase + 3] = base + 0;
+            render.triangleIndices[triangleBase + 4] = base + 2;
+            render.triangleIndices[triangleBase + 5] = base + 3;
+
+            const uint32_t lineBase = outputFace * 8;
+            render.lineIndices[lineBase + 0] = base + 0;
+            render.lineIndices[lineBase + 1] = base + 1;
+            render.lineIndices[lineBase + 2] = base + 1;
+            render.lineIndices[lineBase + 3] = base + 2;
+            render.lineIndices[lineBase + 4] = base + 2;
+            render.lineIndices[lineBase + 5] = base + 3;
+            render.lineIndices[lineBase + 6] = base + 3;
+            render.lineIndices[lineBase + 7] = base + 0;
+
+            ++outputFace;
+        }
+    });
+}
+
+
+GLuint compileShader(GLenum type, const char* source) {
+    const GLuint shader = glCreateShader(type);
+    glShaderSource(shader, 1, &source, nullptr);
+    glCompileShader(shader);
+
+    GLint ok = GL_FALSE;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        GLint length = 0;
+        glGetShaderiv(shader, GL_INFO_LOG_LENGTH, &length);
+        std::string log(static_cast<std::size_t>(length), '\0');
+        glGetShaderInfoLog(shader, length, nullptr, log.data());
+        glDeleteShader(shader);
+        throw std::runtime_error("Shader compile failed: " + log);
+    }
+
+    return shader;
+}
+
+
+GLuint createComputeProgram(const char* source) {
+    const GLuint shader = compileShader(GL_COMPUTE_SHADER, source);
+    const GLuint program = glCreateProgram();
+    glAttachShader(program, shader);
+    glLinkProgram(program);
+    glDeleteShader(shader);
+
+    GLint ok = GL_FALSE;
+    glGetProgramiv(program, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        GLint length = 0;
+        glGetProgramiv(program, GL_INFO_LOG_LENGTH, &length);
+        std::string log(static_cast<std::size_t>(length), '\0');
+        glGetProgramInfoLog(program, length, nullptr, log.data());
+        glDeleteProgram(program);
+        throw std::runtime_error("Compute program link failed: " + log);
+    }
+
+    return program;
+}
+
+template <typename T>
+GLuint createStorageBuffer(const std::vector<T>& data) {
+    GLuint buffer = 0;
+    glCreateBuffers(1, &buffer);
+    glNamedBufferData(buffer,
+                      static_cast<GLsizeiptr>(data.size() * sizeof(T)),
+                      data.empty() ? nullptr : data.data(),
+                      GL_STATIC_DRAW);
+    return buffer;
+}
+
+GpuMesh uploadRenderMesh(const RenderMesh& render) {
+    GpuMesh gpu;
+    gpu.triangleIndexCount = static_cast<GLsizei>(render.triangleIndices.size());
+    gpu.lineIndexCount = static_cast<GLsizei>(render.lineIndices.size());
+
+    glCreateVertexArrays(1, &gpu.vao);
+    glCreateBuffers(1, &gpu.vbo);
+    glNamedBufferData(gpu.vbo,
+                      static_cast<GLsizeiptr>(render.vertices.size() * sizeof(RenderVertex)),
+                      render.vertices.data(),
+                      GL_STATIC_DRAW);
+
+    glVertexArrayVertexBuffer(gpu.vao, 0, gpu.vbo, 0, sizeof(RenderVertex));
+    glEnableVertexArrayAttrib(gpu.vao, 0);
+    glVertexArrayAttribFormat(gpu.vao, 0, 3, GL_FLOAT, GL_FALSE, offsetof(RenderVertex, position));
+    glVertexArrayAttribBinding(gpu.vao, 0, 0);
+    glEnableVertexArrayAttrib(gpu.vao, 1);
+    glVertexArrayAttribFormat(gpu.vao, 1, 3, GL_FLOAT, GL_FALSE, offsetof(RenderVertex, normal));
+    glVertexArrayAttribBinding(gpu.vao, 1, 0);
+
+    glCreateBuffers(1, &gpu.triangleEbo);
+    glNamedBufferData(gpu.triangleEbo,
+                      static_cast<GLsizeiptr>(render.triangleIndices.size() * sizeof(uint32_t)),
+                      render.triangleIndices.data(),
+                      GL_STATIC_DRAW);
+
+    glCreateBuffers(1, &gpu.lineEbo);
+    glNamedBufferData(gpu.lineEbo,
+                      static_cast<GLsizeiptr>(render.lineIndices.size() * sizeof(uint32_t)),
+                      render.lineIndices.data(),
+                      GL_STATIC_DRAW);
+
+    return gpu;
+}
+
+void updateGpuMesh(GpuMesh& gpu, const RenderMesh& render) {
+    gpu.triangleIndexCount = static_cast<GLsizei>(render.triangleIndices.size());
+    gpu.lineIndexCount = static_cast<GLsizei>(render.lineIndices.size());
+    glNamedBufferData(gpu.vbo,
+                      static_cast<GLsizeiptr>(render.vertices.size() * sizeof(RenderVertex)),
+                      render.vertices.empty() ? nullptr : render.vertices.data(),
+                      GL_DYNAMIC_DRAW);
+    glNamedBufferData(gpu.triangleEbo,
+                      static_cast<GLsizeiptr>(render.triangleIndices.size() * sizeof(uint32_t)),
+                      render.triangleIndices.empty() ? nullptr : render.triangleIndices.data(),
+                      GL_DYNAMIC_DRAW);
+    glNamedBufferData(gpu.lineEbo,
+                      static_cast<GLsizeiptr>(render.lineIndices.size() * sizeof(uint32_t)),
+                      render.lineIndices.empty() ? nullptr : render.lineIndices.data(),
+                      GL_DYNAMIC_DRAW);
+}
+
+void destroyGpuMesh(GpuMesh& gpu) {
+    glDeleteBuffers(1, &gpu.lineEbo);
+    glDeleteBuffers(1, &gpu.triangleEbo);
+    glDeleteBuffers(1, &gpu.vbo);
+    glDeleteVertexArrays(1, &gpu.vao);
+    gpu = {};
+}
+
+
+const char* kVisibilityComputeShader = R"GLSL(
+#version 450 core
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Positions { vec4 positions[]; };
+layout(std430, binding = 1) readonly buffer Cells { uint cells[]; };
+layout(std430, binding = 2) writeonly buffer VisibleCells { uint visibleCells[]; };
+layout(std430, binding = 3) buffer Counters { uint counters[]; };
+
+uniform uint uCellCount;
+uniform vec3 uClipNormal;
+uniform float uClipOffset;
+uniform vec3 uMeshCenter;
+
+void main() {
+    uint cellId = gl_GlobalInvocationID.x;
+    if (cellId >= uCellCount) {
+        return;
+    }
+
+    bool visible = true;
+    uint cellBase = cellId * 8u;
+    for (uint i = 0u; i < 8u; ++i) {
+        uint vertexId = cells[cellBase + i];
+        vec3 p = positions[vertexId].xyz;
+        float signedDistance = dot(p - uMeshCenter, uClipNormal) - uClipOffset;
+        if (signedDistance < 0.0) {
+            visible = false;
+            break;
+        }
+    }
+
+    visibleCells[cellId] = visible ? 1u : 0u;
+    if (visible) {
+        atomicAdd(counters[1], 1u);
+    }
+}
+)GLSL";
+
+const char* kFaceCountComputeShader = R"GLSL(
+#version 450 core
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 2) readonly buffer VisibleCells { uint visibleCells[]; };
+layout(std430, binding = 3) buffer Counters { uint counters[]; };
+layout(std430, binding = 4) readonly buffer FaceVerts { uint faceVerts[]; };
+layout(std430, binding = 5) readonly buffer FaceIncidents { uint faceIncidents[]; };
+layout(std430, binding = 6) readonly buffer FaceCells { uint faceCells[]; };
+
+uniform uint uFaceCount;
+
+uint visibleIncidentCount(uint faceId) {
+    uint offset = faceIncidents[faceId * 2u + 0u];
+    uint count = faceIncidents[faceId * 2u + 1u];
+    uint visibleCount = 0u;
+    for (uint i = 0u; i < count; ++i) {
+        uint cellId = faceCells[offset + i];
+        visibleCount += visibleCells[cellId] != 0u ? 1u : 0u;
+        if (visibleCount > 1u) {
+            break;
+        }
+    }
+    return visibleCount;
+}
+
+void main() {
+    uint faceId = gl_GlobalInvocationID.x;
+    if (faceId >= uFaceCount) {
+        return;
+    }
+    if (visibleIncidentCount(faceId) == 1u) {
+        atomicAdd(counters[0], 1u);
+    }
+}
+)GLSL";
+
+const char* kFaceEmitComputeShader = R"GLSL(
+#version 450 core
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Positions { vec4 positions[]; };
+layout(std430, binding = 2) readonly buffer VisibleCells { uint visibleCells[]; };
+layout(std430, binding = 3) buffer Counters { uint counters[]; };
+layout(std430, binding = 4) readonly buffer FaceVerts { uint faceVerts[]; };
+layout(std430, binding = 5) readonly buffer FaceIncidents { uint faceIncidents[]; };
+layout(std430, binding = 6) readonly buffer FaceCells { uint faceCells[]; };
+layout(std430, binding = 7) writeonly buffer OutVertices { float outVertices[]; };
+layout(std430, binding = 8) writeonly buffer OutTriangles { uint outTriangles[]; };
+layout(std430, binding = 9) writeonly buffer OutLines { uint outLines[]; };
+
+uniform uint uFaceCount;
+
+uint visibleIncidentCount(uint faceId) {
+    uint offset = faceIncidents[faceId * 2u + 0u];
+    uint count = faceIncidents[faceId * 2u + 1u];
+    uint visibleCount = 0u;
+    for (uint i = 0u; i < count; ++i) {
+        uint cellId = faceCells[offset + i];
+        visibleCount += visibleCells[cellId] != 0u ? 1u : 0u;
+        if (visibleCount > 1u) {
+            break;
+        }
+    }
+    return visibleCount;
+}
+
+vec3 faceNormal(vec3 p0, vec3 p1, vec3 p2, vec3 p3) {
+    vec3 n = cross(p1 - p0, p2 - p0);
+    if (dot(n, n) < 1.0e-20) {
+        n = cross(p2 - p0, p3 - p0);
+    }
+    if (dot(n, n) < 1.0e-20) {
+        return vec3(0.0, 0.0, 1.0);
+    }
+    return normalize(n);
+}
+
+void writeVertex(uint vertexSlot, vec3 p, vec3 n) {
+    uint base = vertexSlot * 6u;
+    outVertices[base + 0u] = p.x;
+    outVertices[base + 1u] = p.y;
+    outVertices[base + 2u] = p.z;
+    outVertices[base + 3u] = n.x;
+    outVertices[base + 4u] = n.y;
+    outVertices[base + 5u] = n.z;
+}
+
+void main() {
+    uint faceId = gl_GlobalInvocationID.x;
+    if (faceId >= uFaceCount) {
+        return;
+    }
+    if (visibleIncidentCount(faceId) != 1u) {
+        return;
+    }
+
+    uint outputFace = atomicAdd(counters[0], 1u);
+    uint faceBase = faceId * 4u;
+    uint v0 = faceVerts[faceBase + 0u];
+    uint v1 = faceVerts[faceBase + 1u];
+    uint v2 = faceVerts[faceBase + 2u];
+    uint v3 = faceVerts[faceBase + 3u];
+
+    vec3 p0 = positions[v0].xyz;
+    vec3 p1 = positions[v1].xyz;
+    vec3 p2 = positions[v2].xyz;
+    vec3 p3 = positions[v3].xyz;
+    vec3 n = faceNormal(p0, p1, p2, p3);
+
+    uint vertexBase = outputFace * 4u;
+    writeVertex(vertexBase + 0u, p0, n);
+    writeVertex(vertexBase + 1u, p1, n);
+    writeVertex(vertexBase + 2u, p2, n);
+    writeVertex(vertexBase + 3u, p3, n);
+
+    uint triangleBase = outputFace * 6u;
+    outTriangles[triangleBase + 0u] = vertexBase + 0u;
+    outTriangles[triangleBase + 1u] = vertexBase + 1u;
+    outTriangles[triangleBase + 2u] = vertexBase + 2u;
+    outTriangles[triangleBase + 3u] = vertexBase + 0u;
+    outTriangles[triangleBase + 4u] = vertexBase + 2u;
+    outTriangles[triangleBase + 5u] = vertexBase + 3u;
+
+    uint lineBase = outputFace * 8u;
+    outLines[lineBase + 0u] = vertexBase + 0u;
+    outLines[lineBase + 1u] = vertexBase + 1u;
+    outLines[lineBase + 2u] = vertexBase + 1u;
+    outLines[lineBase + 3u] = vertexBase + 2u;
+    outLines[lineBase + 4u] = vertexBase + 2u;
+    outLines[lineBase + 5u] = vertexBase + 3u;
+    outLines[lineBase + 6u] = vertexBase + 3u;
+    outLines[lineBase + 7u] = vertexBase + 0u;
+}
+)GLSL";
+
+uint32_t dispatchGroupCount(uint32_t itemCount) {
+    return (itemCount + 255u) / 256u;
+}
+
+GpuClipper createGpuClipper(const RenderSource& source) {
+    GLint maxStorageBindings = 0;
+    glGetIntegerv(GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS, &maxStorageBindings);
+    if (maxStorageBindings < 10) {
+        throw std::runtime_error("OpenGL driver exposes fewer than 10 shader storage buffer bindings");
+    }
+
+    GpuClipper clipper;
+    clipper.cellCount = static_cast<uint32_t>(source.cells->size());
+    clipper.faceCount = static_cast<uint32_t>(source.faces.size());
+
+    std::vector<glm::vec4> positions;
+    positions.reserve(source.positions.size());
+    for (const glm::vec3& p : source.positions) {
+        positions.emplace_back(p, 1.0f);
+    }
+
+    std::vector<uint32_t> cells;
+    cells.reserve(source.cells->size() * 8);
+    for (const MeshBlock::Hex& cell : *source.cells) {
+        cells.insert(cells.end(), cell.begin(), cell.end());
+    }
+
+    std::vector<uint32_t> faceVerts;
+    faceVerts.reserve(source.faces.size() * 4);
+    std::vector<uint32_t> faceIncidents;
+    faceIncidents.reserve(source.faces.size() * 2);
+    for (const SourceFace& face : source.faces) {
+        faceVerts.insert(faceVerts.end(), face.verts.begin(), face.verts.end());
+        faceIncidents.push_back(face.incidentOffset);
+        faceIncidents.push_back(face.incidentCount);
+    }
+
+    clipper.visibilityProgram = createComputeProgram(kVisibilityComputeShader);
+    clipper.countProgram = createComputeProgram(kFaceCountComputeShader);
+    clipper.emitProgram = createComputeProgram(kFaceEmitComputeShader);
+    clipper.positionsSsbo = createStorageBuffer(positions);
+    clipper.cellsSsbo = createStorageBuffer(cells);
+    clipper.facesSsbo = createStorageBuffer(faceVerts);
+    clipper.faceIncidentsSsbo = createStorageBuffer(faceIncidents);
+    clipper.faceCellsSsbo = createStorageBuffer(source.faceCells);
+
+    glCreateBuffers(1, &clipper.visibleCellsSsbo);
+    glNamedBufferData(clipper.visibleCellsSsbo,
+                      static_cast<GLsizeiptr>(source.cells->size() * sizeof(uint32_t)),
+                      nullptr,
+                      GL_DYNAMIC_DRAW);
+
+    const uint32_t zeroCounters[2] = {0, 0};
+    glCreateBuffers(1, &clipper.countersSsbo);
+    glNamedBufferData(clipper.countersSsbo, sizeof(zeroCounters), zeroCounters, GL_DYNAMIC_DRAW);
+
+    return clipper;
+}
+
+void destroyGpuClipper(GpuClipper& clipper) {
+    glDeleteBuffers(1, &clipper.countersSsbo);
+    glDeleteBuffers(1, &clipper.visibleCellsSsbo);
+    glDeleteBuffers(1, &clipper.faceCellsSsbo);
+    glDeleteBuffers(1, &clipper.faceIncidentsSsbo);
+    glDeleteBuffers(1, &clipper.facesSsbo);
+    glDeleteBuffers(1, &clipper.cellsSsbo);
+    glDeleteBuffers(1, &clipper.positionsSsbo);
+    glDeleteProgram(clipper.emitProgram);
+    glDeleteProgram(clipper.countProgram);
+    glDeleteProgram(clipper.visibilityProgram);
+    clipper = {};
+}
+
+void bindGpuClipperSourceBuffers(const GpuClipper& clipper) {
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, clipper.positionsSsbo);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, clipper.cellsSsbo);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, clipper.visibleCellsSsbo);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, clipper.countersSsbo);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, clipper.facesSsbo);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, clipper.faceIncidentsSsbo);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, clipper.faceCellsSsbo);
+}
+
+uint32_t countGpuClipFaces(GpuClipper& clipper, const ClipPlane& clip, const Bounds& bounds, uint32_t& visibleCells) {
+    const uint32_t zeroCounters[2] = {0, 0};
+    glNamedBufferSubData(clipper.countersSsbo, 0, sizeof(zeroCounters), zeroCounters);
+    bindGpuClipperSourceBuffers(clipper);
+
+    const glm::vec3 meshCenter = 0.5f * (bounds.min + bounds.max);
+    glUseProgram(clipper.visibilityProgram);
+    glUniform1ui(glGetUniformLocation(clipper.visibilityProgram, "uCellCount"), clipper.cellCount);
+    glUniform3fv(glGetUniformLocation(clipper.visibilityProgram, "uClipNormal"), 1, glm::value_ptr(clip.normal));
+    glUniform1f(glGetUniformLocation(clipper.visibilityProgram, "uClipOffset"), clip.offset);
+    glUniform3fv(glGetUniformLocation(clipper.visibilityProgram, "uMeshCenter"), 1, glm::value_ptr(meshCenter));
+    glDispatchCompute(dispatchGroupCount(clipper.cellCount), 1, 1);
+    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+    glUseProgram(clipper.countProgram);
+    glUniform1ui(glGetUniformLocation(clipper.countProgram, "uFaceCount"), clipper.faceCount);
+    glDispatchCompute(dispatchGroupCount(clipper.faceCount), 1, 1);
+    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+
+    uint32_t counters[2] = {0, 0};
+    glGetNamedBufferSubData(clipper.countersSsbo, 0, sizeof(counters), counters);
+    visibleCells = counters[1];
+    return counters[0];
+}
+
+void emitGpuClipMesh(GpuClipper& clipper, GpuMesh& gpu, uint32_t visibleFaces) {
+    const uint32_t zeroFaceCounter = 0;
+    glNamedBufferSubData(clipper.countersSsbo, 0, sizeof(zeroFaceCounter), &zeroFaceCounter);
+
+    const std::size_t vertexCount = static_cast<std::size_t>(visibleFaces) * 4;
+    const std::size_t triangleIndexCount = static_cast<std::size_t>(visibleFaces) * 6;
+    const std::size_t lineIndexCount = static_cast<std::size_t>(visibleFaces) * 8;
+    if (triangleIndexCount > static_cast<std::size_t>(std::numeric_limits<GLsizei>::max()) ||
+        lineIndexCount > static_cast<std::size_t>(std::numeric_limits<GLsizei>::max())) {
+        throw std::runtime_error("Visible render mesh exceeds OpenGL draw count limits");
+    }
+
+    glNamedBufferData(gpu.vbo,
+                      static_cast<GLsizeiptr>(vertexCount * sizeof(RenderVertex)),
+                      nullptr,
+                      GL_DYNAMIC_DRAW);
+    glNamedBufferData(gpu.triangleEbo,
+                      static_cast<GLsizeiptr>(triangleIndexCount * sizeof(uint32_t)),
+                      nullptr,
+                      GL_DYNAMIC_DRAW);
+    glNamedBufferData(gpu.lineEbo,
+                      static_cast<GLsizeiptr>(lineIndexCount * sizeof(uint32_t)),
+                      nullptr,
+                      GL_DYNAMIC_DRAW);
+
+    gpu.triangleIndexCount = static_cast<GLsizei>(triangleIndexCount);
+    gpu.lineIndexCount = static_cast<GLsizei>(lineIndexCount);
+
+    bindGpuClipperSourceBuffers(clipper);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, gpu.vbo);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 8, gpu.triangleEbo);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 9, gpu.lineEbo);
+
+    glUseProgram(clipper.emitProgram);
+    glUniform1ui(glGetUniformLocation(clipper.emitProgram, "uFaceCount"), clipper.faceCount);
+    glDispatchCompute(dispatchGroupCount(clipper.faceCount), 1, 1);
+    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT |
+                    GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT |
+                    GL_ELEMENT_ARRAY_BARRIER_BIT);
+}
+
+void updateGpuMeshWithClipCompute(GpuClipper& clipper,
+                                  GpuMesh& gpu,
+                                  RenderMesh& render,
+                                  const ClipPlane& clip) {
+    uint32_t visibleCells = 0;
+    const uint32_t visibleFaces = countGpuClipFaces(clipper, clip, render.bounds, visibleCells);
+    if (visibleFaces > std::numeric_limits<uint32_t>::max() / 8) {
+        throw std::runtime_error("Visible render mesh exceeds 32-bit index limits");
+    }
+    emitGpuClipMesh(clipper, gpu, visibleFaces);
+    render.visibleCells = visibleCells;
+    render.boundaryFaces = visibleFaces;
+}
+
+
+} // namespace meshblock::viewer

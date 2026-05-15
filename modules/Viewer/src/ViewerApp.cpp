@@ -1,0 +1,529 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include "ViewerRender.h"
+
+#include <glad/glad.h>
+#define GLFW_INCLUDE_NONE
+#include <GLFW/glfw3.h>
+
+#include "Mesh.h"
+
+#include <imgui.h>
+#include <imgui_impl_glfw.h>
+#include <imgui_impl_opengl3.h>
+
+#include <glm/glm.hpp>
+#include <glm/ext/matrix_projection.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/quaternion.hpp>
+#include <glm/gtc/type_ptr.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+using meshblock::MeshBlock;
+using meshblock::Vec3;
+using namespace meshblock::viewer;
+
+struct Camera {
+    glm::vec3 target = glm::vec3(0.0f);
+    float distance = 1.0f;
+    float yaw = 0.75f;
+    float pitch = 0.45f;
+
+    glm::vec3 position() const {
+        const float cp = std::cos(pitch);
+        return target + distance * glm::vec3(
+            cp * std::sin(yaw),
+            std::sin(pitch),
+            cp * std::cos(yaw));
+    }
+};
+
+struct ViewerState {
+    Camera camera;
+    glm::quat modelRotation = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+    bool showSurface = true;
+    bool showWireframe = true;
+    bool showStats = true;
+    bool enableClip = false;
+    float clipPosition = -1.1f;
+    float lineWidth = 1.0f;
+    glm::vec3 surfaceColor = glm::vec3(0.70f, 0.76f, 0.82f);
+    glm::vec3 wireColor = glm::vec3(0.05f, 0.07f, 0.09f);
+};
+
+struct ClipCacheKey {
+    bool enabled = false;
+    float offset = 0.0f;
+    glm::vec3 objectNormal = glm::vec3(0.0f);
+};
+
+void glfwErrorCallback(int error, const char* description) {
+    std::cerr << "GLFW error " << error << ": " << description << '\n';
+}
+
+GLuint compileShader(GLenum type, const char* source) {
+    const GLuint shader = glCreateShader(type);
+    glShaderSource(shader, 1, &source, nullptr);
+    glCompileShader(shader);
+
+    GLint ok = GL_FALSE;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        GLint length = 0;
+        glGetShaderiv(shader, GL_INFO_LOG_LENGTH, &length);
+        std::string log(static_cast<std::size_t>(length), '\0');
+        glGetShaderInfoLog(shader, length, nullptr, log.data());
+        glDeleteShader(shader);
+        throw std::runtime_error("Shader compile failed: " + log);
+    }
+
+    return shader;
+}
+
+GLuint createProgram(const char* vertexSource, const char* fragmentSource) {
+    const GLuint vertexShader = compileShader(GL_VERTEX_SHADER, vertexSource);
+    const GLuint fragmentShader = compileShader(GL_FRAGMENT_SHADER, fragmentSource);
+    const GLuint program = glCreateProgram();
+    glAttachShader(program, vertexShader);
+    glAttachShader(program, fragmentShader);
+    glLinkProgram(program);
+    glDeleteShader(vertexShader);
+    glDeleteShader(fragmentShader);
+
+    GLint ok = GL_FALSE;
+    glGetProgramiv(program, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        GLint length = 0;
+        glGetProgramiv(program, GL_INFO_LOG_LENGTH, &length);
+        std::string log(static_cast<std::size_t>(length), '\0');
+        glGetProgramInfoLog(program, length, nullptr, log.data());
+        glDeleteProgram(program);
+        throw std::runtime_error("Program link failed: " + log);
+    }
+
+    return program;
+}
+
+void resetCameraToBounds(ViewerState& state, const Bounds& bounds) {
+    const glm::vec3 center = 0.5f * (bounds.min + bounds.max);
+    const float radius = std::max(0.001f, 0.5f * glm::length(bounds.max - bounds.min));
+    state.camera.target = center;
+    state.camera.distance = radius * 2.7f;
+    state.camera.yaw = 0.75f;
+    state.camera.pitch = 0.45f;
+    state.modelRotation = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+}
+
+float boundsRadius(const Bounds& bounds) {
+    return std::max(0.001f, 0.5f * glm::length(bounds.max - bounds.min));
+}
+
+ClipPlane makeViewClipPlane(const ViewerState& state, const Bounds& bounds) {
+    const glm::vec3 cameraForward = glm::normalize(state.camera.target - state.camera.position());
+    const glm::vec3 objectNormal = glm::normalize(glm::inverse(state.modelRotation) * cameraForward);
+    return ClipPlane{
+        state.enableClip,
+        objectNormal,
+        state.clipPosition * boundsRadius(bounds),
+    };
+}
+
+ClipCacheKey makeClipCacheKey(const ClipPlane& clip) {
+    return ClipCacheKey{clip.enabled, clip.offset, clip.normal};
+}
+
+bool clipCacheChanged(const ClipCacheKey& a, const ClipCacheKey& b) {
+    if (a.enabled != b.enabled) {
+        return true;
+    }
+    if (!a.enabled) {
+        return false;
+    }
+    return std::abs(a.offset - b.offset) > 1.0e-5f ||
+           glm::length(a.objectNormal - b.objectNormal) > 1.0e-5f;
+}
+
+void updateCameraFromInput(GLFWwindow* window, ViewerState& state, float viewportWidth, float viewportHeight) {
+    static bool hadCursor = false;
+    static double lastX = 0.0;
+    static double lastY = 0.0;
+
+    double x = 0.0;
+    double y = 0.0;
+    glfwGetCursorPos(window, &x, &y);
+    const double oldX = lastX;
+    const double oldY = lastY;
+
+    ImGuiIO& io = ImGui::GetIO();
+    if (!hadCursor) {
+        lastX = x;
+        lastY = y;
+        hadCursor = true;
+    }
+
+    const double dx = x - lastX;
+    const double dy = y - lastY;
+    lastX = x;
+    lastY = y;
+
+    if (io.WantCaptureMouse) {
+        return;
+    }
+
+    if (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS) {
+        const glm::vec3 eye = state.camera.position();
+        const glm::vec3 forward = glm::normalize(state.camera.target - eye);
+        glm::vec3 right = glm::cross(forward, glm::vec3(0.0f, 1.0f, 0.0f));
+        if (glm::dot(right, right) < 1.0e-12f) {
+            right = glm::vec3(1.0f, 0.0f, 0.0f);
+        } else {
+            right = glm::normalize(right);
+        }
+        const glm::vec3 up = glm::normalize(glm::cross(right, forward));
+        const glm::quat rotateHorizontal = glm::angleAxis(static_cast<float>(dx) * 0.006f, up);
+        const glm::quat rotateVertical = glm::angleAxis(static_cast<float>(dy) * 0.006f, right);
+        state.modelRotation = glm::normalize(rotateVertical * rotateHorizontal * state.modelRotation);
+    }
+
+    if (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_MIDDLE) == GLFW_PRESS) {
+        const glm::vec3 eye = state.camera.position();
+        const glm::mat4 view = glm::lookAt(eye, state.camera.target, glm::vec3(0.0f, 1.0f, 0.0f));
+        const glm::mat4 proj = glm::perspective(glm::radians(45.0f),
+                                                viewportWidth / std::max(1.0f, viewportHeight),
+                                                0.001f,
+                                                std::max(1000.0f, state.camera.distance * 20.0f));
+        const glm::vec4 viewport(0.0f, 0.0f, viewportWidth, viewportHeight);
+        const float targetDepth = glm::project(state.camera.target, view, proj, viewport).z;
+        const glm::vec3 oldWorld = glm::unProject(
+            glm::vec3(static_cast<float>(oldX),
+                      viewportHeight - static_cast<float>(oldY),
+                      targetDepth),
+            view,
+            proj,
+            viewport);
+        const glm::vec3 newWorld = glm::unProject(
+            glm::vec3(static_cast<float>(x),
+                      viewportHeight - static_cast<float>(y),
+                      targetDepth),
+            view,
+            proj,
+            viewport);
+        state.camera.target += oldWorld - newWorld;
+    }
+
+    if (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS) {
+        const float factor = std::pow(1.01f, static_cast<float>(dy));
+        state.camera.distance = std::max(0.001f, state.camera.distance * factor);
+    }
+}
+
+void scrollCallback(GLFWwindow* window, double, double yOffset) {
+    auto* state = static_cast<ViewerState*>(glfwGetWindowUserPointer(window));
+    if (!state || ImGui::GetIO().WantCaptureMouse) {
+        return;
+    }
+    const float factor = std::pow(0.88f, static_cast<float>(yOffset));
+    state->camera.distance = std::max(0.001f, state->camera.distance * factor);
+}
+
+const char* kVertexShader = R"GLSL(
+#version 450 core
+layout(location = 0) in vec3 inPosition;
+layout(location = 1) in vec3 inNormal;
+
+uniform mat4 uMvp;
+uniform mat4 uModel;
+
+out vec3 vWorldPosition;
+out vec3 vNormal;
+
+void main() {
+    vec4 worldPosition = uModel * vec4(inPosition, 1.0);
+    vWorldPosition = worldPosition.xyz;
+    vNormal = mat3(uModel) * inNormal;
+    gl_Position = uMvp * vec4(inPosition, 1.0);
+}
+)GLSL";
+
+const char* kFragmentShader = R"GLSL(
+#version 450 core
+in vec3 vWorldPosition;
+in vec3 vNormal;
+
+uniform vec3 uColor;
+uniform vec3 uCameraPosition;
+uniform int uUseLighting;
+
+out vec4 outColor;
+
+void main() {
+    if (uUseLighting == 0) {
+        outColor = vec4(uColor, 1.0);
+        return;
+    }
+
+    vec3 n = normalize(vNormal);
+    vec3 viewDir = normalize(uCameraPosition - vWorldPosition);
+    n = faceforward(n, -viewDir, n);
+    vec3 lightDir = normalize(vec3(0.35, 0.75, 0.55));
+    float diffuse = max(dot(n, lightDir), 0.0);
+    float rim = pow(max(1.0 - abs(dot(n, viewDir)), 0.0), 2.0);
+    vec3 color = uColor * (0.38 + 0.62 * diffuse) + vec3(0.18, 0.22, 0.26) * rim;
+    outColor = vec4(color, 1.0);
+}
+)GLSL";
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const std::string meshPath = argc > 1 ? argv[1] : "input/cow.mesh";
+    const auto hasArgument = [&](const std::string& argument) {
+        for (int i = 2; i < argc; ++i) {
+            if (argv[i] != nullptr && argument == argv[i]) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const bool extractOnly = hasArgument("--extract-only");
+    const bool clipComputeSmoke = hasArgument("--clip-compute-smoke");
+
+    try {
+        meshblock::Mesh mesh(meshPath);
+        const RenderSource renderSource = buildRenderSource(mesh.positions(), mesh.cells());
+        RenderMesh render;
+        std::vector<uint8_t> visibleCells;
+        rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
+        if (render.vertices.empty()) {
+            throw std::runtime_error("No boundary faces were extracted from the mesh");
+        }
+
+        if (extractOnly) {
+            std::cout << "Mesh render extraction\n";
+            std::cout << "  file: " << meshPath << '\n';
+            std::cout << "  vertices: " << mesh.positions().size() << '\n';
+            std::cout << "  cells: " << mesh.cells().size() << '\n';
+            std::cout << "  boundary faces: " << render.boundaryFaces << '\n';
+            std::cout << "  render vertices: " << render.vertices.size() << '\n';
+            std::cout << "  triangle indices: " << render.triangleIndices.size() << '\n';
+            std::cout << "  line indices: " << render.lineIndices.size() << '\n';
+            return 0;
+        }
+
+        glfwSetErrorCallback(glfwErrorCallback);
+        if (!glfwInit()) {
+            throw std::runtime_error("Failed to initialize GLFW");
+        }
+
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 5);
+        glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+        glfwWindowHint(GLFW_OPENGL_DEBUG_CONTEXT, GLFW_TRUE);
+        if (clipComputeSmoke) {
+            glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+        }
+
+        GLFWwindow* window = glfwCreateWindow(1280, 800, "ProjectMesh Viewer", nullptr, nullptr);
+        if (!window) {
+            glfwTerminate();
+            throw std::runtime_error("Failed to create GLFW window");
+        }
+
+        glfwMakeContextCurrent(window);
+        glfwSwapInterval(1);
+
+        if (!gladLoadGLLoader(reinterpret_cast<GLADloadproc>(glfwGetProcAddress))) {
+            glfwDestroyWindow(window);
+            glfwTerminate();
+            throw std::runtime_error("Failed to load OpenGL with GLAD");
+        }
+
+        ViewerState state;
+        resetCameraToBounds(state, renderSource.bounds);
+        glfwSetWindowUserPointer(window, &state);
+        glfwSetScrollCallback(window, scrollCallback);
+
+        IMGUI_CHECKVERSION();
+        ImGui::CreateContext();
+        ImGui::GetIO().FontGlobalScale = 2.0f;
+        ImGui::StyleColorsDark();
+        ImGui_ImplGlfw_InitForOpenGL(window, true);
+        ImGui_ImplOpenGL3_Init("#version 450");
+
+        const GLuint program = createProgram(kVertexShader, kFragmentShader);
+        GpuMesh gpu = uploadRenderMesh(render);
+        GpuClipper gpuClipper;
+        bool gpuClipperAvailable = false;
+        try {
+            gpuClipper = createGpuClipper(renderSource);
+            gpuClipperAvailable = true;
+        } catch (const std::exception& e) {
+            std::cerr << "GPU clipping disabled: " << e.what() << '\n';
+        }
+        ClipCacheKey lastClipKey = makeClipCacheKey(ClipPlane{});
+
+        if (clipComputeSmoke) {
+            if (!gpuClipperAvailable) {
+                throw std::runtime_error("GPU clipping compute path is not available");
+            }
+            state.enableClip = true;
+            state.clipPosition = 0.0f;
+            const ClipPlane smokeClip = makeViewClipPlane(state, renderSource.bounds);
+            updateGpuMeshWithClipCompute(gpuClipper, gpu, render, smokeClip);
+            std::cout << "GPU clip compute smoke\n";
+            std::cout << "  file: " << meshPath << '\n';
+            std::cout << "  visible cells: " << render.visibleCells << '\n';
+            std::cout << "  visible faces: " << render.boundaryFaces << '\n';
+            std::cout << "  triangle indices: " << gpu.triangleIndexCount << '\n';
+            std::cout << "  line indices: " << gpu.lineIndexCount << '\n';
+
+            destroyGpuClipper(gpuClipper);
+            destroyGpuMesh(gpu);
+            glDeleteProgram(program);
+            ImGui_ImplOpenGL3_Shutdown();
+            ImGui_ImplGlfw_Shutdown();
+            ImGui::DestroyContext();
+            glfwDestroyWindow(window);
+            glfwTerminate();
+            return 0;
+        }
+
+        glEnable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+
+        while (!glfwWindowShouldClose(window)) {
+            glfwPollEvents();
+
+            int width = 0;
+            int height = 0;
+            glfwGetFramebufferSize(window, &width, &height);
+            height = std::max(height, 1);
+            width = std::max(width, 1);
+            updateCameraFromInput(window, state, static_cast<float>(width), static_cast<float>(height));
+
+            ImGui_ImplOpenGL3_NewFrame();
+            ImGui_ImplGlfw_NewFrame();
+            ImGui::NewFrame();
+
+            if (state.showStats) {
+                ImGui::Begin("Mesh", &state.showStats);
+                ImGui::Text("File: %s", meshPath.c_str());
+                ImGui::Text("Vertices: %zu", mesh.positions().size());
+                ImGui::Text("Hex cells: %zu", mesh.cells().size());
+                ImGui::Text("Visible cells: %u", render.visibleCells);
+                ImGui::Text("Visible faces: %u", render.boundaryFaces);
+                ImGui::Separator();
+                ImGui::Checkbox("Surface", &state.showSurface);
+                bool hideWire = !state.showWireframe;
+                if (ImGui::Checkbox("Hide wire", &hideWire)) {
+                    state.showWireframe = !hideWire;
+                }
+                if (ImGui::Checkbox("View clip", &state.enableClip) && state.enableClip) {
+                    state.clipPosition = -1.1f;
+                }
+                if (state.enableClip) {
+                    ImGui::SliderFloat("Clip position", &state.clipPosition, -1.1f, 1.1f, "%.3f");
+                }
+                ImGui::SliderFloat("Line width", &state.lineWidth, 1.0f, 4.0f, "%.1f");
+                ImGui::ColorEdit3("Surface color", glm::value_ptr(state.surfaceColor));
+                ImGui::ColorEdit3("Wire color", glm::value_ptr(state.wireColor));
+                if (ImGui::Button("Reset camera")) {
+                    resetCameraToBounds(state, renderSource.bounds);
+                }
+                ImGui::End();
+            }
+
+            const ClipPlane currentClip = state.enableClip ? makeViewClipPlane(state, renderSource.bounds) : ClipPlane{};
+            const ClipCacheKey currentClipKey = makeClipCacheKey(currentClip);
+            if (clipCacheChanged(lastClipKey, currentClipKey)) {
+                if (currentClip.enabled && gpuClipperAvailable) {
+                    updateGpuMeshWithClipCompute(gpuClipper, gpu, render, currentClip);
+                } else {
+                    rebuildRenderMesh(renderSource, currentClip, render, visibleCells);
+                    updateGpuMesh(gpu, render);
+                }
+                lastClipKey = currentClipKey;
+            }
+
+            const glm::vec3 eye = state.camera.position();
+            const glm::mat4 view = glm::lookAt(eye, state.camera.target, glm::vec3(0.0f, 1.0f, 0.0f));
+            const glm::mat4 proj = glm::perspective(glm::radians(45.0f),
+                                                    static_cast<float>(width) / static_cast<float>(height),
+                                                    0.001f,
+                                                    std::max(1000.0f, state.camera.distance * 20.0f));
+            const glm::vec3 modelCenter = 0.5f * (renderSource.bounds.min + renderSource.bounds.max);
+            const glm::mat4 model =
+                glm::translate(glm::mat4(1.0f), modelCenter) *
+                glm::mat4_cast(state.modelRotation) *
+                glm::translate(glm::mat4(1.0f), -modelCenter);
+            const glm::mat4 mvp = proj * view * model;
+
+            glViewport(0, 0, width, height);
+            glClearColor(0.12f, 0.14f, 0.16f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+            glUseProgram(program);
+            glUniformMatrix4fv(glGetUniformLocation(program, "uMvp"), 1, GL_FALSE, glm::value_ptr(mvp));
+            glUniformMatrix4fv(glGetUniformLocation(program, "uModel"), 1, GL_FALSE, glm::value_ptr(model));
+            glUniform3fv(glGetUniformLocation(program, "uCameraPosition"), 1, glm::value_ptr(eye));
+            glBindVertexArray(gpu.vao);
+
+            if (state.showSurface) {
+                glUniform3fv(glGetUniformLocation(program, "uColor"), 1, glm::value_ptr(state.surfaceColor));
+                glUniform1i(glGetUniformLocation(program, "uUseLighting"), 1);
+                glVertexArrayElementBuffer(gpu.vao, gpu.triangleEbo);
+                glEnable(GL_POLYGON_OFFSET_FILL);
+                glPolygonOffset(1.0f, 1.0f);
+                glDrawElements(GL_TRIANGLES, gpu.triangleIndexCount, GL_UNSIGNED_INT, nullptr);
+                glDisable(GL_POLYGON_OFFSET_FILL);
+            }
+
+            if (state.showWireframe) {
+                glUniform3fv(glGetUniformLocation(program, "uColor"), 1, glm::value_ptr(state.wireColor));
+                glUniform1i(glGetUniformLocation(program, "uUseLighting"), 0);
+                glLineWidth(state.lineWidth);
+                glDepthFunc(GL_LEQUAL);
+                glVertexArrayElementBuffer(gpu.vao, gpu.lineEbo);
+                glDrawElements(GL_LINES, gpu.lineIndexCount, GL_UNSIGNED_INT, nullptr);
+                glDepthFunc(GL_LESS);
+            }
+
+            ImGui::Render();
+            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+            glfwSwapBuffers(window);
+        }
+
+        destroyGpuMesh(gpu);
+        if (gpuClipperAvailable) {
+            destroyGpuClipper(gpuClipper);
+        }
+        glDeleteProgram(program);
+        ImGui_ImplOpenGL3_Shutdown();
+        ImGui_ImplGlfw_Shutdown();
+        ImGui::DestroyContext();
+        glfwDestroyWindow(window);
+        glfwTerminate();
+    } catch (const std::exception& e) {
+        std::cerr << "error: " << e.what() << '\n';
+        return 1;
+    }
+
+    return 0;
+}
