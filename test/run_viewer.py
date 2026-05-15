@@ -39,13 +39,45 @@ def viewer_executable(build_dir, config):
     return candidates[0]
 
 
+def configure_command(build_dir, device):
+    cmd = [
+        "cmake",
+        "-S",
+        ".",
+        "-B",
+        str(build_dir),
+        "-DPROJECTMESH_BUILD_VIEWER=ON",
+    ]
+    if device == "gpu":
+        cmd += [
+            "-DPROJECTMESH_ENABLE_CUDA=ON",
+            "-DCUDAToolkit_ROOT=D:/CUDA",
+            "-DCMAKE_CUDA_ARCHITECTURES=86",
+        ]
+        if Path("D:/CUDA").exists():
+            cmd += ["-T", "cuda=D:\\CUDA"]
+    else:
+        cmd += ["-DPROJECTMESH_ENABLE_CUDA=OFF"]
+    return cmd
+
+
 def main():
     parser = argparse.ArgumentParser(description="Build and launch the ProjectMesh OpenGL viewer.")
     parser.add_argument(
         "mesh",
         help="Input mesh file. A bare name such as cow.mesh resolves to input/cow.mesh.",
     )
-    parser.add_argument("--build-dir", default="build_cpu", help="CMake build directory.")
+    parser.add_argument(
+        "--device",
+        choices=["cpu", "gpu"],
+        default="gpu",
+        help="Build/run backend for subdivision. Defaults to gpu; use --device cpu for CPU fallback build.",
+    )
+    parser.add_argument(
+        "--build-dir",
+        default=None,
+        help="CMake build directory. Defaults to build_cuda for gpu and build_cpu for cpu.",
+    )
     parser.add_argument("--config", default="Release", help="CMake config for multi-config generators.")
     parser.add_argument("--skip-build", action="store_true", help="Skip CMake configure/build.")
     parser.add_argument(
@@ -57,21 +89,10 @@ def main():
 
     root = Path(__file__).resolve().parents[1]
     mesh_path = resolve_mesh_path(root, args.mesh)
-    build_dir = root / args.build_dir
+    build_dir = root / (args.build_dir or ("build_cuda" if args.device == "gpu" else "build_cpu"))
 
     if not args.skip_build:
-        run_command(
-            [
-                "cmake",
-                "-S",
-                ".",
-                "-B",
-                str(build_dir),
-                "-DPROJECTMESH_ENABLE_CUDA=OFF",
-                "-DPROJECTMESH_BUILD_VIEWER=ON",
-            ],
-            cwd=root,
-        )
+        run_command(configure_command(build_dir, args.device), cwd=root)
         run_command(
             [
                 "cmake",

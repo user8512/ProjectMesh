@@ -17,6 +17,7 @@ ProjectMesh 是一个面向六面体体网格的 C++/CUDA 原型项目。当前�
 - 支持六面体体网格 Catmull-Clark 体细分。
 - 支持 CPU 路径；未启用 CUDA 时，GPU API 会自动回退到 CPU 实现。
 - 支持 CUDA 路径，加速体心计算、局部 TCSR/TCSC 构建、单个 `MeshBlock` 上的细分点计算和 child hex 生成。
+- 支持 OpenGL/ImGui Mesh Workbench：导入 `.mesh`、导出当前网格、对当前网格执行一次细分，并在 GUI 中刷新显示。
 - 支持自动执行策略：
   - `clusterCount > 0`：显式使用指定块数。
   - `clusterCount == 0` 且 `cells <= singleBlockFastPathMaxCells`：单块 fast path，默认阈值 `2,000,000`。
@@ -98,13 +99,13 @@ cmake -S . -B build_cuda -G "Visual Studio 16 2019" -A x64 -T cuda="D:\CUDA" `
   -DCMAKE_CUDA_ARCHITECTURES=86
 ```
 
-## OpenGL Viewer
+## OpenGL Viewer / Mesh Workbench
 
 Viewer code is split into `ViewerApp` for the window/UI/draw loop and
 `ViewerRender` for render extraction, CPU clipping fallback, OpenGL buffers,
 and the GPU compute clipping path.
 
-`meshblock_viewer` 是 OpenGL/ImGui 展示入口：读取全局 `verts + hexes`，构建可复用的渲染缓存，并用 OpenGL 绘制表面、线框和剖开的内部面。
+`meshblock_viewer` 是当前的基础 Mesh 操作应用。程序维护一个“当前网格” `meshblock::Mesh` 作为 source of truth；OpenGL 顶点缓冲、可见 cell 缓存和剖切结果都只是从当前网格派生出来的渲染缓存。导入新网格或细分完成后，当前网格会被替换，GUI 展示也会同步重建。
 
 运行示例：
 
@@ -112,7 +113,20 @@ and the GPU compute clipping path.
 python test\run_viewer.py cow.mesh
 ```
 
-命令行 smoke test 不创建窗口，只验证 mesh 读取和边界面提取：
+`run_viewer.py` 默认使用 CUDA 构建目录 `build_cuda`，并以 `--device gpu` 配置 viewer。需要纯 CPU 构建时显式传入 `--device cpu`，此时使用 `build_cpu`：
+
+```powershell
+python test\run_viewer.py cow.mesh --device cpu
+```
+
+常用参数：
+
+- `--device gpu|cpu`：选择 CUDA 或 CPU 构建；默认 `gpu`。
+- `--build-dir`：覆盖构建目录；未指定时 GPU 使用 `build_cuda`，CPU 使用 `build_cpu`。
+- `--skip-build`：跳过 CMake configure/build，直接运行已有 viewer。
+- `--extract-only`：不创建窗口，只加载 mesh 并验证渲染边界面提取，适合命令行 smoke test；该模式不会测试 GUI 按钮。
+
+`--extract-only` 示例：
 
 ```powershell
 python test\run_viewer.py cow.mesh --extract-only
@@ -120,6 +134,9 @@ python test\run_viewer.py cow.mesh --extract-only
 
 当前 viewer 支持：
 
+- `Import`：弹出 Windows 文件选择窗口，读取 `.mesh` 并覆盖为当前网格。
+- `Export`：弹出 Windows 保存窗口，把当前网格写出为 `.mesh`；未输入扩展名时自动补 `.mesh`。
+- `Subdiv`：对当前网格执行一次 `Mesh::catmullClarkSubdivideGpu()`。小网格走单块 fast path，大网格按当前策略自动分块；CUDA 未启用时 GPU API 自动回退到 CPU。细分成功后结果覆盖为当前网格，保留当前观察角度并重建渲染缓存。
 - 外表面 shaded rendering。
 - 边界线框 overlay。
 - 鼠标左键旋转网格，中键平移视图，右键缩放，滚轮缩放。
@@ -128,13 +145,13 @@ python test\run_viewer.py cow.mesh --extract-only
 
 View clipping keeps the cut-open internal faces visible. The hot clipping path uses OpenGL compute shaders for cell visibility, face counting, and render-buffer emission; a CPU fallback remains in `ViewerRender`.
 
+为降低大网格细分时的峰值内存，viewer 在执行 `Subdiv` 前会尽量释放可重建的渲染缓存、OpenGL buffer、可见 cell scratch 和 GPU clipping cache。当前细分仍在 UI 线程同步执行，执行期间窗口会短暂阻塞；后续可优化为后台 worker、进度显示和取消机制。
+
 GPU clipping smoke test:
 
 ```powershell
-build_cpu\Release\meshblock_viewer.exe input\cow.mesh --clip-compute-smoke
+build_cuda\Release\meshblock_viewer.exe input\cow.mesh --clip-compute-smoke
 ```
-
-Planned integrated-app direction: keep a single in-memory current `meshblock::Mesh` as the source of truth for loading, block inspection, subdivision, and display. Viewer render data should be treated as a cache rebuilt from the current mesh after load/subdivision.
 
 ## 测试脚本
 

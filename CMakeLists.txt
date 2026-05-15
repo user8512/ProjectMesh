@@ -169,4 +169,10 @@ if(PROJECTMESH_BUILD_VIEWER)
             glad
             imgui
     )
+    if(WIN32)
+        target_link_libraries(meshblock_viewer
+            PRIVATE
+                comdlg32
+        )
+    endif()
 endif()

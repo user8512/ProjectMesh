@@ -21,6 +21,7 @@
 #include <glm/gtc/type_ptr.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +30,11 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <commdlg.h>
+#endif
 
 namespace {
 
@@ -62,12 +68,19 @@ struct ViewerState {
     float lineWidth = 1.0f;
     glm::vec3 surfaceColor = glm::vec3(0.70f, 0.76f, 0.82f);
     glm::vec3 wireColor = glm::vec3(0.05f, 0.07f, 0.09f);
+    uint32_t subdivisionLevel = 0;
+    std::string operationStatus = "Ready";
 };
 
 struct ClipCacheKey {
     bool enabled = false;
     float offset = 0.0f;
     glm::vec3 objectNormal = glm::vec3(0.0f);
+};
+
+enum class ViewResetMode {
+    Reset,
+    Retarget,
 };
 
 void glfwErrorCallback(int error, const char* description) {
@@ -127,6 +140,13 @@ void resetCameraToBounds(ViewerState& state, const Bounds& bounds) {
     state.modelRotation = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
 }
 
+void retargetCameraToBounds(ViewerState& state, const Bounds& bounds) {
+    const glm::vec3 center = 0.5f * (bounds.min + bounds.max);
+    const float radius = std::max(0.001f, 0.5f * glm::length(bounds.max - bounds.min));
+    state.camera.target = center;
+    state.camera.distance = std::max(state.camera.distance, radius * 2.7f);
+}
+
 float boundsRadius(const Bounds& bounds) {
     return std::max(0.001f, 0.5f * glm::length(bounds.max - bounds.min));
 }
@@ -154,6 +174,135 @@ bool clipCacheChanged(const ClipCacheKey& a, const ClipCacheKey& b) {
     }
     return std::abs(a.offset - b.offset) > 1.0e-5f ||
            glm::length(a.objectNormal - b.objectNormal) > 1.0e-5f;
+}
+
+bool recreateGpuClipper(const RenderSource& source, GpuClipper& clipper, bool& available) {
+    if (available) {
+        destroyGpuClipper(clipper);
+        available = false;
+    }
+
+    try {
+        clipper = createGpuClipper(source);
+        available = true;
+    } catch (const std::exception& e) {
+        std::cerr << "GPU clipping disabled: " << e.what() << '\n';
+    }
+    return available;
+}
+
+GpuMesh uploadOrUpdateGpuMesh(GpuMesh gpu, const RenderMesh& render) {
+    if (gpu.vao == 0) {
+        return uploadRenderMesh(render);
+    }
+    updateGpuMesh(gpu, render);
+    return gpu;
+}
+
+void releaseRenderCaches(RenderSource& source,
+                         RenderMesh& render,
+                         std::vector<uint8_t>& visibleCells,
+                         GpuMesh& gpu,
+                         GpuClipper& clipper,
+                         bool& clipperAvailable) {
+    if (clipperAvailable) {
+        destroyGpuClipper(clipper);
+        clipperAvailable = false;
+    }
+    destroyGpuMesh(gpu);
+
+    source = {};
+    RenderMesh emptyRender;
+    render = std::move(emptyRender);
+
+    std::vector<uint8_t>().swap(visibleCells);
+}
+
+void rebuildViewerCaches(const meshblock::Mesh& mesh,
+                         ViewerState& state,
+                         ViewResetMode viewReset,
+                         RenderSource& source,
+                         RenderMesh& render,
+                         std::vector<uint8_t>& visibleCells,
+                         GpuMesh& gpu,
+                         GpuClipper& clipper,
+                         bool& clipperAvailable,
+                         ClipCacheKey& lastClipKey) {
+    source = buildRenderSource(mesh.positions(), mesh.cells());
+    rebuildRenderMesh(source, ClipPlane{}, render, visibleCells);
+    if (render.vertices.empty()) {
+        throw std::runtime_error("No boundary faces were extracted from the mesh");
+    }
+
+    if (viewReset == ViewResetMode::Reset) {
+        resetCameraToBounds(state, source.bounds);
+    } else {
+        retargetCameraToBounds(state, source.bounds);
+    }
+
+    gpu = uploadOrUpdateGpuMesh(gpu, render);
+    recreateGpuClipper(source, clipper, clipperAvailable);
+
+    const ClipPlane activeClip = state.enableClip ? makeViewClipPlane(state, source.bounds) : ClipPlane{};
+    if (activeClip.enabled && clipperAvailable) {
+        updateGpuMeshWithClipCompute(clipper, gpu, render, activeClip);
+    } else if (activeClip.enabled) {
+        rebuildRenderMesh(source, activeClip, render, visibleCells);
+        updateGpuMesh(gpu, render);
+    }
+    lastClipKey = makeClipCacheKey(activeClip);
+}
+
+bool hasFileExtension(const std::string& path) {
+    const std::size_t slash = path.find_last_of("/\\");
+    const std::size_t dot = path.find_last_of('.');
+    return dot != std::string::npos && (slash == std::string::npos || dot > slash);
+}
+
+std::string withMeshExtension(std::string path) {
+    if (!path.empty() && !hasFileExtension(path)) {
+        path += ".mesh";
+    }
+    return path;
+}
+
+std::string chooseImportMeshFile() {
+#ifdef _WIN32
+    std::array<char, 4096> fileName{};
+    OPENFILENAMEA ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.lpstrFile = fileName.data();
+    ofn.nMaxFile = static_cast<DWORD>(fileName.size());
+    ofn.lpstrFilter = "Mesh files (*.mesh)\0*.mesh\0All files (*.*)\0*.*\0";
+    ofn.nFilterIndex = 1;
+    ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (GetOpenFileNameA(&ofn) != FALSE) {
+        return fileName.data();
+    }
+    return {};
+#else
+    return {};
+#endif
+}
+
+std::string chooseExportMeshFile() {
+#ifdef _WIN32
+    std::array<char, 4096> fileName{};
+    OPENFILENAMEA ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.lpstrFile = fileName.data();
+    ofn.nMaxFile = static_cast<DWORD>(fileName.size());
+    ofn.lpstrFilter = "Mesh files (*.mesh)\0*.mesh\0All files (*.*)\0*.*\0";
+    ofn.lpstrDefExt = "mesh";
+    ofn.nFilterIndex = 1;
+    ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (GetSaveFileNameA(&ofn) != FALSE) {
+        return withMeshExtension(fileName.data());
+    }
+    return {};
+#else
+    return {};
+#endif
 }
 
 void updateCameraFromInput(GLFWwindow* window, ViewerState& state, float viewportWidth, float viewportHeight) {
@@ -289,7 +438,7 @@ void main() {
 } // namespace
 
 int main(int argc, char** argv) {
-    const std::string meshPath = argc > 1 ? argv[1] : "input/cow.mesh";
+    std::string currentMeshPath = argc > 1 ? argv[1] : "input/cow.mesh";
     const auto hasArgument = [&](const std::string& argument) {
         for (int i = 2; i < argc; ++i) {
             if (argv[i] != nullptr && argument == argv[i]) {
@@ -302,8 +451,8 @@ int main(int argc, char** argv) {
     const bool clipComputeSmoke = hasArgument("--clip-compute-smoke");
 
     try {
-        meshblock::Mesh mesh(meshPath);
-        const RenderSource renderSource = buildRenderSource(mesh.positions(), mesh.cells());
+        meshblock::Mesh mesh(currentMeshPath);
+        RenderSource renderSource = buildRenderSource(mesh.positions(), mesh.cells());
         RenderMesh render;
         std::vector<uint8_t> visibleCells;
         rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
@@ -313,7 +462,7 @@ int main(int argc, char** argv) {
 
         if (extractOnly) {
             std::cout << "Mesh render extraction\n";
-            std::cout << "  file: " << meshPath << '\n';
+            std::cout << "  file: " << currentMeshPath << '\n';
             std::cout << "  vertices: " << mesh.positions().size() << '\n';
             std::cout << "  cells: " << mesh.cells().size() << '\n';
             std::cout << "  boundary faces: " << render.boundaryFaces << '\n';
@@ -367,12 +516,7 @@ int main(int argc, char** argv) {
         GpuMesh gpu = uploadRenderMesh(render);
         GpuClipper gpuClipper;
         bool gpuClipperAvailable = false;
-        try {
-            gpuClipper = createGpuClipper(renderSource);
-            gpuClipperAvailable = true;
-        } catch (const std::exception& e) {
-            std::cerr << "GPU clipping disabled: " << e.what() << '\n';
-        }
+        recreateGpuClipper(renderSource, gpuClipper, gpuClipperAvailable);
         ClipCacheKey lastClipKey = makeClipCacheKey(ClipPlane{});
 
         if (clipComputeSmoke) {
@@ -384,7 +528,7 @@ int main(int argc, char** argv) {
             const ClipPlane smokeClip = makeViewClipPlane(state, renderSource.bounds);
             updateGpuMeshWithClipCompute(gpuClipper, gpu, render, smokeClip);
             std::cout << "GPU clip compute smoke\n";
-            std::cout << "  file: " << meshPath << '\n';
+            std::cout << "  file: " << currentMeshPath << '\n';
             std::cout << "  visible cells: " << render.visibleCells << '\n';
             std::cout << "  visible faces: " << render.boundaryFaces << '\n';
             std::cout << "  triangle indices: " << gpu.triangleIndexCount << '\n';
@@ -420,11 +564,113 @@ int main(int argc, char** argv) {
 
             if (state.showStats) {
                 ImGui::Begin("Mesh", &state.showStats);
-                ImGui::Text("File: %s", meshPath.c_str());
+                ImGui::Text("File: %s", currentMeshPath.c_str());
+                ImGui::Text("Subdivision level: %u", state.subdivisionLevel);
                 ImGui::Text("Vertices: %zu", mesh.positions().size());
                 ImGui::Text("Hex cells: %zu", mesh.cells().size());
                 ImGui::Text("Visible cells: %u", render.visibleCells);
                 ImGui::Text("Visible faces: %u", render.boundaryFaces);
+                ImGui::Separator();
+                if (ImGui::Button("Import")) {
+                    const std::string path = chooseImportMeshFile();
+                    if (!path.empty()) {
+                        try {
+                            meshblock::Mesh imported(path);
+                            RenderSource newSource = buildRenderSource(imported.positions(), imported.cells());
+                            RenderMesh newRender;
+                            std::vector<uint8_t> newVisibleCells;
+                            rebuildRenderMesh(newSource, ClipPlane{}, newRender, newVisibleCells);
+                            if (newRender.vertices.empty()) {
+                                throw std::runtime_error("No boundary faces were extracted from the imported mesh");
+                            }
+
+                            releaseRenderCaches(
+                                renderSource,
+                                render,
+                                visibleCells,
+                                gpu,
+                                gpuClipper,
+                                gpuClipperAvailable);
+                            mesh = std::move(imported);
+                            currentMeshPath = path;
+                            state.subdivisionLevel = 0;
+                            renderSource = buildRenderSource(mesh.positions(), mesh.cells());
+                            render = std::move(newRender);
+                            visibleCells = std::move(newVisibleCells);
+                            render.bounds = renderSource.bounds;
+                            resetCameraToBounds(state, renderSource.bounds);
+                            gpu = uploadRenderMesh(render);
+                            recreateGpuClipper(renderSource, gpuClipper, gpuClipperAvailable);
+                            lastClipKey = makeClipCacheKey(ClipPlane{});
+                            state.operationStatus = "Imported mesh";
+                        } catch (const std::exception& e) {
+                            state.operationStatus = std::string("Import failed: ") + e.what();
+                            std::cerr << state.operationStatus << '\n';
+                        }
+                    }
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Export")) {
+                    const std::string path = chooseExportMeshFile();
+                    if (!path.empty()) {
+                        try {
+                            mesh.saveMeshFile(path);
+                            state.operationStatus = "Exported mesh";
+                        } catch (const std::exception& e) {
+                            state.operationStatus = std::string("Export failed: ") + e.what();
+                            std::cerr << state.operationStatus << '\n';
+                        }
+                    }
+                }
+                ImGui::Separator();
+                if (ImGui::Button("Subdiv")) {
+                    try {
+                        releaseRenderCaches(
+                            renderSource,
+                            render,
+                            visibleCells,
+                            gpu,
+                            gpuClipper,
+                            gpuClipperAvailable);
+                        meshblock::MeshSubdivisionTiming timing;
+                        meshblock::Mesh subdivided = mesh.catmullClarkSubdivideGpu(&timing);
+                        mesh = std::move(subdivided);
+                        rebuildViewerCaches(
+                            mesh,
+                            state,
+                            ViewResetMode::Retarget,
+                            renderSource,
+                            render,
+                            visibleCells,
+                            gpu,
+                            gpuClipper,
+                            gpuClipperAvailable,
+                            lastClipKey);
+                        ++state.subdivisionLevel;
+                        state.operationStatus = "Subdiv complete: " + std::to_string(timing.totalMs) + " ms";
+                    } catch (const std::exception& e) {
+                        if (gpu.vao == 0) {
+                            try {
+                                rebuildViewerCaches(
+                                    mesh,
+                                    state,
+                                    ViewResetMode::Retarget,
+                                    renderSource,
+                                    render,
+                                    visibleCells,
+                                    gpu,
+                                    gpuClipper,
+                                    gpuClipperAvailable,
+                                    lastClipKey);
+                            } catch (const std::exception& rebuildError) {
+                                std::cerr << "Failed to restore render caches: " << rebuildError.what() << '\n';
+                            }
+                        }
+                        state.operationStatus = std::string("Subdiv failed: ") + e.what();
+                        std::cerr << state.operationStatus << '\n';
+                    }
+                }
+                ImGui::Text("Status: %s", state.operationStatus.c_str());
                 ImGui::Separator();
                 ImGui::Checkbox("Surface", &state.showSurface);
                 bool hideWire = !state.showWireframe;
