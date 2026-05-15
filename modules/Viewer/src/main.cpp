@@ -55,6 +55,20 @@ struct RenderMesh {
     Bounds bounds;
 };
 
+struct SourceFace {
+    std::array<uint32_t, 4> verts{};
+    uint32_t incidentOffset = 0;
+    uint32_t incidentCount = 0;
+};
+
+struct RenderSource {
+    std::vector<glm::vec3> positions;
+    const std::vector<MeshBlock::Hex>* cells = nullptr;
+    std::vector<SourceFace> faces;
+    std::vector<uint32_t> faceCells;
+    Bounds bounds;
+};
+
 struct FaceKey {
     std::array<uint32_t, 4> verts{};
 
@@ -76,7 +90,13 @@ struct FaceKeyHash {
 
 struct FaceOccurrence {
     std::array<uint32_t, 4> verts{};
-    uint32_t count = 0;
+    uint32_t incidentHead = std::numeric_limits<uint32_t>::max();
+    uint32_t incidentCount = 0;
+};
+
+struct FaceIncidentNode {
+    uint32_t cell = 0;
+    uint32_t next = std::numeric_limits<uint32_t>::max();
 };
 
 struct ClipPlane {
@@ -122,6 +142,12 @@ struct ViewerState {
     glm::vec3 wireColor = glm::vec3(0.05f, 0.07f, 0.09f);
 };
 
+struct ClipCacheKey {
+    bool enabled = false;
+    float offset = 0.0f;
+    glm::vec3 objectNormal = glm::vec3(0.0f);
+};
+
 const std::array<std::array<uint32_t, 4>, 6> kHexFaces = {{
     {{0, 3, 2, 1}},
     {{4, 5, 6, 7}},
@@ -157,80 +183,173 @@ glm::vec3 faceNormal(const std::array<glm::vec3, 4>& p) {
     return glm::normalize(n);
 }
 
-RenderMesh buildRenderMesh(const std::vector<Vec3>& positions,
-                           const std::vector<MeshBlock::Hex>& cells,
-                           const ClipPlane& clip) {
-    RenderMesh render;
+RenderSource buildRenderSource(const std::vector<Vec3>& positions,
+                               const std::vector<MeshBlock::Hex>& cells) {
+    RenderSource source;
+    source.cells = &cells;
     if (positions.empty() || cells.empty()) {
-        return render;
+        return source;
     }
 
+    source.positions.reserve(positions.size());
     for (const Vec3& p : positions) {
         const glm::vec3 gp = toGlm(p);
-        render.bounds.min = glm::min(render.bounds.min, gp);
-        render.bounds.max = glm::max(render.bounds.max, gp);
+        source.positions.push_back(gp);
+        source.bounds.min = glm::min(source.bounds.min, gp);
+        source.bounds.max = glm::max(source.bounds.max, gp);
     }
-    const glm::vec3 meshCenter = 0.5f * (render.bounds.min + render.bounds.max);
 
-    std::vector<uint8_t> visibleCells(cells.size(), 1);
+    std::unordered_map<FaceKey, uint32_t, FaceKeyHash> faceMap;
+    std::vector<FaceOccurrence> occurrences;
+    std::vector<FaceIncidentNode> incidentNodes;
+    faceMap.reserve(cells.size() * kHexFaces.size());
+    occurrences.reserve(cells.size() * 3);
+    incidentNodes.reserve(cells.size() * kHexFaces.size());
+
+    for (uint32_t cellId = 0; cellId < cells.size(); ++cellId) {
+        const MeshBlock::Hex& cell = cells[cellId];
+        for (const auto& face : kHexFaces) {
+            std::array<uint32_t, 4> faceVerts{};
+            for (uint32_t i = 0; i < 4; ++i) {
+                const uint32_t v = cell[face[i]];
+                if (v >= source.positions.size()) {
+                    throw std::runtime_error("Cell vertex index out of range while building render source");
+                }
+                faceVerts[i] = v;
+            }
+
+            const FaceKey key = makeFaceKey(faceVerts);
+            const auto found = faceMap.find(key);
+            if (found == faceMap.end()) {
+                const uint32_t faceId = static_cast<uint32_t>(occurrences.size());
+                faceMap.emplace(key, faceId);
+                FaceOccurrence occurrence;
+                occurrence.verts = faceVerts;
+                occurrence.incidentHead = static_cast<uint32_t>(incidentNodes.size());
+                occurrence.incidentCount = 1;
+                incidentNodes.push_back(FaceIncidentNode{cellId, std::numeric_limits<uint32_t>::max()});
+                occurrences.push_back(occurrence);
+            } else {
+                FaceOccurrence& occurrence = occurrences[found->second];
+                incidentNodes.push_back(FaceIncidentNode{
+                    cellId,
+                    occurrence.incidentHead,
+                });
+                occurrence.incidentHead = static_cast<uint32_t>(incidentNodes.size() - 1);
+                ++occurrence.incidentCount;
+            }
+        }
+    }
+
+    source.faces.reserve(occurrences.size());
+    uint64_t incidentTotal = 0;
+    for (const FaceOccurrence& occurrence : occurrences) {
+        incidentTotal += occurrence.incidentCount;
+    }
+    if (incidentTotal > std::numeric_limits<uint32_t>::max()) {
+        throw std::runtime_error("Render source face incidence exceeds 32-bit indexing");
+    }
+    source.faceCells.reserve(static_cast<std::size_t>(incidentTotal));
+
+    for (const FaceOccurrence& occurrence : occurrences) {
+        SourceFace face;
+        face.verts = occurrence.verts;
+        face.incidentOffset = static_cast<uint32_t>(source.faceCells.size());
+        face.incidentCount = occurrence.incidentCount;
+        for (uint32_t node = occurrence.incidentHead;
+             node != std::numeric_limits<uint32_t>::max();
+             node = incidentNodes[node].next) {
+            source.faceCells.push_back(incidentNodes[node].cell);
+        }
+        source.faces.push_back(face);
+    }
+
+    return source;
+}
+
+void rebuildRenderMesh(const RenderSource& source,
+                       const ClipPlane& clip,
+                       RenderMesh& render,
+                       std::vector<uint8_t>& visibleCells) {
+    render.vertices.clear();
+    render.triangleIndices.clear();
+    render.lineIndices.clear();
+    render.boundaryFaces = 0;
+    render.visibleCells = 0;
+    render.bounds = source.bounds;
+
+    const auto& cells = *source.cells;
+    if (source.positions.empty() || cells.empty()) {
+        return;
+    }
+
     if (clip.enabled) {
+        visibleCells.assign(cells.size(), 0);
+        const glm::vec3 meshCenter = 0.5f * (source.bounds.min + source.bounds.max);
         for (uint32_t cellId = 0; cellId < cells.size(); ++cellId) {
             const MeshBlock::Hex& cell = cells[cellId];
             bool visible = true;
             for (uint32_t v : cell) {
-                if (v >= positions.size()) {
+                if (v >= source.positions.size()) {
                     throw std::runtime_error("Cell vertex index out of range while clipping render mesh");
                 }
-                const float signedDistance = glm::dot(toGlm(positions[v]) - meshCenter, clip.normal) - clip.offset;
+                const float signedDistance = glm::dot(source.positions[v] - meshCenter, clip.normal) - clip.offset;
                 if (signedDistance < 0.0f) {
                     visible = false;
                     break;
                 }
             }
             visibleCells[cellId] = visible ? 1 : 0;
+            render.visibleCells += visible ? 1u : 0u;
         }
+    } else {
+        visibleCells.clear();
+        render.visibleCells = static_cast<uint32_t>(cells.size());
     }
 
-    std::unordered_map<FaceKey, FaceOccurrence, FaceKeyHash> faces;
-    faces.reserve(cells.size() * kHexFaces.size());
-
-    for (uint32_t cellId = 0; cellId < cells.size(); ++cellId) {
-        if (!visibleCells[cellId]) {
-            continue;
-        }
-        ++render.visibleCells;
-        const MeshBlock::Hex& cell = cells[cellId];
-        for (const auto& face : kHexFaces) {
-            std::array<uint32_t, 4> faceVerts{};
-            for (uint32_t i = 0; i < 4; ++i) {
-                const uint32_t v = cell[face[i]];
-                if (v >= positions.size()) {
-                    throw std::runtime_error("Cell vertex index out of range while building render mesh");
+    const auto visibleIncidentCountForFace = [&](const SourceFace& face) {
+        uint32_t visibleIncidentCount = 0;
+        if (clip.enabled) {
+            for (uint32_t i = 0; i < face.incidentCount; ++i) {
+                const uint32_t cellId = source.faceCells[face.incidentOffset + i];
+                visibleIncidentCount += visibleCells[cellId] ? 1u : 0u;
+                if (visibleIncidentCount > 1) {
+                    break;
                 }
-                faceVerts[i] = v;
             }
-
-            FaceOccurrence& occurrence = faces[makeFaceKey(faceVerts)];
-            if (occurrence.count == 0) {
-                occurrence.verts = faceVerts;
-            }
-            ++occurrence.count;
+        } else {
+            visibleIncidentCount = face.incidentCount;
         }
+        return visibleIncidentCount;
+    };
+
+    uint32_t visibleFaceCount = 0;
+    for (const SourceFace& face : source.faces) {
+        visibleFaceCount += visibleIncidentCountForFace(face) == 1 ? 1u : 0u;
+    }
+    render.boundaryFaces = visibleFaceCount;
+
+    const std::size_t vertexCount = static_cast<std::size_t>(visibleFaceCount) * 4;
+    const std::size_t triangleIndexCount = static_cast<std::size_t>(visibleFaceCount) * 6;
+    const std::size_t lineIndexCount = static_cast<std::size_t>(visibleFaceCount) * 8;
+    if (render.vertices.capacity() < vertexCount) {
+        render.vertices.reserve(vertexCount);
+    }
+    if (render.triangleIndices.capacity() < triangleIndexCount) {
+        render.triangleIndices.reserve(triangleIndexCount);
+    }
+    if (render.lineIndices.capacity() < lineIndexCount) {
+        render.lineIndices.reserve(lineIndexCount);
     }
 
-    render.vertices.reserve(faces.size() * 4);
-    render.triangleIndices.reserve(faces.size() * 6);
-    render.lineIndices.reserve(faces.size() * 8);
-
-    for (const auto& item : faces) {
-        const FaceOccurrence& occurrence = item.second;
-        if (occurrence.count != 1) {
+    for (const SourceFace& face : source.faces) {
+        if (visibleIncidentCountForFace(face) != 1) {
             continue;
         }
 
         std::array<glm::vec3, 4> p{};
         for (uint32_t i = 0; i < 4; ++i) {
-            p[i] = toGlm(positions[occurrence.verts[i]]);
+            p[i] = source.positions[face.verts[i]];
         }
 
         const glm::vec3 n = faceNormal(p);
@@ -249,10 +368,7 @@ RenderMesh buildRenderMesh(const std::vector<Vec3>& positions,
             base + 2, base + 3,
             base + 3, base + 0,
         });
-        ++render.boundaryFaces;
     }
-
-    return render;
 }
 
 GLuint compileShader(GLenum type, const char* source) {
@@ -380,6 +496,21 @@ ClipPlane makeViewClipPlane(const ViewerState& state, const Bounds& bounds) {
         objectNormal,
         state.clipPosition * boundsRadius(bounds),
     };
+}
+
+ClipCacheKey makeClipCacheKey(const ClipPlane& clip) {
+    return ClipCacheKey{clip.enabled, clip.offset, clip.normal};
+}
+
+bool clipCacheChanged(const ClipCacheKey& a, const ClipCacheKey& b) {
+    if (a.enabled != b.enabled) {
+        return true;
+    }
+    if (!a.enabled) {
+        return false;
+    }
+    return std::abs(a.offset - b.offset) > 1.0e-5f ||
+           glm::length(a.objectNormal - b.objectNormal) > 1.0e-5f;
 }
 
 void updateCameraFromInput(GLFWwindow* window, ViewerState& state, float viewportWidth, float viewportHeight) {
@@ -520,7 +651,10 @@ int main(int argc, char** argv) {
 
     try {
         meshblock::Mesh mesh(meshPath);
-        RenderMesh render = buildRenderMesh(mesh.positions(), mesh.cells(), ClipPlane{});
+        const RenderSource renderSource = buildRenderSource(mesh.positions(), mesh.cells());
+        RenderMesh render;
+        std::vector<uint8_t> visibleCells;
+        rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
         if (render.vertices.empty()) {
             throw std::runtime_error("No boundary faces were extracted from the mesh");
         }
@@ -563,7 +697,7 @@ int main(int argc, char** argv) {
         }
 
         ViewerState state;
-        resetCameraToBounds(state, render.bounds);
+        resetCameraToBounds(state, renderSource.bounds);
         glfwSetWindowUserPointer(window, &state);
         glfwSetScrollCallback(window, scrollCallback);
 
@@ -576,7 +710,7 @@ int main(int argc, char** argv) {
 
         const GLuint program = createProgram(kVertexShader, kFragmentShader);
         GpuMesh gpu = uploadRenderMesh(render);
-        bool wasClipEnabled = false;
+        ClipCacheKey lastClipKey = makeClipCacheKey(ClipPlane{});
 
         glEnable(GL_DEPTH_TEST);
         glDisable(GL_CULL_FACE);
@@ -618,15 +752,17 @@ int main(int argc, char** argv) {
                 ImGui::ColorEdit3("Surface color", glm::value_ptr(state.surfaceColor));
                 ImGui::ColorEdit3("Wire color", glm::value_ptr(state.wireColor));
                 if (ImGui::Button("Reset camera")) {
-                    resetCameraToBounds(state, render.bounds);
+                    resetCameraToBounds(state, renderSource.bounds);
                 }
                 ImGui::End();
             }
 
-            if (state.enableClip || wasClipEnabled) {
-                render = buildRenderMesh(mesh.positions(), mesh.cells(), makeViewClipPlane(state, render.bounds));
+            const ClipPlane currentClip = state.enableClip ? makeViewClipPlane(state, renderSource.bounds) : ClipPlane{};
+            const ClipCacheKey currentClipKey = makeClipCacheKey(currentClip);
+            if (clipCacheChanged(lastClipKey, currentClipKey)) {
+                rebuildRenderMesh(renderSource, currentClip, render, visibleCells);
                 updateGpuMesh(gpu, render);
-                wasClipEnabled = state.enableClip;
+                lastClipKey = currentClipKey;
             }
 
             const glm::vec3 eye = state.camera.position();
@@ -635,7 +771,7 @@ int main(int argc, char** argv) {
                                                     static_cast<float>(width) / static_cast<float>(height),
                                                     0.001f,
                                                     std::max(1000.0f, state.camera.distance * 20.0f));
-            const glm::vec3 modelCenter = 0.5f * (render.bounds.min + render.bounds.max);
+            const glm::vec3 modelCenter = 0.5f * (renderSource.bounds.min + renderSource.bounds.max);
             const glm::mat4 model =
                 glm::translate(glm::mat4(1.0f), modelCenter) *
                 glm::mat4_cast(state.modelRotation) *
