@@ -273,11 +273,14 @@ void rebuildViewerCaches(const meshblock::Mesh& mesh,
                          GpuClipper& clipper,
                          bool& clipperAvailable,
                          ClipCacheKey& lastClipKey,
-                         ViewerRebuildTiming* timing = nullptr) {
+                         ViewerRebuildTiming* timing = nullptr,
+                         const std::vector<std::array<uint32_t, 4>>* boundaryFaces = nullptr) {
     const auto totalBegin = std::chrono::steady_clock::now();
 
     const auto sourceBegin = std::chrono::steady_clock::now();
-    source = buildRenderSource(mesh.positions(), mesh.cells(), RenderSourceMode::SurfaceOnly);
+    source = boundaryFaces != nullptr
+        ? buildRenderSourceFromBoundaryFaces(mesh.positions(), *boundaryFaces)
+        : buildRenderSource(mesh.positions(), mesh.cells(), RenderSourceMode::SurfaceOnly);
     const auto sourceEnd = std::chrono::steady_clock::now();
 
     const auto renderBegin = std::chrono::steady_clock::now();
@@ -386,6 +389,7 @@ std::string writeSubdivisionTimingLog(const std::string& meshPath,
                                       std::size_t sourceCellCount,
                                       std::size_t subdividedVertexCount,
                                       std::size_t subdividedCellCount,
+                                      std::size_t boundaryFaceCount,
                                       double subdivideWallMs,
                                       const meshblock::MeshSubdivisionTiming& timing) {
     makeDirectoryIfNeeded("output");
@@ -408,6 +412,7 @@ std::string writeSubdivisionTimingLog(const std::string& meshPath,
     out << "  validation: PASS\n";
     out << "  subdivided vertices: " << subdividedVertexCount << '\n';
     out << "  subdivided cells:    " << subdividedCellCount << '\n';
+    out << "  boundary faces:      " << boundaryFaceCount << '\n';
     out << "  subdivided mesh output: skipped\n";
     if (timing.processedBlocks > 1) {
         out << "  clustering:       " << timing.buildBlocksMs << " ms\n";
@@ -678,6 +683,7 @@ int main(int argc, char** argv) {
     };
     const bool extractOnly = hasArgument("--extract-only");
     const bool clipComputeSmoke = hasArgument("--clip-compute-smoke");
+    const bool subdivExtractSmoke = hasArgument("--subdiv-extract-smoke");
 
     try {
         meshblock::Mesh mesh(currentMeshPath);
@@ -702,6 +708,28 @@ int main(int argc, char** argv) {
             std::cout << "  render vertices: " << render.vertices.size() << '\n';
             std::cout << "  triangle indices: " << render.triangleIndices.size() << '\n';
             std::cout << "  line indices: " << render.lineIndices.size() << '\n';
+            return 0;
+        }
+
+        if (subdivExtractSmoke) {
+            meshblock::MeshSubdivisionTiming timing;
+            meshblock::MeshSubdivisionWithBoundary subdivided = mesh.catmullClarkSubdivideGpuWithBoundary(&timing);
+            RenderSource subdivSource = buildRenderSourceFromBoundaryFaces(
+                subdivided.mesh.positions(),
+                subdivided.boundaryFaces);
+            RenderMesh subdivRender;
+            std::vector<uint8_t> subdivVisibleCells;
+            rebuildRenderMesh(subdivSource, ClipPlane{}, subdivRender, subdivVisibleCells);
+            std::cout << "Subdivision render extraction\n";
+            std::cout << "  file: " << currentMeshPath << '\n';
+            std::cout << "  source cells: " << mesh.cells().size() << '\n';
+            std::cout << "  subdivided vertices: " << subdivided.mesh.positions().size() << '\n';
+            std::cout << "  subdivided cells: " << subdivided.mesh.cells().size() << '\n';
+            std::cout << "  boundary faces: " << subdivRender.boundaryFaces << '\n';
+            std::cout << "  render vertices: " << subdivRender.vertices.size() << '\n';
+            std::cout << "  triangle indices: " << subdivRender.triangleIndices.size() << '\n';
+            std::cout << "  line indices: " << subdivRender.lineIndices.size() << '\n';
+            std::cout << "  subdivide mesh: " << timing.totalMs << " ms\n";
             return 0;
         }
 
@@ -875,7 +903,8 @@ int main(int argc, char** argv) {
                             gpuClipperAvailable);
                         meshblock::MeshSubdivisionTiming timing;
                         const auto subdivideBegin = std::chrono::steady_clock::now();
-                        meshblock::Mesh subdivided = mesh.catmullClarkSubdivideGpu(&timing);
+                        meshblock::MeshSubdivisionWithBoundary subdivided =
+                            mesh.catmullClarkSubdivideGpuWithBoundary(&timing);
                         const auto subdivideEnd = std::chrono::steady_clock::now();
                         const double subdivideWallMs =
                             std::chrono::duration<double, std::milli>(subdivideEnd - subdivideBegin).count();
@@ -883,11 +912,13 @@ int main(int argc, char** argv) {
                             currentMeshPath,
                             sourceVertexCount,
                             sourceCellCount,
-                            subdivided.positions().size(),
-                            subdivided.cells().size(),
+                            subdivided.mesh.positions().size(),
+                            subdivided.mesh.cells().size(),
+                            subdivided.boundaryFaces.size(),
                             subdivideWallMs,
                             timing);
-                        mesh = std::move(subdivided);
+                        const std::vector<std::array<uint32_t, 4>>& boundaryFaces = subdivided.boundaryFaces;
+                        mesh = std::move(subdivided.mesh);
                         ViewerRebuildTiming viewerTiming;
                         rebuildViewerCaches(
                             mesh,
@@ -900,7 +931,8 @@ int main(int argc, char** argv) {
                             gpuClipper,
                             gpuClipperAvailable,
                             lastClipKey,
-                            &viewerTiming);
+                            &viewerTiming,
+                            &boundaryFaces);
                         appendViewerRebuildTimingLog(logPath, viewerTiming);
                         ++state.subdivisionLevel;
                         state.operationStatus = "Subdiv complete: " + std::to_string(timing.totalMs) + " ms";

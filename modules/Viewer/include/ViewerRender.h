@@ -84,6 +84,9 @@ struct GpuClipper {
 RenderSource buildRenderSource(const std::vector<Vec3>& positions,
                                const std::vector<MeshBlock::Hex>& cells,
                                RenderSourceMode mode = RenderSourceMode::FullClipping);
+RenderSource buildRenderSourceFromBoundaryFaces(
+    const std::vector<Vec3>& positions,
+    const std::vector<std::array<uint32_t, 4>>& boundaryFaces);
 void rebuildRenderMesh(const RenderSource& source,
                        const ClipPlane& clip,
                        RenderMesh& render,

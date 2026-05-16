@@ -4,10 +4,13 @@
 #include "MeshBlockSubdivision.h"
 #include "clustering.h"
 
+#include <array>
 #include <string>
 #include <vector>
 
 namespace meshblock {
+
+struct MeshSubdivisionWithBoundary;
 
 struct MeshSubdivisionTiming {
     double totalMs = 0.0;
@@ -46,6 +49,7 @@ public:
                                   MeshSubdivisionTiming* timing) const;
     Mesh catmullClarkSubdivideGpu(std::vector<RawMeshBlock> rawBlocks,
                                   MeshSubdivisionTiming* timing) const;
+    MeshSubdivisionWithBoundary catmullClarkSubdivideGpuWithBoundary(MeshSubdivisionTiming* timing = nullptr) const;
     void clear();
     void printSummary() const;
 
@@ -63,7 +67,13 @@ private:
     // 3. 多 block 时逐块构建 TCSR/TCSC 并细分，再按全局 edge/face/cell slot 合并。
     Mesh catmullClarkSubdivideImpl(bool useGpu,
                                    MeshSubdivisionTiming* timing,
-                                   std::vector<RawMeshBlock>* precomputedBlocks = nullptr) const;
+                                   std::vector<RawMeshBlock>* precomputedBlocks = nullptr,
+                                   std::vector<std::array<uint32_t, 4>>* boundaryFaces = nullptr) const;
+};
+
+struct MeshSubdivisionWithBoundary {
+    Mesh mesh;
+    std::vector<std::array<uint32_t, 4>> boundaryFaces;
 };
 
 } // namespace meshblock

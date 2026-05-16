@@ -145,6 +145,18 @@ python test\run_viewer.py cow.mesh --extract-only
 
 View clipping keeps the cut-open internal faces visible. The hot clipping path uses OpenGL compute shaders for cell visibility, face counting, and render-buffer emission; a CPU fallback remains in `ViewerRender`.
 
+Large-mesh display notes:
+
+- GUI `Subdiv` now uses `Mesh::catmullClarkSubdivideGpuWithBoundary()`. Core subdivision returns both the new `Mesh` and the subdivided boundary quad faces, so normal post-subdivision display no longer scans every hex face to rediscover the outer surface.
+- `buildRenderSourceFromBoundaryFaces()` builds the normal surface render cache directly from those boundary faces and copies/remaps only boundary vertices. This makes normal display after large GUI subdivision proportional to visible boundary size instead of total cell count.
+- GUI subdivision timing is written to `output/subdiv_log/gui_subdiv_<timestamp>.log`. The log includes subdivision timing plus `Viewer post-subdiv` timing for surface-source build, render-mesh emission, OpenGL upload, and total viewer-cache rebuild.
+- Full exact clipping data is still built lazily on the first `View clip` activation. This preserves cut-open internal faces but can still be slow for 10M+ cell meshes because the current clipping cache is global.
+- Boundary-subdivision display smoke test:
+
+```powershell
+build_cuda\Release\meshblock_viewer.exe input\cow.mesh --subdiv-extract-smoke
+```
+
 为降低大网格细分时的峰值内存，viewer 在执行 `Subdiv` 前会尽量释放可重建的渲染缓存、OpenGL buffer、可见 cell scratch 和 GPU clipping cache。当前细分仍在 UI 线程同步执行，执行期间窗口会短暂阻塞；后续可优化为后台 worker、进度显示和取消机制。
 
 GPU clipping smoke test:

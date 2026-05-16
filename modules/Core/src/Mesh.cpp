@@ -428,7 +428,63 @@ struct ProcessedSubdivisionBlock {
     std::vector<Vec3> vertexPositions;
     std::vector<uint32_t> cellIds;
     std::vector<MeshBlock::Hex> cells;
+    std::vector<std::array<uint32_t, 4>> boundaryFaces;
 };
+
+constexpr uint32_t HEX_FACES[6][4] = {
+    {0, 3, 2, 1},
+    {4, 5, 6, 7},
+    {0, 1, 5, 4},
+    {1, 2, 6, 5},
+    {2, 3, 7, 6},
+    {3, 0, 4, 7}
+};
+
+uint32_t childIndexForParentFace(uint32_t parentFace, uint32_t u, uint32_t v) {
+    switch (parentFace) {
+    case 0: return v * 2 + u;
+    case 1: return 4 + v * 2 + u;
+    case 2: return v * 4 + u;
+    case 3: return v * 4 + 1 + u * 2;
+    case 4: return v * 4 + 2 + u;
+    case 5: return v * 4 + u * 2;
+    default:
+        throw std::runtime_error("Invalid parent face id while extracting subdivision boundary");
+    }
+}
+
+void appendSubdividedBoundaryFaces(const MeshBlock& parent,
+                                   const std::vector<MeshBlock::Hex>& globalChildCells,
+                                   std::vector<std::array<uint32_t, 4>>& boundaryFaces) {
+    if (parent.faceOnSurf.empty()) {
+        return;
+    }
+
+    for (uint32_t cell = 0; cell < parent.coreCellCount; ++cell) {
+        const uint32_t cellFaceBegin = parent.cellFacesOffset[cell];
+        for (uint32_t localFace = 0; localFace < 6; ++localFace) {
+            const uint32_t face = MeshBlock::decodeIndex(parent.cellFaces[cellFaceBegin + localFace]);
+            if (!parent.faceOnSurf[face]) {
+                continue;
+            }
+
+            for (uint32_t v = 0; v < 2; ++v) {
+                for (uint32_t u = 0; u < 2; ++u) {
+                    const uint32_t childCell = cell * 8 + childIndexForParentFace(localFace, u, v);
+                    if (childCell >= globalChildCells.size()) {
+                        throw std::runtime_error("Boundary child cell index out of range");
+                    }
+                    const MeshBlock::Hex& hex = globalChildCells[childCell];
+                    std::array<uint32_t, 4> quad{};
+                    for (uint32_t i = 0; i < 4; ++i) {
+                        quad[i] = hex[HEX_FACES[localFace][i]];
+                    }
+                    boundaryFaces.push_back(quad);
+                }
+            }
+        }
+    }
+}
 
 constexpr uint32_t GLOBAL_ID_PARALLEL_MIN_VERTS = 200000;
 
@@ -597,6 +653,8 @@ ProcessedSubdivisionBlock processSubdivisionBlock(RawMeshBlock rawBlock,
         }
     }
 
+    appendSubdividedBoundaryFaces(parent, processed.cells, processed.boundaryFaces);
+
     const auto remapEnd = std::chrono::steady_clock::now();
     const double remapMs = elapsedMs(remapBegin, remapEnd);
     processed.timing.globalIdsMs += remapMs;
@@ -629,7 +687,8 @@ Mesh singleBlockSubdivideFastPath(RawMeshBlock rawBlock,
                                   bool useGpu,
                                   const ClusteringParams& clusteringParams,
                                   MeshSubdivisionTiming& timing,
-                                  std::chrono::steady_clock::time_point totalBegin) {
+                                  std::chrono::steady_clock::time_point totalBegin,
+                                  std::vector<std::array<uint32_t, 4>>* boundaryFaces) {
     const auto blockBuildBegin = std::chrono::steady_clock::now();
     MeshBlock parent = makeMeshBlockForSubdivision(std::move(rawBlock));
     const auto blockBuildEnd = std::chrono::steady_clock::now();
@@ -641,6 +700,10 @@ Mesh singleBlockSubdivideFastPath(RawMeshBlock rawBlock,
         : meshblock::catmullClarkSubdivideCpuRaw(parent, &blockTiming);
     blockTiming.buildTcsrTcscMs += blockConnectivityMs;
     blockTiming.totalMs += blockConnectivityMs;
+    if (boundaryFaces != nullptr) {
+        boundaryFaces->clear();
+        appendSubdividedBoundaryFaces(parent, subdivided.cells, *boundaryFaces);
+    }
 
     Mesh result;
     const auto finalBuildBegin = std::chrono::steady_clock::now();
@@ -701,9 +764,13 @@ void Mesh::saveBlocks(const std::string& outputDirectory,
 
 Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
                                      MeshSubdivisionTiming* timing,
-                                     std::vector<RawMeshBlock>* precomputedBlocks) const {
+                                     std::vector<RawMeshBlock>* precomputedBlocks,
+                                     std::vector<std::array<uint32_t, 4>>* boundaryFaces) const {
     MeshSubdivisionTiming localTiming;
     const auto totalBegin = std::chrono::steady_clock::now();
+    if (boundaryFaces != nullptr) {
+        boundaryFaces->clear();
+    }
 
     const auto buildBlocksBegin = std::chrono::steady_clock::now();
     std::vector<RawMeshBlock> inputBlocks = precomputedBlocks != nullptr
@@ -721,7 +788,8 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
             useGpu,
             clusteringParams,
             localTiming,
-            totalBegin);
+            totalBegin,
+            boundaryFaces);
         if (timing != nullptr) {
             *timing = localTiming;
         }
@@ -774,6 +842,12 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
         }
         for (std::size_t i = 0; i < processed.cellIds.size(); ++i) {
             mergedCells[processed.cellIds[i]] = processed.cells[i];
+        }
+        if (boundaryFaces != nullptr) {
+            boundaryFaces->insert(
+                boundaryFaces->end(),
+                processed.boundaryFaces.begin(),
+                processed.boundaryFaces.end());
         }
         const auto mergeEnd = std::chrono::steady_clock::now();
         localTiming.mergeDedupMs += elapsedMs(mergeBegin, mergeEnd);
@@ -849,6 +923,12 @@ Mesh Mesh::catmullClarkSubdivideCpu(std::vector<RawMeshBlock> rawBlocks,
 Mesh Mesh::catmullClarkSubdivideGpu(std::vector<RawMeshBlock> rawBlocks,
                                     MeshSubdivisionTiming* timing) const {
     return catmullClarkSubdivideImpl(true, timing, &rawBlocks);
+}
+
+MeshSubdivisionWithBoundary Mesh::catmullClarkSubdivideGpuWithBoundary(MeshSubdivisionTiming* timing) const {
+    MeshSubdivisionWithBoundary result;
+    result.mesh = catmullClarkSubdivideImpl(true, timing, nullptr, &result.boundaryFaces);
+    return result;
 }
 
 void Mesh::printSummary() const {

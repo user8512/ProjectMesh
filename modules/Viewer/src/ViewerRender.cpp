@@ -148,6 +148,43 @@ RenderSource buildRenderSource(const std::vector<Vec3>& positions,
         source.bounds.max = glm::max(source.bounds.max, gp);
     }
 
+    if (mode == RenderSourceMode::SurfaceOnly) {
+        std::unordered_map<FaceKey, std::array<uint32_t, 4>, FaceKeyHash> boundaryFaces;
+        boundaryFaces.reserve(cells.size());
+
+        for (uint32_t cellId = 0; cellId < cells.size(); ++cellId) {
+            const MeshBlock::Hex& cell = cells[cellId];
+            for (const auto& face : kHexFaces) {
+                std::array<uint32_t, 4> faceVerts{};
+                for (uint32_t i = 0; i < 4; ++i) {
+                    const uint32_t v = cell[face[i]];
+                    if (v >= source.positions.size()) {
+                        throw std::runtime_error("Cell vertex index out of range while building render source");
+                    }
+                    faceVerts[i] = v;
+                }
+
+                const FaceKey key = makeFaceKey(faceVerts);
+                const auto found = boundaryFaces.find(key);
+                if (found == boundaryFaces.end()) {
+                    boundaryFaces.emplace(key, faceVerts);
+                } else {
+                    boundaryFaces.erase(found);
+                }
+            }
+        }
+
+        source.faces.reserve(boundaryFaces.size());
+        for (const auto& item : boundaryFaces) {
+            SourceFace face;
+            face.verts = item.second;
+            face.incidentOffset = 0;
+            face.incidentCount = 1;
+            source.faces.push_back(face);
+        }
+        return source;
+    }
+
     std::unordered_map<FaceKey, uint32_t, FaceKeyHash> faceMap;
     std::vector<FaceOccurrence> occurrences;
     std::vector<FaceIncidentNode> incidentNodes;
@@ -228,6 +265,47 @@ RenderSource buildRenderSource(const std::vector<Vec3>& positions,
     return source;
 }
 
+RenderSource buildRenderSourceFromBoundaryFaces(
+    const std::vector<Vec3>& positions,
+    const std::vector<std::array<uint32_t, 4>>& boundaryFaces) {
+    RenderSource source;
+    if (positions.empty() || boundaryFaces.empty()) {
+        return source;
+    }
+
+    std::unordered_map<uint32_t, uint32_t> boundaryVertexToLocal;
+    boundaryVertexToLocal.reserve(boundaryFaces.size() * 2);
+    source.positions.reserve(boundaryFaces.size() * 2);
+    source.faces.reserve(boundaryFaces.size());
+
+    for (const auto& boundaryFace : boundaryFaces) {
+        SourceFace face;
+        face.incidentOffset = 0;
+        face.incidentCount = 1;
+        for (uint32_t i = 0; i < 4; ++i) {
+            const uint32_t globalVertex = boundaryFace[i];
+            if (globalVertex >= positions.size()) {
+                throw std::runtime_error("Boundary face vertex index out of range while building render source");
+            }
+            const auto found = boundaryVertexToLocal.find(globalVertex);
+            if (found != boundaryVertexToLocal.end()) {
+                face.verts[i] = found->second;
+                continue;
+            }
+
+            const uint32_t localVertex = static_cast<uint32_t>(source.positions.size());
+            boundaryVertexToLocal.emplace(globalVertex, localVertex);
+            const glm::vec3 gp = toGlm(positions[globalVertex]);
+            source.positions.push_back(gp);
+            source.bounds.min = glm::min(source.bounds.min, gp);
+            source.bounds.max = glm::max(source.bounds.max, gp);
+            face.verts[i] = localVertex;
+        }
+        source.faces.push_back(face);
+    }
+    return source;
+}
+
 void rebuildRenderMesh(const RenderSource& source,
                        const ClipPlane& clip,
                        RenderMesh& render,
@@ -239,15 +317,20 @@ void rebuildRenderMesh(const RenderSource& source,
     render.visibleCells = 0;
     render.bounds = source.bounds;
 
-    const auto& cells = *source.cells;
-    if (source.positions.empty() || cells.empty()) {
+    if (source.positions.empty() || source.faces.empty()) {
         return;
     }
     if (clip.enabled && source.faceCells.empty()) {
         throw std::runtime_error("Clip rendering requires a full clipping render source");
     }
 
+    const bool hasCells = source.cells != nullptr;
+    if (!hasCells && clip.enabled) {
+        throw std::runtime_error("Clip rendering requires source cells");
+    }
+
     if (clip.enabled) {
+        const auto& cells = *source.cells;
         visibleCells.assign(cells.size(), 0);
         const glm::vec3 meshCenter = 0.5f * (source.bounds.min + source.bounds.max);
         const std::vector<WorkRange> cellRanges = makeWorkRanges(cells.size(), 32768);
@@ -275,7 +358,7 @@ void rebuildRenderMesh(const RenderSource& source,
         }
     } else {
         visibleCells.clear();
-        render.visibleCells = static_cast<uint32_t>(cells.size());
+        render.visibleCells = hasCells ? static_cast<uint32_t>(source.cells->size()) : 0;
     }
 
     const auto visibleIncidentCountForFace = [&](const SourceFace& face) {
