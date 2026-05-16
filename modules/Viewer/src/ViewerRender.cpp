@@ -132,7 +132,8 @@ void parallelForRanges(const std::vector<WorkRange>& ranges, Fn&& fn) {
 }
 
 RenderSource buildRenderSource(const std::vector<Vec3>& positions,
-                               const std::vector<MeshBlock::Hex>& cells) {
+                               const std::vector<MeshBlock::Hex>& cells,
+                               RenderSourceMode mode) {
     RenderSource source;
     source.cells = &cells;
     if (positions.empty() || cells.empty()) {
@@ -152,7 +153,9 @@ RenderSource buildRenderSource(const std::vector<Vec3>& positions,
     std::vector<FaceIncidentNode> incidentNodes;
     faceMap.reserve(cells.size() * kHexFaces.size());
     occurrences.reserve(cells.size() * 3);
-    incidentNodes.reserve(cells.size() * kHexFaces.size());
+    if (mode == RenderSourceMode::FullClipping) {
+        incidentNodes.reserve(cells.size() * kHexFaces.size());
+    }
 
     for (uint32_t cellId = 0; cellId < cells.size(); ++cellId) {
         const MeshBlock::Hex& cell = cells[cellId];
@@ -173,41 +176,51 @@ RenderSource buildRenderSource(const std::vector<Vec3>& positions,
                 faceMap.emplace(key, faceId);
                 FaceOccurrence occurrence;
                 occurrence.verts = faceVerts;
-                occurrence.incidentHead = static_cast<uint32_t>(incidentNodes.size());
+                if (mode == RenderSourceMode::FullClipping) {
+                    occurrence.incidentHead = static_cast<uint32_t>(incidentNodes.size());
+                    incidentNodes.push_back(FaceIncidentNode{cellId, std::numeric_limits<uint32_t>::max()});
+                }
                 occurrence.incidentCount = 1;
-                incidentNodes.push_back(FaceIncidentNode{cellId, std::numeric_limits<uint32_t>::max()});
                 occurrences.push_back(occurrence);
             } else {
                 FaceOccurrence& occurrence = occurrences[found->second];
-                incidentNodes.push_back(FaceIncidentNode{
-                    cellId,
-                    occurrence.incidentHead,
-                });
-                occurrence.incidentHead = static_cast<uint32_t>(incidentNodes.size() - 1);
+                if (mode == RenderSourceMode::FullClipping) {
+                    incidentNodes.push_back(FaceIncidentNode{
+                        cellId,
+                        occurrence.incidentHead,
+                    });
+                    occurrence.incidentHead = static_cast<uint32_t>(incidentNodes.size() - 1);
+                }
                 ++occurrence.incidentCount;
             }
         }
     }
 
     source.faces.reserve(occurrences.size());
-    uint64_t incidentTotal = 0;
-    for (const FaceOccurrence& occurrence : occurrences) {
-        incidentTotal += occurrence.incidentCount;
+    if (mode == RenderSourceMode::FullClipping) {
+        uint64_t incidentTotal = 0;
+        for (const FaceOccurrence& occurrence : occurrences) {
+            incidentTotal += occurrence.incidentCount;
+        }
+        if (incidentTotal > std::numeric_limits<uint32_t>::max()) {
+            throw std::runtime_error("Render source face incidence exceeds 32-bit indexing");
+        }
+        source.faceCells.reserve(static_cast<std::size_t>(incidentTotal));
     }
-    if (incidentTotal > std::numeric_limits<uint32_t>::max()) {
-        throw std::runtime_error("Render source face incidence exceeds 32-bit indexing");
-    }
-    source.faceCells.reserve(static_cast<std::size_t>(incidentTotal));
 
     for (const FaceOccurrence& occurrence : occurrences) {
         SourceFace face;
         face.verts = occurrence.verts;
-        face.incidentOffset = static_cast<uint32_t>(source.faceCells.size());
+        face.incidentOffset = mode == RenderSourceMode::FullClipping
+            ? static_cast<uint32_t>(source.faceCells.size())
+            : 0;
         face.incidentCount = occurrence.incidentCount;
-        for (uint32_t node = occurrence.incidentHead;
-             node != std::numeric_limits<uint32_t>::max();
-             node = incidentNodes[node].next) {
-            source.faceCells.push_back(incidentNodes[node].cell);
+        if (mode == RenderSourceMode::FullClipping) {
+            for (uint32_t node = occurrence.incidentHead;
+                 node != std::numeric_limits<uint32_t>::max();
+                 node = incidentNodes[node].next) {
+                source.faceCells.push_back(incidentNodes[node].cell);
+            }
         }
         source.faces.push_back(face);
     }
@@ -229,6 +242,9 @@ void rebuildRenderMesh(const RenderSource& source,
     const auto& cells = *source.cells;
     if (source.positions.empty() || cells.empty()) {
         return;
+    }
+    if (clip.enabled && source.faceCells.empty()) {
+        throw std::runtime_error("Clip rendering requires a full clipping render source");
     }
 
     if (clip.enabled) {

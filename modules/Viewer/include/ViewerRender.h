@@ -52,6 +52,11 @@ struct ClipPlane {
     float offset = 0.0f;
 };
 
+enum class RenderSourceMode {
+    SurfaceOnly,
+    FullClipping,
+};
+
 struct GpuMesh {
     GLuint vao = 0;
     GLuint vbo = 0;
@@ -77,7 +82,8 @@ struct GpuClipper {
 };
 
 RenderSource buildRenderSource(const std::vector<Vec3>& positions,
-                               const std::vector<MeshBlock::Hex>& cells);
+                               const std::vector<MeshBlock::Hex>& cells,
+                               RenderSourceMode mode = RenderSourceMode::FullClipping);
 void rebuildRenderMesh(const RenderSource& source,
                        const ClipPlane& clip,
                        RenderMesh& render,

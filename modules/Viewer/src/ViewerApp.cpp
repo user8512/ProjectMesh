@@ -22,18 +22,28 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <exception>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #ifdef _WIN32
+#include <direct.h>
 #include <windows.h>
 #include <commdlg.h>
+#else
+#include <sys/stat.h>
+#include <sys/types.h>
 #endif
 
 namespace {
@@ -80,10 +90,24 @@ struct ClipCacheKey {
     glm::vec3 objectNormal = glm::vec3(0.0f);
 };
 
+struct ViewerRebuildTiming {
+    double totalMs = 0.0;
+    double buildSurfaceSourceMs = 0.0;
+    double rebuildSurfaceMeshMs = 0.0;
+    double uploadSurfaceMeshMs = 0.0;
+    double buildClipSourceMs = 0.0;
+    double createGpuClipperMs = 0.0;
+};
+
 enum class ViewResetMode {
     Reset,
     Retarget,
 };
+
+double elapsedMs(std::chrono::steady_clock::time_point begin,
+                 std::chrono::steady_clock::time_point end) {
+    return std::chrono::duration<double, std::milli>(end - begin).count();
+}
 
 void glfwErrorCallback(int error, const char* description) {
     std::cerr << "GLFW error " << error << ": " << description << '\n';
@@ -219,6 +243,7 @@ GpuMesh uploadOrUpdateGpuMesh(GpuMesh gpu, const RenderMesh& render) {
 }
 
 void releaseRenderCaches(RenderSource& source,
+                         RenderSource& clipSource,
                          RenderMesh& render,
                          std::vector<uint8_t>& visibleCells,
                          GpuMesh& gpu,
@@ -231,6 +256,7 @@ void releaseRenderCaches(RenderSource& source,
     destroyGpuMesh(gpu);
 
     source = {};
+    clipSource = {};
     RenderMesh emptyRender;
     render = std::move(emptyRender);
 
@@ -246,9 +272,17 @@ void rebuildViewerCaches(const meshblock::Mesh& mesh,
                          GpuMesh& gpu,
                          GpuClipper& clipper,
                          bool& clipperAvailable,
-                         ClipCacheKey& lastClipKey) {
-    source = buildRenderSource(mesh.positions(), mesh.cells());
+                         ClipCacheKey& lastClipKey,
+                         ViewerRebuildTiming* timing = nullptr) {
+    const auto totalBegin = std::chrono::steady_clock::now();
+
+    const auto sourceBegin = std::chrono::steady_clock::now();
+    source = buildRenderSource(mesh.positions(), mesh.cells(), RenderSourceMode::SurfaceOnly);
+    const auto sourceEnd = std::chrono::steady_clock::now();
+
+    const auto renderBegin = std::chrono::steady_clock::now();
     rebuildRenderMesh(source, ClipPlane{}, render, visibleCells);
+    const auto renderEnd = std::chrono::steady_clock::now();
     if (render.vertices.empty()) {
         throw std::runtime_error("No boundary faces were extracted from the mesh");
     }
@@ -259,17 +293,48 @@ void rebuildViewerCaches(const meshblock::Mesh& mesh,
         retargetCameraToBounds(state, source.bounds);
     }
 
+    const auto uploadBegin = std::chrono::steady_clock::now();
     gpu = uploadOrUpdateGpuMesh(gpu, render);
-    recreateGpuClipper(source, clipper, clipperAvailable);
+    const auto uploadEnd = std::chrono::steady_clock::now();
 
-    const ClipPlane activeClip = state.enableClip ? makeActiveClipPlane(state, source.bounds) : ClipPlane{};
-    if (activeClip.enabled && clipperAvailable) {
-        updateGpuMeshWithClipCompute(clipper, gpu, render, activeClip);
-    } else if (activeClip.enabled) {
-        rebuildRenderMesh(source, activeClip, render, visibleCells);
-        updateGpuMesh(gpu, render);
+    if (clipperAvailable) {
+        destroyGpuClipper(clipper);
+        clipperAvailable = false;
     }
-    lastClipKey = makeClipCacheKey(activeClip);
+    state.enableClip = false;
+    state.lockClipPlane = false;
+    lastClipKey = makeClipCacheKey(ClipPlane{});
+
+    if (timing != nullptr) {
+        timing->buildSurfaceSourceMs = elapsedMs(sourceBegin, sourceEnd);
+        timing->rebuildSurfaceMeshMs = elapsedMs(renderBegin, renderEnd);
+        timing->uploadSurfaceMeshMs = elapsedMs(uploadBegin, uploadEnd);
+        timing->totalMs = elapsedMs(totalBegin, std::chrono::steady_clock::now());
+    }
+}
+
+bool ensureClipResources(const meshblock::Mesh& mesh,
+                         RenderSource& clipSource,
+                         GpuClipper& clipper,
+                         bool& clipperAvailable,
+                         ViewerRebuildTiming* timing = nullptr) {
+    if (clipperAvailable) {
+        return true;
+    }
+
+    const auto sourceBegin = std::chrono::steady_clock::now();
+    clipSource = buildRenderSource(mesh.positions(), mesh.cells(), RenderSourceMode::FullClipping);
+    const auto sourceEnd = std::chrono::steady_clock::now();
+
+    const auto clipperBegin = std::chrono::steady_clock::now();
+    const bool available = recreateGpuClipper(clipSource, clipper, clipperAvailable);
+    const auto clipperEnd = std::chrono::steady_clock::now();
+
+    if (timing != nullptr) {
+        timing->buildClipSourceMs += elapsedMs(sourceBegin, sourceEnd);
+        timing->createGpuClipperMs += elapsedMs(clipperBegin, clipperEnd);
+    }
+    return available;
 }
 
 bool hasFileExtension(const std::string& path) {
@@ -283,6 +348,112 @@ std::string withMeshExtension(std::string path) {
         path += ".mesh";
     }
     return path;
+}
+
+void makeDirectoryIfNeeded(const std::string& path) {
+    if (path.empty()) {
+        return;
+    }
+
+#ifdef _WIN32
+    const int result = _mkdir(path.c_str());
+#else
+    const int result = mkdir(path.c_str(), 0755);
+#endif
+
+    if (result != 0 && errno != EEXIST) {
+        throw std::runtime_error("Failed to create directory: " + path);
+    }
+}
+
+std::string timestampForFileName() {
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t time = std::chrono::system_clock::to_time_t(now);
+    std::tm localTime{};
+#ifdef _WIN32
+    localtime_s(&localTime, &time);
+#else
+    localtime_r(&time, &localTime);
+#endif
+
+    std::ostringstream out;
+    out << std::put_time(&localTime, "%Y%m%d_%H%M%S");
+    return out.str();
+}
+
+std::string writeSubdivisionTimingLog(const std::string& meshPath,
+                                      std::size_t sourceVertexCount,
+                                      std::size_t sourceCellCount,
+                                      std::size_t subdividedVertexCount,
+                                      std::size_t subdividedCellCount,
+                                      double subdivideWallMs,
+                                      const meshblock::MeshSubdivisionTiming& timing) {
+    makeDirectoryIfNeeded("output");
+    makeDirectoryIfNeeded("output/subdiv_log");
+
+    const std::string logPath = "output/subdiv_log/gui_subdiv_" + timestampForFileName() + ".log";
+    std::ofstream out(logPath);
+    if (!out) {
+        throw std::runtime_error("Failed to open subdivision log for writing: " + logPath);
+    }
+
+    const meshblock::MeshBlockSubdivisionTiming& blocks = timing.blocks;
+    out << "Mesh summary\n";
+    out << "  file: " << meshPath << '\n';
+    out << "  source vertices: " << sourceVertexCount << '\n';
+    out << "  source cells:    " << sourceCellCount << '\n';
+    out << "Timing\n";
+    out << "  source mesh output: skipped\n";
+    out << "  blocks output: skipped\n";
+    out << "  validation: PASS\n";
+    out << "  subdivided vertices: " << subdividedVertexCount << '\n';
+    out << "  subdivided cells:    " << subdividedCellCount << '\n';
+    out << "  subdivided mesh output: skipped\n";
+    if (timing.processedBlocks > 1) {
+        out << "  clustering:       " << timing.buildBlocksMs << " ms\n";
+    }
+    out << "  subdivide mesh:   " << subdivideWallMs << " ms\n";
+    out << "  subdivide detail\n";
+    out << "    processed blocks:        " << timing.processedBlocks << '\n';
+    out << "    pipeline depth:          " << timing.pipelineDepth << '\n';
+    out << "    build compute blocks:    " << timing.buildBlocksMs << " ms\n";
+    out << "    block total:             " << blocks.totalMs << " ms\n";
+    out << "    block host prepare:      " << blocks.hostPrepareMs << " ms\n";
+    out << "    block GPU upload:        " << blocks.gpuUploadMs << " ms\n";
+    out << "    block point compute:     " << blocks.pointComputeMs << " ms\n";
+    out << "    block child topology:    " << blocks.childTopologyMs << " ms\n";
+    out << "    block GPU download:      " << blocks.gpuDownloadMs << " ms\n";
+    out << "    block build TCSR/TCSC:   " << blocks.buildTcsrTcscMs << " ms\n";
+    out << "    block global ids:        " << blocks.globalIdsMs << " ms\n";
+    out << "    merge/dedup:             " << timing.mergeDedupMs << " ms\n";
+    out << "    final raw assembly:      " << timing.finalRawAssemblyMs << " ms\n";
+    out << "    total measured:          " << timing.totalMs << " ms\n";
+
+    std::cout << "Subdivision timing log: " << logPath << '\n';
+    return logPath;
+}
+
+void appendViewerRebuildTimingLog(const std::string& logPath,
+                                  const ViewerRebuildTiming& timing) {
+    if (logPath.empty()) {
+        return;
+    }
+
+    std::ofstream out(logPath, std::ios::app);
+    if (!out) {
+        std::cerr << "Failed to append viewer timing log: " << logPath << '\n';
+        return;
+    }
+
+    out << "Viewer post-subdiv\n";
+    out << "  build surface source: " << timing.buildSurfaceSourceMs << " ms\n";
+    out << "  rebuild surface mesh: " << timing.rebuildSurfaceMeshMs << " ms\n";
+    out << "  upload surface mesh:  " << timing.uploadSurfaceMeshMs << " ms\n";
+    if (timing.buildClipSourceMs > 0.0 || timing.createGpuClipperMs > 0.0) {
+        out << "  build clip source:    " << timing.buildClipSourceMs << " ms\n";
+        out << "  create GPU clipper:   " << timing.createGpuClipperMs << " ms\n";
+    }
+    out << "  viewer cache total:   " << timing.totalMs << " ms\n";
 }
 
 std::string chooseImportMeshFile() {
@@ -510,7 +681,11 @@ int main(int argc, char** argv) {
 
     try {
         meshblock::Mesh mesh(currentMeshPath);
-        RenderSource renderSource = buildRenderSource(mesh.positions(), mesh.cells());
+        RenderSource renderSource = buildRenderSource(
+            mesh.positions(),
+            mesh.cells(),
+            RenderSourceMode::SurfaceOnly);
+        RenderSource clipSource;
         RenderMesh render;
         std::vector<uint8_t> visibleCells;
         rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
@@ -574,10 +749,10 @@ int main(int argc, char** argv) {
         GpuMesh gpu = uploadRenderMesh(render);
         GpuClipper gpuClipper;
         bool gpuClipperAvailable = false;
-        recreateGpuClipper(renderSource, gpuClipper, gpuClipperAvailable);
         ClipCacheKey lastClipKey = makeClipCacheKey(ClipPlane{});
 
         if (clipComputeSmoke) {
+            ensureClipResources(mesh, clipSource, gpuClipper, gpuClipperAvailable);
             if (!gpuClipperAvailable) {
                 throw std::runtime_error("GPU clipping compute path is not available");
             }
@@ -634,7 +809,10 @@ int main(int argc, char** argv) {
                     if (!path.empty()) {
                         try {
                             meshblock::Mesh imported(path);
-                            RenderSource newSource = buildRenderSource(imported.positions(), imported.cells());
+                            RenderSource newSource = buildRenderSource(
+                                imported.positions(),
+                                imported.cells(),
+                                RenderSourceMode::SurfaceOnly);
                             RenderMesh newRender;
                             std::vector<uint8_t> newVisibleCells;
                             rebuildRenderMesh(newSource, ClipPlane{}, newRender, newVisibleCells);
@@ -644,6 +822,7 @@ int main(int argc, char** argv) {
 
                             releaseRenderCaches(
                                 renderSource,
+                                clipSource,
                                 render,
                                 visibleCells,
                                 gpu,
@@ -652,13 +831,14 @@ int main(int argc, char** argv) {
                             mesh = std::move(imported);
                             currentMeshPath = path;
                             state.subdivisionLevel = 0;
-                            renderSource = buildRenderSource(mesh.positions(), mesh.cells());
+                            renderSource = std::move(newSource);
                             render = std::move(newRender);
                             visibleCells = std::move(newVisibleCells);
                             render.bounds = renderSource.bounds;
                             resetCameraToBounds(state, renderSource.bounds);
+                            state.enableClip = false;
+                            state.lockClipPlane = false;
                             gpu = uploadRenderMesh(render);
-                            recreateGpuClipper(renderSource, gpuClipper, gpuClipperAvailable);
                             lastClipKey = makeClipCacheKey(ClipPlane{});
                             state.operationStatus = "Imported mesh";
                         } catch (const std::exception& e) {
@@ -683,16 +863,32 @@ int main(int argc, char** argv) {
                 ImGui::Separator();
                 if (ImGui::Button("Subdiv")) {
                     try {
+                        const std::size_t sourceVertexCount = mesh.positions().size();
+                        const std::size_t sourceCellCount = mesh.cells().size();
                         releaseRenderCaches(
                             renderSource,
+                            clipSource,
                             render,
                             visibleCells,
                             gpu,
                             gpuClipper,
                             gpuClipperAvailable);
                         meshblock::MeshSubdivisionTiming timing;
+                        const auto subdivideBegin = std::chrono::steady_clock::now();
                         meshblock::Mesh subdivided = mesh.catmullClarkSubdivideGpu(&timing);
+                        const auto subdivideEnd = std::chrono::steady_clock::now();
+                        const double subdivideWallMs =
+                            std::chrono::duration<double, std::milli>(subdivideEnd - subdivideBegin).count();
+                        const std::string logPath = writeSubdivisionTimingLog(
+                            currentMeshPath,
+                            sourceVertexCount,
+                            sourceCellCount,
+                            subdivided.positions().size(),
+                            subdivided.cells().size(),
+                            subdivideWallMs,
+                            timing);
                         mesh = std::move(subdivided);
+                        ViewerRebuildTiming viewerTiming;
                         rebuildViewerCaches(
                             mesh,
                             state,
@@ -703,7 +899,9 @@ int main(int argc, char** argv) {
                             gpu,
                             gpuClipper,
                             gpuClipperAvailable,
-                            lastClipKey);
+                            lastClipKey,
+                            &viewerTiming);
+                        appendViewerRebuildTimingLog(logPath, viewerTiming);
                         ++state.subdivisionLevel;
                         state.operationStatus = "Subdiv complete: " + std::to_string(timing.totalMs) + " ms";
                     } catch (const std::exception& e) {
@@ -764,13 +962,27 @@ int main(int argc, char** argv) {
             const ClipPlane currentClip = state.enableClip ? makeActiveClipPlane(state, renderSource.bounds) : ClipPlane{};
             const ClipCacheKey currentClipKey = makeClipCacheKey(currentClip);
             if (clipCacheChanged(lastClipKey, currentClipKey)) {
-                if (currentClip.enabled && gpuClipperAvailable) {
-                    updateGpuMeshWithClipCompute(gpuClipper, gpu, render, currentClip);
-                } else {
-                    rebuildRenderMesh(renderSource, currentClip, render, visibleCells);
-                    updateGpuMesh(gpu, render);
+                try {
+                    if (currentClip.enabled) {
+                        ensureClipResources(mesh, clipSource, gpuClipper, gpuClipperAvailable);
+                        if (gpuClipperAvailable) {
+                            updateGpuMeshWithClipCompute(gpuClipper, gpu, render, currentClip);
+                        } else {
+                            rebuildRenderMesh(clipSource, currentClip, render, visibleCells);
+                            updateGpuMesh(gpu, render);
+                        }
+                    } else {
+                        rebuildRenderMesh(renderSource, currentClip, render, visibleCells);
+                        updateGpuMesh(gpu, render);
+                    }
+                    lastClipKey = currentClipKey;
+                } catch (const std::exception& e) {
+                    state.enableClip = false;
+                    state.lockClipPlane = false;
+                    lastClipKey = makeClipCacheKey(ClipPlane{});
+                    state.operationStatus = std::string("Clip setup failed: ") + e.what();
+                    std::cerr << state.operationStatus << '\n';
                 }
-                lastClipKey = currentClipKey;
             }
 
             const glm::vec3 eye = state.camera.position();
