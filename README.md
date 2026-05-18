@@ -163,7 +163,7 @@ python test\run_viewer.py cow.mesh --extract-only
 
 - GUI `Subdiv` 现在使用 `Mesh::catmullClarkSubdivideGpuWithBoundary()`。核心细分会同时返回新的 `Mesh` 和细分后的边界四边形面，因此细分后的普通显示不再需要扫描所有 hex face 来重新发现外表面。
 - `buildRenderSourceFromBoundaryFaces()` 直接根据这些边界面构建普通表面渲染缓存，并且只复制/重映射边界顶点。这让大网格 GUI 细分后的普通显示成本与可见边界规模相关，而不是与总体 cell 数相关。
-- GUI 细分计时会写入 `output/subdiv_log/gui_subdiv_<timestamp>.log`。日志包含细分计时，以及 `Viewer post-subdiv` 中表面源构建、渲染网格生成、OpenGL 上传和查看器缓存重建总耗时。
+- GUI 细分计时会写入启动目录下的 `output/subdiv_log/gui_subdiv_<timestamp>.log`。日志包含细分计时，以及 `Viewer post-subdiv` 中表面源构建、渲染网格生成、OpenGL 上传和查看器缓存重建总耗时；写日志本身保留，但不再向终端打印日志路径。
 - 对于低于 `PROJECTMESH_VIEWER_LARGE_CLIP_CELLS`（默认 `20,000,000` cells）的网格，首次启用 `View clip` 时仍会懒构建完整精确剖切数据，之后由 OpenGL 计算剖切路径复用。
 - 对于达到或超过该阈值的网格，查看器使用大网格按需剖切路径。该路径复用表面渲染源，避免构建一个全局 face-incidence 缓存和 GPU clipper SSBO，使得超大网格上的 `View clip` 变得可行。该路径保留精确的切开内部面，但每次更新剖切仍会在 CPU 上扫描网格，因此交互速度可能慢于 GPU 计算路径。
 - 边界细分显示冒烟测试：
@@ -518,11 +518,11 @@ std::vector<MeshBlock::Hex> hexes;
 
 ## 后续优化方向
 
-- 优先优化大网格精确剖切：用块/分片级剖切缓存取代当前首次 `View clip` 时构建全局 face-incidence 和全局 GPU clipper 的路径。
-- 在剖切优化完成后，评估加入 Laplacian/Taubin 平滑或体积感知平滑，用于细分后边界/体网格平滑。
-- 在剖切优化完成后，加入 hex 质量指标，例如 scaled Jacobian、aspect ratio、skewness、inversion detection，并在 Viewer 中支持质量着色和剖面检查。
-- 在剖切优化完成后，研究特征保持细分，支持 sharp edge / crease / boundary feature 标记，避免细分和平滑抹掉关键几何特征。
-- 在剖切优化完成后，改进块感知细分调度，根据 CPU 内存、GPU 显存、block 大小和 pipeline depth 自动调度，降低峰值内存并提升吞吐。
+- 下一步优先加入 hex 质量分析，并对接 Viewer：至少包括 scaled Jacobian、skewness、aspect ratio，支持质量统计、质量着色和配合剖面检查。
+- 之后评估加入 Laplacian/Taubin 平滑或体积感知平滑，用于细分后边界/体网格平滑。
+- 研究特征保持细分，支持 sharp edge / crease / boundary feature 标记，避免细分和平滑抹掉关键几何特征。
+- 改进块感知细分调度，根据 CPU 内存、GPU 显存、block 大小和 pipeline depth 自动调度，降低峰值内存并提升吞吐。
+- 继续优化大网格精确剖切交互速度，必要时引入块/分片级剖切缓存，进一步降低全局 face-incidence 和 GPU clipper 的构建压力。
 - 进一步并行化或 GPU 化多块 global id 生成。
 - 降低多级细分中大网格 raw block 构建和文本读取成本。
 - 增加二进制缓存或内存复用，避免重复文本解析和大规模重组。

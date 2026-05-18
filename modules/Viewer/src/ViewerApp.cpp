@@ -480,7 +480,6 @@ std::string writeSubdivisionTimingLog(const std::filesystem::path& startupDirect
     out << "    final raw assembly:      " << timing.finalRawAssemblyMs << " ms\n";
     out << "    total measured:          " << timing.totalMs << " ms\n";
 
-    std::cout << "Subdivision timing log: " << logPath << '\n';
     return logPath;
 }
 
