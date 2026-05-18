@@ -18,6 +18,7 @@ ProjectMesh 是一个面向六面体体网格的 C++/CUDA 原型项目。当前�
 - 支持 CPU 路径；未启用 CUDA 时，GPU API 会自动回退到 CPU 实现。
 - 支持 CUDA 路径，加速体心计算、局部 TCSR/TCSC 构建、单个 `MeshBlock` 上的细分点计算和 child hex 生成。
 - 支持 OpenGL/ImGui Mesh Workbench：导入 `.mesh`、导出当前网格、对当前网格执行一次细分，并在 GUI 中刷新显示。
+- 支持轻量 Workbench 文档状态层：维护当前网格、文件路径、细分级别和一次操作前快照，用于 Import、Subdiv 以及后续编辑操作的单步回退。
 - 支持自动执行策略：
   - `clusterCount > 0`：显式使用指定块数。
   - `clusterCount == 0` 且 `cells <= singleBlockFastPathMaxCells`：单块 fast path，默认阈值 `2,000,000`。
@@ -45,6 +46,10 @@ modules/
   CCSubdiv/src/
     MeshBlockSubdivision.cpp     # CPU CC 体细分和 GPU fallback 包装
     *Cuda.cu                     # CUDA 加速实现
+  Workbench/include/
+    MeshDocument.h               # 当前 Mesh 文档状态和单步 undo
+  Workbench/src/
+    MeshDocument.cpp             # MeshDocument 状态替换和回退实现
   Viewer/include/
     ViewerRender.h               # viewer render mesh and clipping API
   Viewer/src/
@@ -105,7 +110,7 @@ Viewer code is split into `ViewerApp` for the window/UI/draw loop and
 `ViewerRender` for render extraction, CPU clipping fallback, OpenGL buffers,
 and the GPU compute clipping path.
 
-`meshblock_viewer` 是当前的基础 Mesh 操作应用。程序维护一个“当前网格” `meshblock::Mesh` 作为 source of truth；OpenGL 顶点缓冲、可见 cell 缓存和剖切结果都只是从当前网格派生出来的渲染缓存。导入新网格或细分完成后，当前网格会被替换，GUI 展示也会同步重建。
+`meshblock_viewer` 是当前的基础 Mesh 操作应用。程序通过 `meshblock::workbench::MeshDocument` 维护一个“当前网格” `meshblock::Mesh` 作为 source of truth，同时记录当前文件路径、细分级别和最近一次可回退操作前的快照；OpenGL 顶点缓冲、可见 cell 缓存和剖切结果都只是从当前网格派生出来的渲染缓存。导入新网格、细分完成或执行 Undo 后，当前网格会被替换，GUI 展示也会同步重建。
 
 运行示例：
 
@@ -137,6 +142,7 @@ python test\run_viewer.py cow.mesh --extract-only
 - `Import`：弹出 Windows 文件选择窗口，读取 `.mesh` 并覆盖为当前网格。
 - `Export`：弹出 Windows 保存窗口，把当前网格写出为 `.mesh`；未输入扩展名时自动补 `.mesh`。
 - `Subdiv`：对当前网格执行一次 `Mesh::catmullClarkSubdivideGpu()`。小网格走单块 fast path，大网格按当前策略自动分块；CUDA 未启用时 GPU API 自动回退到 CPU。细分成功后结果覆盖为当前网格，保留当前观察角度并重建渲染缓存。
+- `Undo`：执行一次单步回退，恢复最近一次 Import 或 Subdiv 前的 `MeshDocument` 状态；回退后会重建 viewer 渲染缓存。该机制后续可复用于 Laplacian/Taubin smoothing、质量修复等编辑操作。
 - 外表面 shaded rendering。
 - 边界线框 overlay。
 - 鼠标左键旋转网格，中键平移视图，右键缩放，滚轮缩放。
@@ -461,6 +467,18 @@ std::vector<MeshBlock::Hex> hexes;
 - TCSC bottom-up：`vertex -> edge`、`edge -> face`、`face -> cell`。
 - 表面标记：`vertOnSurf`、`edgeOnSurf`、`faceOnSurf`。
 - `globalVertIds`、`globalCellIds`，用于多块细分后的全局合并。
+
+### MeshDocument
+
+`MeshDocument` 位于 `modules/Workbench`，是面向交互式编辑和后端编辑服务的轻量文档状态层，不包含 OpenGL/ImGui 逻辑。它当前保存：
+
+- 当前 `Mesh`。
+- 当前文件路径。
+- 当前细分级别。
+- 最近一次可回退操作前的 `MeshDocumentState`。
+- 回退操作标签，例如 `Import` 或 `Subdiv`。
+
+`replaceCurrent()` 用于在 Import、Subdiv 或未来 smoothing/quality-edit 等操作成功后提交新状态，并用旧状态覆盖单步 undo 快照。`undo()` 只回退一次，回退成功后清空 undo 快照，因此不会连续回退。Viewer 只负责在文档状态变化后重建渲染缓存。
 
 ## CUDA 使用位置
 
