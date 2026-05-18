@@ -147,7 +147,7 @@ python test\run_viewer.py cow.mesh --extract-only
 
 - `Import`：弹出 Windows 文件选择窗口，读取 `.mesh` 并覆盖为当前网格。
 - `Export`：弹出 Windows 保存窗口，把当前网格写出为 `.mesh`；未输入扩展名时自动补 `.mesh`。
-- `Subdiv`：对当前网格执行一次 `Mesh::catmullClarkSubdivideGpu()`。小网格走单块快速路径，大网格按当前策略自动分块；CUDA 未启用时 GPU API 自动回退到 CPU。细分成功后结果覆盖为当前网格，保留当前观察角度并重建渲染缓存。
+- `Subdiv`：在后台 worker 中对当前网格执行一次 `Mesh::catmullClarkSubdivideGpu()`，UI 线程保持响应。小网格走单块快速路径，大网格按当前策略自动分块；CUDA 未启用时 GPU API 自动回退到 CPU。细分过程中状态栏显示 `Subdividing...`，并暂时禁用会修改文档或剖切缓存的操作；细分成功后结果覆盖为当前网格，保留当前观察角度并在 UI 线程重建渲染缓存。
 - `Undo`：执行一次单步回退，恢复最近一次 Import 或 Subdiv 前的 `MeshDocument` 状态；回退后会重建查看器渲染缓存。该机制后续可复用于 Laplacian/Taubin 平滑、质量修复等编辑操作。
 - 外表面着色渲染。
 - 边界线框叠加显示。
@@ -172,7 +172,7 @@ python test\run_viewer.py cow.mesh --extract-only
 build_cuda\Release\meshblock_viewer.exe input\cow.mesh --subdiv-extract-smoke
 ```
 
-为降低大网格细分时的峰值内存，查看器在执行 `Subdiv` 前会尽量释放可重建的渲染缓存、OpenGL 缓冲、可见 cell 临时缓存和 GPU 剖切缓存。当前细分仍在 UI 线程同步执行，执行期间窗口会短暂阻塞；后续可优化为后台工作线程、进度显示和取消机制。
+为降低大网格细分时的峰值内存，查看器在执行 `Subdiv` 前会释放可重建的 CPU 侧表面/剖切缓存、可见 cell 临时缓存和 GPU 剖切缓存。当前会保留已上传的 GPU 表面网格缓冲，让细分期间仍显示原始未剖切表面；如果点击 `Subdiv` 时 `View clip` 正在开启，查看器会先恢复到未剖切表面预览，再启动后台细分，并在细分期间禁用剖切交互。细分计算在后台 worker 中运行；OpenGL/ImGui 资源创建、销毁和上传仍保留在 UI 线程。后续可继续加入百分比进度和取消机制。
 
 GPU 剖切冒烟测试：
 

@@ -90,6 +90,8 @@ def main():
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parents[1]
+    if args.extract_only and not args.mesh:
+        raise SystemExit("--extract-only requires an input mesh")
     mesh_path = resolve_mesh_path(root, args.mesh) if args.mesh else None
     build_dir = root / (args.build_dir or ("build_cuda" if args.device == "gpu" else "build_cpu"))
 

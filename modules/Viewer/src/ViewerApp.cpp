@@ -31,7 +31,9 @@
 #include <cstdlib>
 #include <ctime>
 #include <exception>
+#include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -99,6 +101,14 @@ struct ViewerRebuildTiming {
     double uploadSurfaceMeshMs = 0.0;
     double buildClipSourceMs = 0.0;
     double createGpuClipperMs = 0.0;
+};
+
+struct SubdivisionJobResult {
+    meshblock::MeshSubdivisionWithBoundary subdivided;
+    meshblock::MeshSubdivisionTiming timing;
+    std::size_t sourceVertexCount = 0;
+    std::size_t sourceCellCount = 0;
+    double subdivideWallMs = 0.0;
 };
 
 enum class ViewResetMode {
@@ -282,6 +292,21 @@ void releaseRenderCaches(RenderSource& source,
     std::vector<uint8_t>().swap(visibleCells);
 }
 
+void releaseSubdivisionCpuCaches(RenderSource& source,
+                                 RenderSource& clipSource,
+                                 std::vector<uint8_t>& visibleCells,
+                                 GpuClipper& clipper,
+                                 bool& clipperAvailable) {
+    if (clipperAvailable) {
+        destroyGpuClipper(clipper);
+        clipperAvailable = false;
+    }
+
+    source = {};
+    clipSource = {};
+    std::vector<uint8_t>().swap(visibleCells);
+}
+
 void rebuildViewerCaches(const meshblock::Mesh& mesh,
                          ViewerState& state,
                          ViewResetMode viewReset,
@@ -403,7 +428,8 @@ std::string timestampForFileName() {
     return out.str();
 }
 
-std::string writeSubdivisionTimingLog(const std::string& meshPath,
+std::string writeSubdivisionTimingLog(const std::filesystem::path& startupDirectory,
+                                      const std::string& meshPath,
                                       std::size_t sourceVertexCount,
                                       std::size_t sourceCellCount,
                                       std::size_t subdividedVertexCount,
@@ -411,10 +437,11 @@ std::string writeSubdivisionTimingLog(const std::string& meshPath,
                                       std::size_t boundaryFaceCount,
                                       double subdivideWallMs,
                                       const meshblock::MeshSubdivisionTiming& timing) {
-    makeDirectoryIfNeeded("output");
-    makeDirectoryIfNeeded("output/subdiv_log");
+    const std::filesystem::path logDirectory = startupDirectory / "output" / "subdiv_log";
+    std::filesystem::create_directories(logDirectory);
 
-    const std::string logPath = "output/subdiv_log/gui_subdiv_" + timestampForFileName() + ".log";
+    const std::string logPath =
+        (logDirectory / ("gui_subdiv_" + timestampForFileName() + ".log")).string();
     std::ofstream out(logPath);
     if (!out) {
         throw std::runtime_error("Failed to open subdivision log for writing: " + logPath);
@@ -489,7 +516,7 @@ std::string chooseImportMeshFile() {
     ofn.nMaxFile = static_cast<DWORD>(fileName.size());
     ofn.lpstrFilter = "Mesh files (*.mesh)\0*.mesh\0All files (*.*)\0*.*\0";
     ofn.nFilterIndex = 1;
-    ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (GetOpenFileNameA(&ofn) != FALSE) {
         return fileName.data();
     }
@@ -509,7 +536,7 @@ std::string chooseExportMeshFile() {
     ofn.lpstrFilter = "Mesh files (*.mesh)\0*.mesh\0All files (*.*)\0*.*\0";
     ofn.lpstrDefExt = "mesh";
     ofn.nFilterIndex = 1;
-    ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (GetSaveFileNameA(&ofn) != FALSE) {
         return withMeshExtension(fileName.data());
     }
@@ -711,6 +738,7 @@ int main(int argc, char** argv) {
     const bool subdivExtractSmoke = hasArgument("--subdiv-extract-smoke");
 
     try {
+        const std::filesystem::path startupDirectory = std::filesystem::current_path();
         if (currentMeshPath.empty() && (extractOnly || clipComputeSmoke || subdivExtractSmoke)) {
             throw std::runtime_error("Smoke/extract modes require an input mesh path");
         }
@@ -818,6 +846,8 @@ int main(int argc, char** argv) {
         GpuClipper gpuClipper;
         bool gpuClipperAvailable = false;
         ClipCacheKey lastClipKey = makeClipCacheKey(ClipPlane{});
+        std::future<SubdivisionJobResult> subdivisionJob;
+        bool subdivisionInProgress = false;
 
         if (clipComputeSmoke) {
             state.enableClip = true;
@@ -875,6 +905,69 @@ int main(int argc, char** argv) {
             ImGui_ImplGlfw_NewFrame();
             ImGui::NewFrame();
 
+            if (subdivisionInProgress &&
+                subdivisionJob.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+                try {
+                    SubdivisionJobResult jobResult = subdivisionJob.get();
+                    const std::string logPath = writeSubdivisionTimingLog(
+                        startupDirectory,
+                        document.path(),
+                        jobResult.sourceVertexCount,
+                        jobResult.sourceCellCount,
+                        jobResult.subdivided.mesh.positions().size(),
+                        jobResult.subdivided.mesh.cells().size(),
+                        jobResult.subdivided.boundaryFaces.size(),
+                        jobResult.subdivideWallMs,
+                        jobResult.timing);
+                    const std::vector<std::array<uint32_t, 4>>& boundaryFaces =
+                        jobResult.subdivided.boundaryFaces;
+                    document.replaceCurrent(
+                        meshblock::workbench::MeshDocumentState{
+                            std::move(jobResult.subdivided.mesh),
+                            document.path(),
+                            document.subdivisionLevel() + 1},
+                        "Subdiv");
+                    ViewerRebuildTiming viewerTiming;
+                    rebuildViewerCaches(
+                        document.mesh(),
+                        state,
+                        ViewResetMode::Retarget,
+                        renderSource,
+                        render,
+                        visibleCells,
+                        gpu,
+                        gpuClipper,
+                        gpuClipperAvailable,
+                        lastClipKey,
+                        &viewerTiming,
+                        &boundaryFaces);
+                    appendViewerRebuildTimingLog(logPath, viewerTiming);
+                    state.operationStatus =
+                        "Subdivision complete: " + std::to_string(jobResult.timing.totalMs) + " ms";
+                } catch (const std::exception& e) {
+                    if (gpu.vao == 0) {
+                        try {
+                            rebuildViewerCaches(
+                                document.mesh(),
+                                state,
+                                ViewResetMode::Retarget,
+                                renderSource,
+                                render,
+                                visibleCells,
+                                gpu,
+                                gpuClipper,
+                                gpuClipperAvailable,
+                                lastClipKey);
+                        } catch (const std::exception& rebuildError) {
+                            std::cerr << "Failed to restore render caches: " << rebuildError.what() << '\n';
+                        }
+                    }
+                    state.operationStatus = std::string("Subdivision failed: ") + e.what();
+                    std::cerr << state.operationStatus << '\n';
+                }
+                subdivisionInProgress = false;
+            }
+
             if (state.showStats) {
                 ImGui::Begin("Mesh", &state.showStats);
                 const bool hasMesh = !document.mesh().positions().empty() && !document.mesh().cells().empty();
@@ -885,6 +978,9 @@ int main(int argc, char** argv) {
                 ImGui::Text("Visible cells: %u", render.visibleCells);
                 ImGui::Text("Visible faces: %u", render.boundaryFaces);
                 ImGui::Separator();
+                if (subdivisionInProgress) {
+                    ImGui::BeginDisabled();
+                }
                 if (ImGui::Button("Import")) {
                     const std::string path = chooseImportMeshFile();
                     if (!path.empty()) {
@@ -928,8 +1024,11 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
+                if (subdivisionInProgress) {
+                    ImGui::EndDisabled();
+                }
                 ImGui::SameLine();
-                if (!hasMesh) {
+                if (!hasMesh || subdivisionInProgress) {
                     ImGui::BeginDisabled();
                 }
                 if (ImGui::Button("Export")) {
@@ -944,11 +1043,11 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                if (!hasMesh) {
+                if (!hasMesh || subdivisionInProgress) {
                     ImGui::EndDisabled();
                 }
                 ImGui::SameLine();
-                const bool undoDisabled = !document.canUndo();
+                const bool undoDisabled = !document.canUndo() || subdivisionInProgress;
                 if (undoDisabled) {
                     ImGui::BeginDisabled();
                 }
@@ -993,60 +1092,45 @@ int main(int argc, char** argv) {
                     ImGui::EndDisabled();
                 }
                 ImGui::Separator();
-                if (!hasMesh) {
+                const bool subdivDisabled = !hasMesh || subdivisionInProgress;
+                if (subdivDisabled) {
                     ImGui::BeginDisabled();
                 }
                 if (ImGui::Button("Subdiv")) {
                     try {
                         const std::size_t sourceVertexCount = document.mesh().positions().size();
                         const std::size_t sourceCellCount = document.mesh().cells().size();
-                        releaseRenderCaches(
+                        if (state.enableClip && !renderSource.positions.empty()) {
+                            rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
+                            updateGpuMesh(gpu, render);
+                        }
+                        state.enableClip = false;
+                        state.lockClipPlane = false;
+                        lastClipKey = makeClipCacheKey(ClipPlane{});
+                        releaseSubdivisionCpuCaches(
                             renderSource,
                             clipSource,
-                            render,
                             visibleCells,
-                            gpu,
                             gpuClipper,
                             gpuClipperAvailable);
-                        meshblock::MeshSubdivisionTiming timing;
-                        const auto subdivideBegin = std::chrono::steady_clock::now();
-                        meshblock::MeshSubdivisionWithBoundary subdivided =
-                            document.mesh().catmullClarkSubdivideGpuWithBoundary(&timing);
-                        const auto subdivideEnd = std::chrono::steady_clock::now();
-                        const double subdivideWallMs =
-                            std::chrono::duration<double, std::milli>(subdivideEnd - subdivideBegin).count();
-                        const std::string logPath = writeSubdivisionTimingLog(
-                            document.path(),
-                            sourceVertexCount,
-                            sourceCellCount,
-                            subdivided.mesh.positions().size(),
-                            subdivided.mesh.cells().size(),
-                            subdivided.boundaryFaces.size(),
-                            subdivideWallMs,
-                            timing);
-                        const std::vector<std::array<uint32_t, 4>>& boundaryFaces = subdivided.boundaryFaces;
-                        document.replaceCurrent(
-                            meshblock::workbench::MeshDocumentState{
-                                std::move(subdivided.mesh),
-                                document.path(),
-                                document.subdivisionLevel() + 1},
-                            "Subdiv");
-                        ViewerRebuildTiming viewerTiming;
-                        rebuildViewerCaches(
-                            document.mesh(),
-                            state,
-                            ViewResetMode::Retarget,
-                            renderSource,
-                            render,
-                            visibleCells,
-                            gpu,
-                            gpuClipper,
-                            gpuClipperAvailable,
-                            lastClipKey,
-                            &viewerTiming,
-                            &boundaryFaces);
-                        appendViewerRebuildTimingLog(logPath, viewerTiming);
-                        state.operationStatus = "Subdiv complete: " + std::to_string(timing.totalMs) + " ms";
+                        const meshblock::Mesh* sourceMesh = &document.mesh();
+                        subdivisionJob = std::async(
+                            std::launch::async,
+                            [sourceMesh, sourceVertexCount, sourceCellCount]() {
+                                SubdivisionJobResult result;
+                                result.sourceVertexCount = sourceVertexCount;
+                                result.sourceCellCount = sourceCellCount;
+                                const auto subdivideBegin = std::chrono::steady_clock::now();
+                                result.subdivided =
+                                    sourceMesh->catmullClarkSubdivideGpuWithBoundary(&result.timing);
+                                const auto subdivideEnd = std::chrono::steady_clock::now();
+                                result.subdivideWallMs =
+                                    std::chrono::duration<double, std::milli>(
+                                        subdivideEnd - subdivideBegin).count();
+                                return result;
+                            });
+                        subdivisionInProgress = true;
+                        state.operationStatus = "Subdividing...";
                     } catch (const std::exception& e) {
                         if (gpu.vao == 0) {
                             try {
@@ -1065,11 +1149,11 @@ int main(int argc, char** argv) {
                                 std::cerr << "Failed to restore render caches: " << rebuildError.what() << '\n';
                             }
                         }
-                        state.operationStatus = std::string("Subdiv failed: ") + e.what();
+                        state.operationStatus = std::string("Subdivision failed: ") + e.what();
                         std::cerr << state.operationStatus << '\n';
                     }
                 }
-                if (!hasMesh) {
+                if (subdivDisabled) {
                     ImGui::EndDisabled();
                 }
                 ImGui::Separator();
@@ -1078,7 +1162,7 @@ int main(int argc, char** argv) {
                 ImGui::Checkbox("Surface", &state.showSurface);
                 ImGui::SameLine();
                 ImGui::Checkbox("Wire", &state.showWireframe);
-                if (!hasMesh) {
+                if (!hasMesh || subdivisionInProgress) {
                     ImGui::BeginDisabled();
                 }
                 if (ImGui::Checkbox("View clip", &state.enableClip)) {
@@ -1110,7 +1194,7 @@ int main(int argc, char** argv) {
                     ImGui::SameLine();
                     ImGui::TextUnformatted("Clip value");
                 }
-                if (!hasMesh) {
+                if (!hasMesh || subdivisionInProgress) {
                     state.enableClip = false;
                     state.lockClipPlane = false;
                     ImGui::EndDisabled();
@@ -1118,23 +1202,22 @@ int main(int argc, char** argv) {
                 ImGui::SliderFloat("Line width", &state.lineWidth, 1.0f, 4.0f, "%.1f");
                 ImGui::ColorEdit3("Surface color", glm::value_ptr(state.surfaceColor));
                 ImGui::ColorEdit3("Wire color", glm::value_ptr(state.wireColor));
-                if (!hasMesh) {
+                if (!hasMesh || subdivisionInProgress) {
                     ImGui::BeginDisabled();
                 }
                 if (ImGui::Button("Reset")) {
                     resetCameraToBounds(state, renderSource.bounds);
                     resetDisplaySettings(state);
                 }
-                if (!hasMesh) {
+                if (!hasMesh || subdivisionInProgress) {
                     ImGui::EndDisabled();
                 }
                 ImGui::End();
             }
 
-            const bool hasRenderableMesh = !document.mesh().positions().empty() &&
-                                           !document.mesh().cells().empty() &&
-                                           !renderSource.positions.empty();
-            const ClipPlane currentClip = state.enableClip && hasRenderableMesh
+            const bool hasPreviewMesh = gpu.triangleIndexCount > 0 || gpu.lineIndexCount > 0;
+            const bool hasClipSource = !renderSource.positions.empty();
+            const ClipPlane currentClip = state.enableClip && hasClipSource
                 ? makeActiveClipPlane(state, renderSource.bounds)
                 : ClipPlane{};
             const ClipCacheKey currentClipKey = makeClipCacheKey(currentClip);
@@ -1183,8 +1266,8 @@ int main(int argc, char** argv) {
                                                     static_cast<float>(width) / static_cast<float>(height),
                                                     0.001f,
                                                     std::max(1000.0f, state.camera.distance * 20.0f));
-            const glm::vec3 modelCenter = hasRenderableMesh
-                ? 0.5f * (renderSource.bounds.min + renderSource.bounds.max)
+            const glm::vec3 modelCenter = hasPreviewMesh
+                ? 0.5f * (render.bounds.min + render.bounds.max)
                 : glm::vec3(0.0f);
             const glm::mat4 model =
                 glm::translate(glm::mat4(1.0f), modelCenter) *
