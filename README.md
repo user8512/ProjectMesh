@@ -490,6 +490,11 @@ std::vector<MeshBlock::Hex> hexes;
 
 ## 后续优化方向
 
+- 优先优化 large-mesh exact clipping：用 block/chunk-level clipping cache 取代当前首次 `View clip` 时构建全局 face-incidence 和全局 GPU clipper 的路径。
+- 在 clipping 优化完成后，评估加入 Laplacian/Taubin smoothing 或 volume-aware smoothing，用于细分后边界/体网格平滑。
+- 在 clipping 优化完成后，加入 hex quality metrics，例如 scaled Jacobian、aspect ratio、skewness、inversion detection，并在 Viewer 中支持质量着色和剖面检查。
+- 在 clipping 优化完成后，研究 feature-preserving subdivision，支持 sharp edge / crease / boundary feature 标记，避免细分和平滑抹掉关键几何特征。
+- 在 clipping 优化完成后，改进 block-aware subdivision scheduling，根据 CPU 内存、GPU 显存、block 大小和 pipeline depth 自动调度，降低峰值内存并提升吞吐。
 - 进一步并行化或 GPU 化多块 global id 生成。
 - 降低多级细分中大网格 raw block 构建和文本读取成本。
 - 增加二进制缓存或内存复用，避免重复文本解析和大规模重组。
