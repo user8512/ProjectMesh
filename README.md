@@ -117,6 +117,12 @@ cmake -S . -B build_cuda -G "Visual Studio 16 2019" -A x64 -T cuda="D:\CUDA" `
 python test\run_viewer.py cow.mesh
 ```
 
+也可以不传 mesh，直接打开空工作台，再在 GUI 中使用 `Import` 导入：
+
+```powershell
+python test\run_viewer.py
+```
+
 `run_viewer.py` 默认使用 CUDA 构建目录 `build_cuda`，并以 `--device gpu` 配置查看器。需要纯 CPU 构建时显式传入 `--device cpu`，此时使用 `build_cpu`：
 
 ```powershell
@@ -125,6 +131,7 @@ python test\run_viewer.py cow.mesh --device cpu
 
 常用参数：
 
+- 位置参数 `mesh` 可选；省略时打开空 GUI，`--extract-only` 和 smoke 模式仍需要传入 mesh。
 - `--device gpu|cpu`：选择 CUDA 或 CPU 构建；默认 `gpu`。
 - `--build-dir`：覆盖构建目录；未指定时 GPU 使用 `build_cuda`，CPU 使用 `build_cpu`。
 - `--skip-build`：跳过 CMake 配置和构建，直接运行已有查看器。

@@ -65,7 +65,9 @@ def main():
     parser = argparse.ArgumentParser(description="Build and launch the ProjectMesh OpenGL viewer.")
     parser.add_argument(
         "mesh",
-        help="Input mesh file. A bare name such as cow.mesh resolves to input/cow.mesh.",
+        nargs="?",
+        help="Optional input mesh file. A bare name such as cow.mesh resolves to input/cow.mesh. "
+             "Omit it to open an empty viewer and use Import from the GUI.",
     )
     parser.add_argument(
         "--device",
@@ -88,7 +90,7 @@ def main():
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parents[1]
-    mesh_path = resolve_mesh_path(root, args.mesh)
+    mesh_path = resolve_mesh_path(root, args.mesh) if args.mesh else None
     build_dir = root / (args.build_dir or ("build_cuda" if args.device == "gpu" else "build_cpu"))
 
     if not args.skip_build:
@@ -110,7 +112,9 @@ def main():
     if not exe.exists():
         raise SystemExit(f"meshblock_viewer executable not found: {exe}")
 
-    cmd = [str(exe), str(mesh_path)]
+    cmd = [str(exe)]
+    if mesh_path is not None:
+        cmd.append(str(mesh_path))
     if args.extract_only:
         cmd.append("--extract-only")
     run_command(cmd, cwd=root)

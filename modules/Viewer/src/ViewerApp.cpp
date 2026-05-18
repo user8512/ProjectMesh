@@ -691,30 +691,47 @@ void main() {
 } // namespace
 
 int main(int argc, char** argv) {
-    std::string currentMeshPath = argc > 1 ? argv[1] : "input/cow.mesh";
+    std::string currentMeshPath;
     const auto hasArgument = [&](const std::string& argument) {
-        for (int i = 2; i < argc; ++i) {
+        for (int i = 1; i < argc; ++i) {
             if (argv[i] != nullptr && argument == argv[i]) {
                 return true;
             }
         }
         return false;
     };
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i] != nullptr && argv[i][0] != '-') {
+            currentMeshPath = argv[i];
+            break;
+        }
+    }
     const bool extractOnly = hasArgument("--extract-only");
     const bool clipComputeSmoke = hasArgument("--clip-compute-smoke");
     const bool subdivExtractSmoke = hasArgument("--subdiv-extract-smoke");
 
     try {
-        meshblock::workbench::MeshDocument document(meshblock::Mesh(currentMeshPath), currentMeshPath);
-        RenderSource renderSource = buildRenderSource(
-            document.mesh().positions(),
-            document.mesh().cells(),
-            RenderSourceMode::SurfaceOnly);
+        if (currentMeshPath.empty() && (extractOnly || clipComputeSmoke || subdivExtractSmoke)) {
+            throw std::runtime_error("Smoke/extract modes require an input mesh path");
+        }
+
+        meshblock::workbench::MeshDocument document =
+            currentMeshPath.empty()
+                ? meshblock::workbench::MeshDocument()
+                : meshblock::workbench::MeshDocument(meshblock::Mesh(currentMeshPath), currentMeshPath);
+        RenderSource renderSource = currentMeshPath.empty()
+            ? RenderSource{}
+            : buildRenderSource(
+                document.mesh().positions(),
+                document.mesh().cells(),
+                RenderSourceMode::SurfaceOnly);
         RenderSource clipSource;
         RenderMesh render;
         std::vector<uint8_t> visibleCells;
-        rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
-        if (render.vertices.empty()) {
+        if (!currentMeshPath.empty()) {
+            rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
+        }
+        if (!currentMeshPath.empty() && render.vertices.empty()) {
             throw std::runtime_error("No boundary faces were extracted from the mesh");
         }
 
@@ -782,7 +799,10 @@ int main(int argc, char** argv) {
         }
 
         ViewerState state;
-        resetCameraToBounds(state, renderSource.bounds);
+        state.operationStatus = currentMeshPath.empty() ? "No mesh loaded" : "Ready";
+        if (!currentMeshPath.empty()) {
+            resetCameraToBounds(state, renderSource.bounds);
+        }
         glfwSetWindowUserPointer(window, &state);
         glfwSetScrollCallback(window, scrollCallback);
 
@@ -857,7 +877,8 @@ int main(int argc, char** argv) {
 
             if (state.showStats) {
                 ImGui::Begin("Mesh", &state.showStats);
-                ImGui::Text("File: %s", document.path().c_str());
+                const bool hasMesh = !document.mesh().positions().empty() && !document.mesh().cells().empty();
+                ImGui::Text("File: %s", hasMesh ? document.path().c_str() : "(none)");
                 ImGui::Text("Subdivision level: %u", document.subdivisionLevel());
                 ImGui::Text("Vertices: %zu", document.mesh().positions().size());
                 ImGui::Text("Hex cells: %zu", document.mesh().cells().size());
@@ -908,6 +929,9 @@ int main(int argc, char** argv) {
                     }
                 }
                 ImGui::SameLine();
+                if (!hasMesh) {
+                    ImGui::BeginDisabled();
+                }
                 if (ImGui::Button("Export")) {
                     const std::string path = chooseExportMeshFile();
                     if (!path.empty()) {
@@ -919,6 +943,9 @@ int main(int argc, char** argv) {
                             std::cerr << state.operationStatus << '\n';
                         }
                     }
+                }
+                if (!hasMesh) {
+                    ImGui::EndDisabled();
                 }
                 ImGui::SameLine();
                 const bool undoDisabled = !document.canUndo();
@@ -937,17 +964,24 @@ int main(int argc, char** argv) {
                                 gpu,
                                 gpuClipper,
                                 gpuClipperAvailable);
-                            rebuildViewerCaches(
-                                document.mesh(),
-                                state,
-                                undoLabel == "Import" ? ViewResetMode::Reset : ViewResetMode::Retarget,
-                                renderSource,
-                                render,
-                                visibleCells,
-                                gpu,
-                                gpuClipper,
-                                gpuClipperAvailable,
-                                lastClipKey);
+                            if (document.mesh().positions().empty() || document.mesh().cells().empty()) {
+                                state.enableClip = false;
+                                state.lockClipPlane = false;
+                                lastClipKey = makeClipCacheKey(ClipPlane{});
+                                gpu = uploadRenderMesh(render);
+                            } else {
+                                rebuildViewerCaches(
+                                    document.mesh(),
+                                    state,
+                                    undoLabel == "Import" ? ViewResetMode::Reset : ViewResetMode::Retarget,
+                                    renderSource,
+                                    render,
+                                    visibleCells,
+                                    gpu,
+                                    gpuClipper,
+                                    gpuClipperAvailable,
+                                    lastClipKey);
+                            }
                             state.operationStatus = "Undo complete";
                         }
                     } catch (const std::exception& e) {
@@ -959,6 +993,9 @@ int main(int argc, char** argv) {
                     ImGui::EndDisabled();
                 }
                 ImGui::Separator();
+                if (!hasMesh) {
+                    ImGui::BeginDisabled();
+                }
                 if (ImGui::Button("Subdiv")) {
                     try {
                         const std::size_t sourceVertexCount = document.mesh().positions().size();
@@ -1032,12 +1069,18 @@ int main(int argc, char** argv) {
                         std::cerr << state.operationStatus << '\n';
                     }
                 }
+                if (!hasMesh) {
+                    ImGui::EndDisabled();
+                }
                 ImGui::Separator();
                 ImGui::Text("Status: %s", state.operationStatus.c_str());
                 ImGui::Separator();
                 ImGui::Checkbox("Surface", &state.showSurface);
                 ImGui::SameLine();
                 ImGui::Checkbox("Wire", &state.showWireframe);
+                if (!hasMesh) {
+                    ImGui::BeginDisabled();
+                }
                 if (ImGui::Checkbox("View clip", &state.enableClip)) {
                     if (state.enableClip) {
                         state.clipPosition = -1.1f;
@@ -1067,17 +1110,33 @@ int main(int argc, char** argv) {
                     ImGui::SameLine();
                     ImGui::TextUnformatted("Clip value");
                 }
+                if (!hasMesh) {
+                    state.enableClip = false;
+                    state.lockClipPlane = false;
+                    ImGui::EndDisabled();
+                }
                 ImGui::SliderFloat("Line width", &state.lineWidth, 1.0f, 4.0f, "%.1f");
                 ImGui::ColorEdit3("Surface color", glm::value_ptr(state.surfaceColor));
                 ImGui::ColorEdit3("Wire color", glm::value_ptr(state.wireColor));
+                if (!hasMesh) {
+                    ImGui::BeginDisabled();
+                }
                 if (ImGui::Button("Reset")) {
                     resetCameraToBounds(state, renderSource.bounds);
                     resetDisplaySettings(state);
                 }
+                if (!hasMesh) {
+                    ImGui::EndDisabled();
+                }
                 ImGui::End();
             }
 
-            const ClipPlane currentClip = state.enableClip ? makeActiveClipPlane(state, renderSource.bounds) : ClipPlane{};
+            const bool hasRenderableMesh = !document.mesh().positions().empty() &&
+                                           !document.mesh().cells().empty() &&
+                                           !renderSource.positions.empty();
+            const ClipPlane currentClip = state.enableClip && hasRenderableMesh
+                ? makeActiveClipPlane(state, renderSource.bounds)
+                : ClipPlane{};
             const ClipCacheKey currentClipKey = makeClipCacheKey(currentClip);
             if (clipCacheChanged(lastClipKey, currentClipKey)) {
                 try {
@@ -1124,7 +1183,9 @@ int main(int argc, char** argv) {
                                                     static_cast<float>(width) / static_cast<float>(height),
                                                     0.001f,
                                                     std::max(1000.0f, state.camera.distance * 20.0f));
-            const glm::vec3 modelCenter = 0.5f * (renderSource.bounds.min + renderSource.bounds.max);
+            const glm::vec3 modelCenter = hasRenderableMesh
+                ? 0.5f * (renderSource.bounds.min + renderSource.bounds.max)
+                : glm::vec3(0.0f);
             const glm::mat4 model =
                 glm::translate(glm::mat4(1.0f), modelCenter) *
                 glm::mat4_cast(state.modelRotation) *
@@ -1141,7 +1202,7 @@ int main(int argc, char** argv) {
             glUniform3fv(glGetUniformLocation(program, "uCameraPosition"), 1, glm::value_ptr(eye));
             glBindVertexArray(gpu.vao);
 
-            if (state.showSurface) {
+            if (state.showSurface && gpu.triangleIndexCount > 0) {
                 glUniform3fv(glGetUniformLocation(program, "uColor"), 1, glm::value_ptr(state.surfaceColor));
                 glUniform1i(glGetUniformLocation(program, "uUseLighting"), 1);
                 glVertexArrayElementBuffer(gpu.vao, gpu.triangleEbo);
@@ -1151,7 +1212,7 @@ int main(int argc, char** argv) {
                 glDisable(GL_POLYGON_OFFSET_FILL);
             }
 
-            if (state.showWireframe) {
+            if (state.showWireframe && gpu.lineIndexCount > 0) {
                 glUniform3fv(glGetUniformLocation(program, "uColor"), 1, glm::value_ptr(state.wireColor));
                 glUniform1i(glGetUniformLocation(program, "uUseLighting"), 0);
                 glLineWidth(state.lineWidth);
