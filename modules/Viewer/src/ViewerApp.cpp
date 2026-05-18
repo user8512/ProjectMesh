@@ -57,6 +57,13 @@ using meshblock::MeshBlock;
 using meshblock::Vec3;
 using namespace meshblock::viewer;
 
+enum class QualityMetric {
+    None,
+    ScaledJacobian,
+    AspectRatio,
+    Skewness,
+};
+
 struct Camera {
     glm::vec3 target = glm::vec3(0.0f);
     float distance = 1.0f;
@@ -86,7 +93,7 @@ struct ViewerState {
     float lineWidth = 1.0f;
     glm::vec3 surfaceColor = glm::vec3(1.0f);
     glm::vec3 wireColor = glm::vec3(0.0f);
-    bool qualityColoring = false;
+    QualityMetric activeQualityMetric = QualityMetric::None;
     std::string operationStatus = "Ready";
 };
 
@@ -190,7 +197,7 @@ void resetDisplaySettings(ViewerState& state) {
     state.lineWidth = 1.0f;
     state.surfaceColor = glm::vec3(1.0f);
     state.wireColor = glm::vec3(0.0f);
-    state.qualityColoring = false;
+    state.activeQualityMetric = QualityMetric::None;
 }
 
 void retargetCameraToBounds(ViewerState& state, const Bounds& bounds) {
@@ -670,6 +677,82 @@ void drawAxisOverlay(const glm::mat4& view, const glm::quat& modelRotation, int 
     }
 }
 
+ImU32 legendColor(float value) {
+    glm::vec3 color;
+    if (value < 0.0f) {
+        color = glm::vec3(0.45f, 0.12f, 0.58f);
+    } else {
+        struct Stop {
+            float x;
+            glm::vec3 color;
+        };
+        constexpr std::array<Stop, 5> stops{{
+            {0.00f, glm::vec3(0.98f, 0.88f, 0.18f)},
+            {0.30f, glm::vec3(0.76f, 0.64f, 0.10f)},
+            {0.55f, glm::vec3(0.22f, 0.72f, 0.32f)},
+            {0.78f, glm::vec3(0.12f, 0.70f, 0.86f)},
+            {1.00f, glm::vec3(0.12f, 0.20f, 0.78f)},
+        }};
+        const float t = std::clamp(value, 0.0f, 1.0f);
+        color = stops.back().color;
+        for (std::size_t i = 1; i < stops.size(); ++i) {
+            if (t <= stops[i].x) {
+                const float u = (t - stops[i - 1].x) / (stops[i].x - stops[i - 1].x);
+                color = glm::mix(stops[i - 1].color, stops[i].color, u);
+                break;
+            }
+        }
+    }
+    return ImGui::ColorConvertFloat4ToU32(ImVec4(color.r, color.g, color.b, 1.0f));
+}
+
+void drawQualityLegend(QualityMetric metric, int width, int height) {
+    if (metric == QualityMetric::None) {
+        return;
+    }
+
+    const float x = static_cast<float>(width) - 116.0f;
+    const float y = 24.0f;
+    const float barWidth = 16.0f;
+    const float bottomReserve = 150.0f;
+    const float barHeight = std::max(140.0f, static_cast<float>(height) - y - bottomReserve);
+
+    ImDrawList* drawList = ImGui::GetForegroundDrawList();
+    drawList->AddRectFilled(ImVec2(x - 10.0f, y - 10.0f),
+                            ImVec2(x + 92.0f, y + barHeight + 26.0f),
+                            IM_COL32(18, 22, 26, 190),
+                            4.0f);
+
+    constexpr int kSteps = 160;
+    for (int i = 0; i < kSteps; ++i) {
+        const float t0 = static_cast<float>(i) / static_cast<float>(kSteps);
+        const float t1 = static_cast<float>(i + 1) / static_cast<float>(kSteps);
+        const float value = 1.0f - t0;
+        drawList->AddRectFilled(
+            ImVec2(x, y + t0 * barHeight),
+            ImVec2(x + barWidth, y + t1 * barHeight + 1.0f),
+            legendColor(value));
+    }
+    drawList->AddRect(ImVec2(x, y), ImVec2(x + barWidth, y + barHeight), IM_COL32(245, 245, 245, 180));
+    for (int tick = 0; tick <= 10; ++tick) {
+        const float value = static_cast<float>(tick) * 0.1f;
+        const float tickY = y + (1.0f - value) * barHeight;
+        drawList->AddLine(ImVec2(x + barWidth + 2.0f, tickY),
+                          ImVec2(x + barWidth + 7.0f, tickY),
+                          IM_COL32(235, 235, 235, 190),
+                          1.0f);
+        char label[8];
+        std::snprintf(label, sizeof(label), "%.1f", value);
+        drawList->AddText(ImVec2(x + 12.0f + barWidth, tickY - 7.0f),
+                          IM_COL32(235, 235, 235, 255),
+                          label);
+    }
+    drawList->AddRectFilled(ImVec2(x, y + barHeight + 8.0f),
+                            ImVec2(x + barWidth, y + barHeight + 20.0f),
+                            legendColor(-1.0f));
+    drawList->AddText(ImVec2(x + 24.0f, y + barHeight + 4.0f), IM_COL32(235, 235, 235, 255), "<0");
+}
+
 const char* kVertexShader = R"GLSL(
 #version 450 core
 layout(location = 0) in vec3 inPosition;
@@ -938,7 +1021,7 @@ int main(int argc, char** argv) {
                         "Subdiv");
                     hasScaledJacobian = false;
                     scaledJacobian = {};
-                    state.qualityColoring = false;
+                    state.activeQualityMetric = QualityMetric::None;
                     ViewerRebuildTiming viewerTiming;
                     rebuildViewerCaches(
                         document.mesh(),
@@ -1022,7 +1105,7 @@ int main(int argc, char** argv) {
                                 "Import");
                             hasScaledJacobian = false;
                             scaledJacobian = {};
-                            state.qualityColoring = false;
+                            state.activeQualityMetric = QualityMetric::None;
                             renderSource = std::move(newSource);
                             render = std::move(newRender);
                             visibleCells = std::move(newVisibleCells);
@@ -1072,7 +1155,7 @@ int main(int argc, char** argv) {
                         if (document.undo()) {
                             hasScaledJacobian = false;
                             scaledJacobian = {};
-                            state.qualityColoring = false;
+                            state.activeQualityMetric = QualityMetric::None;
                             releaseRenderCaches(
                                 renderSource,
                                 clipSource,
@@ -1126,7 +1209,7 @@ int main(int argc, char** argv) {
                         state.lockClipPlane = false;
                         hasScaledJacobian = false;
                         scaledJacobian = {};
-                        state.qualityColoring = false;
+                        state.activeQualityMetric = QualityMetric::None;
                         lastClipKey = makeClipCacheKey(ClipPlane{});
                         releaseSubdivisionCpuCaches(
                             renderSource,
@@ -1182,57 +1265,87 @@ int main(int argc, char** argv) {
                 if (qualityDisabled) {
                     ImGui::BeginDisabled();
                 }
-                if (ImGui::Button("Jacobi")) {
+                bool jacobiSelected = state.activeQualityMetric == QualityMetric::ScaledJacobian;
+                bool aspectSelected = state.activeQualityMetric == QualityMetric::AspectRatio;
+                bool skewnessSelected = state.activeQualityMetric == QualityMetric::Skewness;
+                if (ImGui::Checkbox("Scaled Jacobian", &jacobiSelected)) {
                     try {
-                        const auto qualityBegin = std::chrono::steady_clock::now();
-                        scaledJacobian = meshblock::quality::computeScaledJacobianCpu(
-                            document.mesh().positions(),
-                            document.mesh().cells());
-                        const auto qualityEnd = std::chrono::steady_clock::now();
+                        if (jacobiSelected) {
+                            double computeMs = 0.0;
+                            if (!hasScaledJacobian) {
+                                const auto qualityBegin = std::chrono::steady_clock::now();
+                                scaledJacobian = meshblock::quality::computeScaledJacobianCpu(
+                                    document.mesh().positions(),
+                                    document.mesh().cells());
+                                const auto qualityEnd = std::chrono::steady_clock::now();
+                                computeMs = elapsedMs(qualityBegin, qualityEnd);
+                                hasScaledJacobian = true;
+                            }
 
-                        if (gpuClipperAvailable) {
-                            destroyGpuClipper(gpuClipper);
-                            gpuClipperAvailable = false;
+                            state.activeQualityMetric = QualityMetric::ScaledJacobian;
+                            state.surfaceColor = glm::vec3(1.0f);
+                            if (state.enableClip) {
+                                const ClipPlane qualityClip = makeActiveClipPlane(state, renderSource.bounds);
+                                if (shouldUseLargeClipPath(document.mesh())) {
+                                    if (gpuClipperAvailable) {
+                                        destroyGpuClipper(gpuClipper);
+                                        gpuClipperAvailable = false;
+                                    }
+                                    clipSource = {};
+                                    rebuildLargeClipRenderMesh(
+                                        renderSource,
+                                        document.mesh().positions(),
+                                        document.mesh().cells(),
+                                        qualityClip,
+                                        render,
+                                        &scaledJacobian.values);
+                                } else {
+                                    ensureClipResources(document.mesh(), clipSource, gpuClipper, gpuClipperAvailable);
+                                    rebuildRenderMesh(clipSource, qualityClip, render, visibleCells, &scaledJacobian.values);
+                                }
+                            } else {
+                                renderSource = buildRenderSource(
+                                    document.mesh().positions(),
+                                    document.mesh().cells(),
+                                    RenderSourceMode::SurfaceOnly);
+                                rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells, &scaledJacobian.values);
+                            }
+                            updateGpuMesh(gpu, render);
+
+                            std::ostringstream status;
+                            status << "Scaled Jacobian " << (computeMs > 0.0 ? "computed" : "cached")
+                                   << ": min " << scaledJacobian.minValue
+                                   << ", mean " << scaledJacobian.meanValue;
+                            if (computeMs > 0.0) {
+                                status << ", " << computeMs << " ms";
+                            }
+                            state.operationStatus = status.str();
+                        } else if (state.activeQualityMetric == QualityMetric::ScaledJacobian) {
+                            state.activeQualityMetric = QualityMetric::None;
+                            if (!state.enableClip) {
+                                rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
+                                updateGpuMesh(gpu, render);
+                            } else {
+                                lastClipKey = ClipCacheKey{false, 999999.0f, glm::vec3(0.0f)};
+                            }
                         }
-                        clipSource = {};
-                        state.enableClip = false;
-                        state.lockClipPlane = false;
-                        lastClipKey = makeClipCacheKey(ClipPlane{});
-
-                        renderSource = buildRenderSource(
-                            document.mesh().positions(),
-                            document.mesh().cells(),
-                            RenderSourceMode::SurfaceOnly);
-                        rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells, &scaledJacobian.values);
-                        updateGpuMesh(gpu, render);
-                        hasScaledJacobian = true;
-                        state.qualityColoring = true;
-                        state.surfaceColor = glm::vec3(1.0f);
-
-                        std::ostringstream status;
-                        status << "Jacobi complete: min " << scaledJacobian.minValue
-                               << ", mean " << scaledJacobian.meanValue
-                               << ", " << elapsedMs(qualityBegin, qualityEnd) << " ms";
-                        state.operationStatus = status.str();
                     } catch (const std::exception& e) {
-                        hasScaledJacobian = false;
-                        scaledJacobian = {};
-                        state.qualityColoring = false;
-                        state.operationStatus = std::string("Jacobi failed: ") + e.what();
+                        state.activeQualityMetric = QualityMetric::None;
+                        state.operationStatus = std::string("Scaled Jacobian failed: ") + e.what();
                         std::cerr << state.operationStatus << '\n';
                     }
                 }
                 ImGui::SameLine();
                 ImGui::BeginDisabled();
-                ImGui::Button("Aspect ratio");
+                ImGui::Checkbox("Aspect ratio", &aspectSelected);
                 ImGui::SameLine();
-                ImGui::Button("Skewness");
+                ImGui::Checkbox("Skewness", &skewnessSelected);
                 ImGui::EndDisabled();
                 if (qualityDisabled) {
                     ImGui::EndDisabled();
                 }
-                if (hasScaledJacobian) {
-                    ImGui::Text("Jacobi min %.4f  mean %.4f  inverted %u  degenerate %u",
+                if (state.activeQualityMetric == QualityMetric::ScaledJacobian && hasScaledJacobian) {
+                    ImGui::Text("Scaled Jacobian min %.4f  mean %.4f  inverted %u  degenerate %u",
                                 scaledJacobian.minValue,
                                 scaledJacobian.meanValue,
                                 scaledJacobian.invertedCount,
@@ -1249,7 +1362,6 @@ int main(int argc, char** argv) {
                 }
                 if (ImGui::Checkbox("View clip", &state.enableClip)) {
                     if (state.enableClip) {
-                        state.qualityColoring = false;
                         state.clipPosition = -1.1f;
                         state.pendingClipPosition = state.clipPosition;
                         if (state.lockClipPlane) {
@@ -1308,6 +1420,10 @@ int main(int argc, char** argv) {
                 ? makeActiveClipPlane(state, renderSource.bounds)
                 : ClipPlane{};
             const ClipCacheKey currentClipKey = makeClipCacheKey(currentClip);
+            const std::vector<float>* activeCellScalars =
+                state.activeQualityMetric == QualityMetric::ScaledJacobian && hasScaledJacobian
+                    ? &scaledJacobian.values
+                    : nullptr;
             if (clipCacheChanged(lastClipKey, currentClipKey)) {
                 try {
                     if (currentClip.enabled) {
@@ -1322,19 +1438,20 @@ int main(int argc, char** argv) {
                                 document.mesh().positions(),
                                 document.mesh().cells(),
                                 currentClip,
-                                render);
+                                render,
+                                activeCellScalars);
                             updateGpuMesh(gpu, render);
                         } else {
                             ensureClipResources(document.mesh(), clipSource, gpuClipper, gpuClipperAvailable);
-                            if (gpuClipperAvailable) {
+                            if (gpuClipperAvailable && activeCellScalars == nullptr) {
                                 updateGpuMeshWithClipCompute(gpuClipper, gpu, render, currentClip);
                             } else {
-                                rebuildRenderMesh(clipSource, currentClip, render, visibleCells);
+                                rebuildRenderMesh(clipSource, currentClip, render, visibleCells, activeCellScalars);
                                 updateGpuMesh(gpu, render);
                             }
                         }
                     } else {
-                        rebuildRenderMesh(renderSource, currentClip, render, visibleCells);
+                        rebuildRenderMesh(renderSource, currentClip, render, visibleCells, activeCellScalars);
                         updateGpuMesh(gpu, render);
                     }
                     lastClipKey = currentClipKey;
@@ -1373,7 +1490,8 @@ int main(int argc, char** argv) {
             glBindVertexArray(gpu.vao);
 
             if (state.showSurface && gpu.triangleIndexCount > 0) {
-                const glm::vec3 surfaceTint = state.qualityColoring ? glm::vec3(1.0f) : state.surfaceColor;
+                const glm::vec3 surfaceTint =
+                    state.activeQualityMetric == QualityMetric::None ? state.surfaceColor : glm::vec3(1.0f);
                 glUniform3fv(glGetUniformLocation(program, "uColor"), 1, glm::value_ptr(surfaceTint));
                 glUniform1i(glGetUniformLocation(program, "uUseLighting"), 1);
                 glVertexArrayElementBuffer(gpu.vao, gpu.triangleEbo);
@@ -1393,6 +1511,7 @@ int main(int argc, char** argv) {
                 glDepthFunc(GL_LESS);
             }
 
+            drawQualityLegend(state.activeQualityMetric, width, height);
             drawAxisOverlay(view, state.modelRotation, width, height);
 
             ImGui::Render();

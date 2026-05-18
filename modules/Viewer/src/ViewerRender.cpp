@@ -51,6 +51,12 @@ struct FaceIncidentNode {
 struct VisibleFaceCandidate {
     std::array<uint32_t, 4> verts{};
     uint32_t visibleIncidentCount = 0;
+    uint32_t sourceCell = std::numeric_limits<uint32_t>::max();
+};
+
+struct VisibleFaceSource {
+    std::array<uint32_t, 4> verts{};
+    uint32_t cell = std::numeric_limits<uint32_t>::max();
 };
 
 struct WorkRange {
@@ -93,17 +99,29 @@ glm::vec3 faceNormal(const std::array<glm::vec3, 4>& p) {
 
 glm::vec3 qualityColor(float value) {
     if (value < 0.0f) {
-        return glm::vec3(0.72f, 0.05f, 0.82f);
+        return glm::vec3(0.45f, 0.12f, 0.58f);
     }
+
+    struct Stop {
+        float x;
+        glm::vec3 color;
+    };
+    constexpr std::array<Stop, 5> stops{{
+        {0.00f, glm::vec3(0.98f, 0.88f, 0.18f)},
+        {0.30f, glm::vec3(0.76f, 0.64f, 0.10f)},
+        {0.55f, glm::vec3(0.22f, 0.72f, 0.32f)},
+        {0.78f, glm::vec3(0.12f, 0.70f, 0.86f)},
+        {1.00f, glm::vec3(0.12f, 0.20f, 0.78f)},
+    }};
 
     const float t = std::clamp(value, 0.0f, 1.0f);
-    if (t < 0.5f) {
-        const float u = t * 2.0f;
-        return glm::mix(glm::vec3(0.88f, 0.08f, 0.06f), glm::vec3(0.95f, 0.78f, 0.12f), u);
+    for (std::size_t i = 1; i < stops.size(); ++i) {
+        if (t <= stops[i].x) {
+            const float u = (t - stops[i - 1].x) / (stops[i].x - stops[i - 1].x);
+            return glm::mix(stops[i - 1].color, stops[i].color, u);
+        }
     }
-
-    const float u = (t - 0.5f) * 2.0f;
-    return glm::mix(glm::vec3(0.95f, 0.78f, 0.12f), glm::vec3(0.12f, 0.74f, 0.28f), u);
+    return stops.back().color;
 }
 
 glm::vec3 colorForFace(const SourceFace& face, const std::vector<float>* cellScalars) {
@@ -509,7 +527,8 @@ void rebuildLargeClipRenderMesh(const RenderSource& surfaceSource,
                                 const std::vector<Vec3>& positions,
                                 const std::vector<MeshBlock::Hex>& cells,
                                 const ClipPlane& clip,
-                                RenderMesh& render) {
+                                RenderMesh& render,
+                                const std::vector<float>* cellScalars) {
     render.vertices.clear();
     render.triangleIndices.clear();
     render.lineIndices.clear();
@@ -605,10 +624,10 @@ void rebuildLargeClipRenderMesh(const RenderSource& surfaceSource,
         render.visibleCells += count;
     }
 
-    std::vector<std::vector<std::array<uint32_t, 4>>> localVisibleFaces(cellRanges.size());
+    std::vector<std::vector<VisibleFaceSource>> localVisibleFaces(cellRanges.size());
     if (!candidateFaces.empty() || !surfaceFaceKeys.empty()) {
         parallelForRanges(cellRanges, [&](std::size_t rangeId, std::size_t begin, std::size_t end) {
-            std::vector<std::array<uint32_t, 4>>& out = localVisibleFaces[rangeId];
+            std::vector<VisibleFaceSource>& out = localVisibleFaces[rangeId];
             out.reserve((end - begin) / 8);
             for (std::size_t cellId = begin; cellId < end; ++cellId) {
                 const MeshBlock::Hex& cell = cells[cellId];
@@ -631,7 +650,7 @@ void rebuildLargeClipRenderMesh(const RenderSource& surfaceSource,
                     const FaceKey key = makeFaceKey(faceVerts);
                     if (surfaceFaceKeys.find(key) != surfaceFaceKeys.end() ||
                         candidateFaces.find(key) != candidateFaces.end()) {
-                        out.push_back(faceVerts);
+                        out.push_back(VisibleFaceSource{faceVerts, static_cast<uint32_t>(cellId)});
                     }
                 }
             }
@@ -645,10 +664,11 @@ void rebuildLargeClipRenderMesh(const RenderSource& surfaceSource,
     }
     visibleFaces.reserve(visibleFaceEstimate * 2 + 1);
     for (const auto& faces : localVisibleFaces) {
-        for (const auto& faceVerts : faces) {
-            VisibleFaceCandidate& face = visibleFaces[makeFaceKey(faceVerts)];
+        for (const VisibleFaceSource& sourceFace : faces) {
+            VisibleFaceCandidate& face = visibleFaces[makeFaceKey(sourceFace.verts)];
             if (face.visibleIncidentCount == 0) {
-                face.verts = faceVerts;
+                face.verts = sourceFace.verts;
+                face.sourceCell = sourceFace.cell;
             }
             ++face.visibleIncidentCount;
         }
@@ -668,11 +688,11 @@ void rebuildLargeClipRenderMesh(const RenderSource& surfaceSource,
     render.triangleIndices.resize(visibleFaceCount * 6);
     render.lineIndices.resize(visibleFaceCount * 8);
 
-    const auto writeFace = [&](std::size_t outputFace, const std::array<glm::vec3, 4>& p) {
+    const auto writeFace = [&](std::size_t outputFace, const std::array<glm::vec3, 4>& p, const glm::vec3& color) {
         const glm::vec3 n = faceNormal(p);
         const uint32_t base = static_cast<uint32_t>(outputFace * 4);
         for (uint32_t i = 0; i < 4; ++i) {
-            render.vertices[base + i] = RenderVertex{p[i], n, glm::vec3(1.0f)};
+            render.vertices[base + i] = RenderVertex{p[i], n, color};
         }
 
         const uint32_t triangleBase = static_cast<uint32_t>(outputFace * 6);
@@ -703,7 +723,8 @@ void rebuildLargeClipRenderMesh(const RenderSource& surfaceSource,
         for (uint32_t i = 0; i < 4; ++i) {
             p[i] = toGlm(positions[item.second.verts[i]]);
         }
-        writeFace(outputFace++, p);
+        const SourceFace colorFace{{}, 0, 0, item.second.sourceCell};
+        writeFace(outputFace++, p, colorForFace(colorFace, cellScalars));
     }
 }
 
