@@ -62,11 +62,17 @@ set(PROJECTMESH_WORKBENCH_SOURCES
     modules/Workbench/include/MeshDocument.h
 )
 
+set(PROJECTMESH_QUALITY_SOURCES
+    modules/Quality/src/MeshQuality.cpp
+    modules/Quality/include/MeshQuality.h
+)
+
 add_library(meshblock
     ${PROJECTMESH_CORE_SOURCES}
     ${PROJECTMESH_CLUSTERING_SOURCES}
     ${PROJECTMESH_CCSUBDIV_SOURCES}
     ${PROJECTMESH_WORKBENCH_SOURCES}
+    ${PROJECTMESH_QUALITY_SOURCES}
 )
 
 if(PROJECTMESH_ENABLE_CUDA)
@@ -105,6 +111,7 @@ target_include_directories(meshblock
         "${CMAKE_CURRENT_SOURCE_DIR}/modules/Clustering/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/modules/CCSubdiv/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/modules/Workbench/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/modules/Quality/include"
         "${EIGEN_INCLUDE_DIR}"
 )
 

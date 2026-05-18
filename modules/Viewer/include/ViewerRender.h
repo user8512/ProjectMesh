@@ -21,6 +21,7 @@ struct Bounds {
 struct RenderVertex {
     glm::vec3 position;
     glm::vec3 normal;
+    glm::vec3 color = glm::vec3(1.0f);
 };
 
 struct RenderMesh {
@@ -36,6 +37,7 @@ struct SourceFace {
     std::array<uint32_t, 4> verts{};
     uint32_t incidentOffset = 0;
     uint32_t incidentCount = 0;
+    uint32_t sourceCell = std::numeric_limits<uint32_t>::max();
 };
 
 struct RenderSource {
@@ -91,7 +93,8 @@ RenderSource buildRenderSourceFromBoundaryFaces(
 void rebuildRenderMesh(const RenderSource& source,
                        const ClipPlane& clip,
                        RenderMesh& render,
-                       std::vector<uint8_t>& visibleCells);
+                       std::vector<uint8_t>& visibleCells,
+                       const std::vector<float>* cellScalars = nullptr);
 void rebuildLargeClipRenderMesh(const RenderSource& surfaceSource,
                                 const std::vector<Vec3>& positions,
                                 const std::vector<MeshBlock::Hex>& cells,

@@ -40,6 +40,7 @@ struct FaceOccurrence {
     std::array<uint32_t, 4> verts{};
     uint32_t incidentHead = std::numeric_limits<uint32_t>::max();
     uint32_t incidentCount = 0;
+    uint32_t sourceCell = std::numeric_limits<uint32_t>::max();
 };
 
 struct FaceIncidentNode {
@@ -88,6 +89,30 @@ glm::vec3 faceNormal(const std::array<glm::vec3, 4>& p) {
         return glm::vec3(0.0f, 0.0f, 1.0f);
     }
     return glm::normalize(n);
+}
+
+glm::vec3 qualityColor(float value) {
+    if (value < 0.0f) {
+        return glm::vec3(0.72f, 0.05f, 0.82f);
+    }
+
+    const float t = std::clamp(value, 0.0f, 1.0f);
+    if (t < 0.5f) {
+        const float u = t * 2.0f;
+        return glm::mix(glm::vec3(0.88f, 0.08f, 0.06f), glm::vec3(0.95f, 0.78f, 0.12f), u);
+    }
+
+    const float u = (t - 0.5f) * 2.0f;
+    return glm::mix(glm::vec3(0.95f, 0.78f, 0.12f), glm::vec3(0.12f, 0.74f, 0.28f), u);
+}
+
+glm::vec3 colorForFace(const SourceFace& face, const std::vector<float>* cellScalars) {
+    if (cellScalars == nullptr ||
+        face.sourceCell == std::numeric_limits<uint32_t>::max() ||
+        face.sourceCell >= cellScalars->size()) {
+        return glm::vec3(1.0f);
+    }
+    return qualityColor((*cellScalars)[face.sourceCell]);
 }
 
 std::vector<WorkRange> makeWorkRanges(std::size_t count, std::size_t minItemsPerThread) {
@@ -155,7 +180,12 @@ RenderSource buildRenderSource(const std::vector<Vec3>& positions,
     }
 
     if (mode == RenderSourceMode::SurfaceOnly) {
-        std::unordered_map<FaceKey, std::array<uint32_t, 4>, FaceKeyHash> boundaryFaces;
+        struct BoundaryFace {
+            std::array<uint32_t, 4> verts{};
+            uint32_t cell = std::numeric_limits<uint32_t>::max();
+        };
+
+        std::unordered_map<FaceKey, BoundaryFace, FaceKeyHash> boundaryFaces;
         boundaryFaces.reserve(cells.size());
 
         for (uint32_t cellId = 0; cellId < cells.size(); ++cellId) {
@@ -173,7 +203,7 @@ RenderSource buildRenderSource(const std::vector<Vec3>& positions,
                 const FaceKey key = makeFaceKey(faceVerts);
                 const auto found = boundaryFaces.find(key);
                 if (found == boundaryFaces.end()) {
-                    boundaryFaces.emplace(key, faceVerts);
+                    boundaryFaces.emplace(key, BoundaryFace{faceVerts, cellId});
                 } else {
                     boundaryFaces.erase(found);
                 }
@@ -183,9 +213,10 @@ RenderSource buildRenderSource(const std::vector<Vec3>& positions,
         source.faces.reserve(boundaryFaces.size());
         for (const auto& item : boundaryFaces) {
             SourceFace face;
-            face.verts = item.second;
+            face.verts = item.second.verts;
             face.incidentOffset = 0;
             face.incidentCount = 1;
+            face.sourceCell = item.second.cell;
             source.faces.push_back(face);
         }
         return source;
@@ -219,6 +250,7 @@ RenderSource buildRenderSource(const std::vector<Vec3>& positions,
                 faceMap.emplace(key, faceId);
                 FaceOccurrence occurrence;
                 occurrence.verts = faceVerts;
+                occurrence.sourceCell = cellId;
                 if (mode == RenderSourceMode::FullClipping) {
                     occurrence.incidentHead = static_cast<uint32_t>(incidentNodes.size());
                     incidentNodes.push_back(FaceIncidentNode{cellId, std::numeric_limits<uint32_t>::max()});
@@ -258,6 +290,7 @@ RenderSource buildRenderSource(const std::vector<Vec3>& positions,
             ? static_cast<uint32_t>(source.faceCells.size())
             : 0;
         face.incidentCount = occurrence.incidentCount;
+        face.sourceCell = occurrence.sourceCell;
         if (mode == RenderSourceMode::FullClipping) {
             for (uint32_t node = occurrence.incidentHead;
                  node != std::numeric_limits<uint32_t>::max();
@@ -317,7 +350,8 @@ RenderSource buildRenderSourceFromBoundaryFaces(
 void rebuildRenderMesh(const RenderSource& source,
                        const ClipPlane& clip,
                        RenderMesh& render,
-                       std::vector<uint8_t>& visibleCells) {
+                       std::vector<uint8_t>& visibleCells,
+                       const std::vector<float>* cellScalars) {
     render.vertices.clear();
     render.triangleIndices.clear();
     render.lineIndices.clear();
@@ -442,9 +476,10 @@ void rebuildRenderMesh(const RenderSource& source,
             }
 
             const glm::vec3 n = faceNormal(p);
+            const glm::vec3 color = colorForFace(face, cellScalars);
             const uint32_t base = outputFace * 4;
             for (uint32_t i = 0; i < 4; ++i) {
-                render.vertices[base + i] = RenderVertex{p[i], n};
+                render.vertices[base + i] = RenderVertex{p[i], n, color};
             }
 
             const uint32_t triangleBase = outputFace * 6;
@@ -637,7 +672,7 @@ void rebuildLargeClipRenderMesh(const RenderSource& surfaceSource,
         const glm::vec3 n = faceNormal(p);
         const uint32_t base = static_cast<uint32_t>(outputFace * 4);
         for (uint32_t i = 0; i < 4; ++i) {
-            render.vertices[base + i] = RenderVertex{p[i], n};
+            render.vertices[base + i] = RenderVertex{p[i], n, glm::vec3(1.0f)};
         }
 
         const uint32_t triangleBase = static_cast<uint32_t>(outputFace * 6);
@@ -744,6 +779,9 @@ GpuMesh uploadRenderMesh(const RenderMesh& render) {
     glEnableVertexArrayAttrib(gpu.vao, 1);
     glVertexArrayAttribFormat(gpu.vao, 1, 3, GL_FLOAT, GL_FALSE, offsetof(RenderVertex, normal));
     glVertexArrayAttribBinding(gpu.vao, 1, 0);
+    glEnableVertexArrayAttrib(gpu.vao, 2);
+    glVertexArrayAttribFormat(gpu.vao, 2, 3, GL_FLOAT, GL_FALSE, offsetof(RenderVertex, color));
+    glVertexArrayAttribBinding(gpu.vao, 2, 0);
 
     glCreateBuffers(1, &gpu.triangleEbo);
     glNamedBufferData(gpu.triangleEbo,
@@ -904,13 +942,16 @@ vec3 faceNormal(vec3 p0, vec3 p1, vec3 p2, vec3 p3) {
 }
 
 void writeVertex(uint vertexSlot, vec3 p, vec3 n) {
-    uint base = vertexSlot * 6u;
+    uint base = vertexSlot * 9u;
     outVertices[base + 0u] = p.x;
     outVertices[base + 1u] = p.y;
     outVertices[base + 2u] = p.z;
     outVertices[base + 3u] = n.x;
     outVertices[base + 4u] = n.y;
     outVertices[base + 5u] = n.z;
+    outVertices[base + 6u] = 1.0;
+    outVertices[base + 7u] = 1.0;
+    outVertices[base + 8u] = 1.0;
 }
 
 void main() {

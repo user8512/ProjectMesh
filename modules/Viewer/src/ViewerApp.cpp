@@ -10,6 +10,7 @@
 
 #include "Mesh.h"
 #include "MeshDocument.h"
+#include "MeshQuality.h"
 
 #include <imgui.h>
 #include <imgui_impl_glfw.h>
@@ -85,6 +86,7 @@ struct ViewerState {
     float lineWidth = 1.0f;
     glm::vec3 surfaceColor = glm::vec3(1.0f);
     glm::vec3 wireColor = glm::vec3(0.0f);
+    bool qualityColoring = false;
     std::string operationStatus = "Ready";
 };
 
@@ -188,6 +190,7 @@ void resetDisplaySettings(ViewerState& state) {
     state.lineWidth = 1.0f;
     state.surfaceColor = glm::vec3(1.0f);
     state.wireColor = glm::vec3(0.0f);
+    state.qualityColoring = false;
 }
 
 void retargetCameraToBounds(ViewerState& state, const Bounds& bounds) {
@@ -671,17 +674,20 @@ const char* kVertexShader = R"GLSL(
 #version 450 core
 layout(location = 0) in vec3 inPosition;
 layout(location = 1) in vec3 inNormal;
+layout(location = 2) in vec3 inColor;
 
 uniform mat4 uMvp;
 uniform mat4 uModel;
 
 out vec3 vWorldPosition;
 out vec3 vNormal;
+out vec3 vColor;
 
 void main() {
     vec4 worldPosition = uModel * vec4(inPosition, 1.0);
     vWorldPosition = worldPosition.xyz;
     vNormal = mat3(uModel) * inNormal;
+    vColor = inColor;
     gl_Position = uMvp * vec4(inPosition, 1.0);
 }
 )GLSL";
@@ -690,6 +696,7 @@ const char* kFragmentShader = R"GLSL(
 #version 450 core
 in vec3 vWorldPosition;
 in vec3 vNormal;
+in vec3 vColor;
 
 uniform vec3 uColor;
 uniform vec3 uCameraPosition;
@@ -709,7 +716,8 @@ void main() {
     vec3 lightDir = normalize(vec3(0.35, 0.75, 0.55));
     float diffuse = max(dot(n, lightDir), 0.0);
     float rim = pow(max(1.0 - abs(dot(n, viewDir)), 0.0), 2.0);
-    vec3 color = uColor * (0.38 + 0.62 * diffuse) + vec3(0.18, 0.22, 0.26) * rim;
+    vec3 baseColor = uColor * vColor;
+    vec3 color = baseColor * (0.38 + 0.62 * diffuse) + vec3(0.18, 0.22, 0.26) * rim;
     outColor = vec4(color, 1.0);
 }
 )GLSL";
@@ -847,6 +855,8 @@ int main(int argc, char** argv) {
         ClipCacheKey lastClipKey = makeClipCacheKey(ClipPlane{});
         std::future<SubdivisionJobResult> subdivisionJob;
         bool subdivisionInProgress = false;
+        meshblock::quality::ScaledJacobianResult scaledJacobian;
+        bool hasScaledJacobian = false;
 
         if (clipComputeSmoke) {
             state.enableClip = true;
@@ -926,6 +936,9 @@ int main(int argc, char** argv) {
                             document.path(),
                             document.subdivisionLevel() + 1},
                         "Subdiv");
+                    hasScaledJacobian = false;
+                    scaledJacobian = {};
+                    state.qualityColoring = false;
                     ViewerRebuildTiming viewerTiming;
                     rebuildViewerCaches(
                         document.mesh(),
@@ -1007,6 +1020,9 @@ int main(int argc, char** argv) {
                             document.replaceCurrent(
                                 meshblock::workbench::MeshDocumentState{std::move(imported), path, 0},
                                 "Import");
+                            hasScaledJacobian = false;
+                            scaledJacobian = {};
+                            state.qualityColoring = false;
                             renderSource = std::move(newSource);
                             render = std::move(newRender);
                             visibleCells = std::move(newVisibleCells);
@@ -1054,6 +1070,9 @@ int main(int argc, char** argv) {
                     try {
                         const std::string undoLabel = document.undoLabel();
                         if (document.undo()) {
+                            hasScaledJacobian = false;
+                            scaledJacobian = {};
+                            state.qualityColoring = false;
                             releaseRenderCaches(
                                 renderSource,
                                 clipSource,
@@ -1095,7 +1114,7 @@ int main(int argc, char** argv) {
                 if (subdivDisabled) {
                     ImGui::BeginDisabled();
                 }
-                if (ImGui::Button("Subdiv")) {
+                if (ImGui::Button("CC_Subdiv")) {
                     try {
                         const std::size_t sourceVertexCount = document.mesh().positions().size();
                         const std::size_t sourceCellCount = document.mesh().cells().size();
@@ -1105,6 +1124,9 @@ int main(int argc, char** argv) {
                         }
                         state.enableClip = false;
                         state.lockClipPlane = false;
+                        hasScaledJacobian = false;
+                        scaledJacobian = {};
+                        state.qualityColoring = false;
                         lastClipKey = makeClipCacheKey(ClipPlane{});
                         releaseSubdivisionCpuCaches(
                             renderSource,
@@ -1156,6 +1178,67 @@ int main(int argc, char** argv) {
                     ImGui::EndDisabled();
                 }
                 ImGui::Separator();
+                const bool qualityDisabled = !hasMesh || subdivisionInProgress;
+                if (qualityDisabled) {
+                    ImGui::BeginDisabled();
+                }
+                if (ImGui::Button("Jacobi")) {
+                    try {
+                        const auto qualityBegin = std::chrono::steady_clock::now();
+                        scaledJacobian = meshblock::quality::computeScaledJacobianCpu(
+                            document.mesh().positions(),
+                            document.mesh().cells());
+                        const auto qualityEnd = std::chrono::steady_clock::now();
+
+                        if (gpuClipperAvailable) {
+                            destroyGpuClipper(gpuClipper);
+                            gpuClipperAvailable = false;
+                        }
+                        clipSource = {};
+                        state.enableClip = false;
+                        state.lockClipPlane = false;
+                        lastClipKey = makeClipCacheKey(ClipPlane{});
+
+                        renderSource = buildRenderSource(
+                            document.mesh().positions(),
+                            document.mesh().cells(),
+                            RenderSourceMode::SurfaceOnly);
+                        rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells, &scaledJacobian.values);
+                        updateGpuMesh(gpu, render);
+                        hasScaledJacobian = true;
+                        state.qualityColoring = true;
+                        state.surfaceColor = glm::vec3(1.0f);
+
+                        std::ostringstream status;
+                        status << "Jacobi complete: min " << scaledJacobian.minValue
+                               << ", mean " << scaledJacobian.meanValue
+                               << ", " << elapsedMs(qualityBegin, qualityEnd) << " ms";
+                        state.operationStatus = status.str();
+                    } catch (const std::exception& e) {
+                        hasScaledJacobian = false;
+                        scaledJacobian = {};
+                        state.qualityColoring = false;
+                        state.operationStatus = std::string("Jacobi failed: ") + e.what();
+                        std::cerr << state.operationStatus << '\n';
+                    }
+                }
+                ImGui::SameLine();
+                ImGui::BeginDisabled();
+                ImGui::Button("Aspect ratio");
+                ImGui::SameLine();
+                ImGui::Button("Skewness");
+                ImGui::EndDisabled();
+                if (qualityDisabled) {
+                    ImGui::EndDisabled();
+                }
+                if (hasScaledJacobian) {
+                    ImGui::Text("Jacobi min %.4f  mean %.4f  inverted %u  degenerate %u",
+                                scaledJacobian.minValue,
+                                scaledJacobian.meanValue,
+                                scaledJacobian.invertedCount,
+                                scaledJacobian.degenerateCount);
+                }
+                ImGui::Separator();
                 ImGui::Text("Status: %s", state.operationStatus.c_str());
                 ImGui::Separator();
                 ImGui::Checkbox("Surface", &state.showSurface);
@@ -1166,6 +1249,7 @@ int main(int argc, char** argv) {
                 }
                 if (ImGui::Checkbox("View clip", &state.enableClip)) {
                     if (state.enableClip) {
+                        state.qualityColoring = false;
                         state.clipPosition = -1.1f;
                         state.pendingClipPosition = state.clipPosition;
                         if (state.lockClipPlane) {
@@ -1207,6 +1291,10 @@ int main(int argc, char** argv) {
                 if (ImGui::Button("Reset")) {
                     resetCameraToBounds(state, renderSource.bounds);
                     resetDisplaySettings(state);
+                    if (hasScaledJacobian && !renderSource.positions.empty()) {
+                        rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
+                        updateGpuMesh(gpu, render);
+                    }
                 }
                 if (!hasMesh || subdivisionInProgress) {
                     ImGui::EndDisabled();
@@ -1285,7 +1373,8 @@ int main(int argc, char** argv) {
             glBindVertexArray(gpu.vao);
 
             if (state.showSurface && gpu.triangleIndexCount > 0) {
-                glUniform3fv(glGetUniformLocation(program, "uColor"), 1, glm::value_ptr(state.surfaceColor));
+                const glm::vec3 surfaceTint = state.qualityColoring ? glm::vec3(1.0f) : state.surfaceColor;
+                glUniform3fv(glGetUniformLocation(program, "uColor"), 1, glm::value_ptr(surfaceTint));
                 glUniform1i(glGetUniformLocation(program, "uUseLighting"), 1);
                 glVertexArrayElementBuffer(gpu.vao, gpu.triangleEbo);
                 glEnable(GL_POLYGON_OFFSET_FILL);
