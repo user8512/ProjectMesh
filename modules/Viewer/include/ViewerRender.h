@@ -80,8 +80,10 @@ struct GpuClipper {
     GLuint faceCellsSsbo = 0;
     GLuint visibleCellsSsbo = 0;
     GLuint countersSsbo = 0;
+    GLuint qualitySsbo = 0;
     uint32_t cellCount = 0;
     uint32_t faceCount = 0;
+    uint32_t qualityCellCount = 0;
 };
 
 RenderSource buildRenderSource(const std::vector<Vec3>& positions,
@@ -108,9 +110,11 @@ void destroyGpuMesh(GpuMesh& gpu);
 
 GpuClipper createGpuClipper(const RenderSource& source);
 void destroyGpuClipper(GpuClipper& clipper);
+void updateGpuClipperQuality(GpuClipper& clipper, const std::vector<float>* cellScalars);
 void updateGpuMeshWithClipCompute(GpuClipper& clipper,
                                   GpuMesh& gpu,
                                   RenderMesh& render,
-                                  const ClipPlane& clip);
+                                  const ClipPlane& clip,
+                                  const std::vector<float>* cellScalars = nullptr);
 
 } // namespace meshblock::viewer

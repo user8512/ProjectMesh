@@ -934,21 +934,50 @@ layout(std430, binding = 6) readonly buffer FaceCells { uint faceCells[]; };
 layout(std430, binding = 7) writeonly buffer OutVertices { float outVertices[]; };
 layout(std430, binding = 8) writeonly buffer OutTriangles { uint outTriangles[]; };
 layout(std430, binding = 9) writeonly buffer OutLines { uint outLines[]; };
+layout(std430, binding = 10) readonly buffer QualityValues { float qualityValues[]; };
 
 uniform uint uFaceCount;
+uniform int uUseQuality;
 
-uint visibleIncidentCount(uint faceId) {
+uint visibleIncidentCell(uint faceId, out uint visibleCount) {
     uint offset = faceIncidents[faceId * 2u + 0u];
     uint count = faceIncidents[faceId * 2u + 1u];
-    uint visibleCount = 0u;
+    visibleCount = 0u;
+    uint visibleCell = 0xffffffffu;
     for (uint i = 0u; i < count; ++i) {
         uint cellId = faceCells[offset + i];
-        visibleCount += visibleCells[cellId] != 0u ? 1u : 0u;
-        if (visibleCount > 1u) {
-            break;
+        if (visibleCells[cellId] != 0u) {
+            visibleCell = cellId;
+            ++visibleCount;
+            if (visibleCount > 1u) {
+                break;
+            }
         }
     }
-    return visibleCount;
+    return visibleCell;
+}
+
+vec3 qualityColor(float value) {
+    if (value < 0.0) {
+        return vec3(0.45, 0.12, 0.58);
+    }
+
+    float t = clamp(value, 0.0, 1.0);
+    if (t <= 0.30) {
+        float u = t / 0.30;
+        return mix(vec3(0.98, 0.88, 0.18), vec3(0.76, 0.64, 0.10), u);
+    }
+    if (t <= 0.55) {
+        float u = (t - 0.30) / 0.25;
+        return mix(vec3(0.76, 0.64, 0.10), vec3(0.22, 0.72, 0.32), u);
+    }
+    if (t <= 0.78) {
+        float u = (t - 0.55) / 0.23;
+        return mix(vec3(0.22, 0.72, 0.32), vec3(0.12, 0.70, 0.86), u);
+    }
+
+    float u = (t - 0.78) / 0.22;
+    return mix(vec3(0.12, 0.70, 0.86), vec3(0.12, 0.20, 0.78), u);
 }
 
 vec3 faceNormal(vec3 p0, vec3 p1, vec3 p2, vec3 p3) {
@@ -962,7 +991,7 @@ vec3 faceNormal(vec3 p0, vec3 p1, vec3 p2, vec3 p3) {
     return normalize(n);
 }
 
-void writeVertex(uint vertexSlot, vec3 p, vec3 n) {
+void writeVertex(uint vertexSlot, vec3 p, vec3 n, vec3 color) {
     uint base = vertexSlot * 9u;
     outVertices[base + 0u] = p.x;
     outVertices[base + 1u] = p.y;
@@ -970,9 +999,9 @@ void writeVertex(uint vertexSlot, vec3 p, vec3 n) {
     outVertices[base + 3u] = n.x;
     outVertices[base + 4u] = n.y;
     outVertices[base + 5u] = n.z;
-    outVertices[base + 6u] = 1.0;
-    outVertices[base + 7u] = 1.0;
-    outVertices[base + 8u] = 1.0;
+    outVertices[base + 6u] = color.r;
+    outVertices[base + 7u] = color.g;
+    outVertices[base + 8u] = color.b;
 }
 
 void main() {
@@ -980,7 +1009,9 @@ void main() {
     if (faceId >= uFaceCount) {
         return;
     }
-    if (visibleIncidentCount(faceId) != 1u) {
+    uint visibleCount = 0u;
+    uint visibleCell = visibleIncidentCell(faceId, visibleCount);
+    if (visibleCount != 1u) {
         return;
     }
 
@@ -996,12 +1027,13 @@ void main() {
     vec3 p2 = positions[v2].xyz;
     vec3 p3 = positions[v3].xyz;
     vec3 n = faceNormal(p0, p1, p2, p3);
+    vec3 color = uUseQuality != 0 ? qualityColor(qualityValues[visibleCell]) : vec3(1.0);
 
     uint vertexBase = outputFace * 4u;
-    writeVertex(vertexBase + 0u, p0, n);
-    writeVertex(vertexBase + 1u, p1, n);
-    writeVertex(vertexBase + 2u, p2, n);
-    writeVertex(vertexBase + 3u, p3, n);
+    writeVertex(vertexBase + 0u, p0, n, color);
+    writeVertex(vertexBase + 1u, p1, n, color);
+    writeVertex(vertexBase + 2u, p2, n, color);
+    writeVertex(vertexBase + 3u, p3, n, color);
 
     uint triangleBase = outputFace * 6u;
     outTriangles[triangleBase + 0u] = vertexBase + 0u;
@@ -1030,8 +1062,8 @@ uint32_t dispatchGroupCount(uint32_t itemCount) {
 GpuClipper createGpuClipper(const RenderSource& source) {
     GLint maxStorageBindings = 0;
     glGetIntegerv(GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS, &maxStorageBindings);
-    if (maxStorageBindings < 10) {
-        throw std::runtime_error("OpenGL driver exposes fewer than 10 shader storage buffer bindings");
+    if (maxStorageBindings < 11) {
+        throw std::runtime_error("OpenGL driver exposes fewer than 11 shader storage buffer bindings");
     }
 
     GpuClipper clipper;
@@ -1079,10 +1111,16 @@ GpuClipper createGpuClipper(const RenderSource& source) {
     glCreateBuffers(1, &clipper.countersSsbo);
     glNamedBufferData(clipper.countersSsbo, sizeof(zeroCounters), zeroCounters, GL_DYNAMIC_DRAW);
 
+    const float zeroQuality = 0.0f;
+    glCreateBuffers(1, &clipper.qualitySsbo);
+    glNamedBufferData(clipper.qualitySsbo, sizeof(zeroQuality), &zeroQuality, GL_DYNAMIC_DRAW);
+    clipper.qualityCellCount = 0;
+
     return clipper;
 }
 
 void destroyGpuClipper(GpuClipper& clipper) {
+    glDeleteBuffers(1, &clipper.qualitySsbo);
     glDeleteBuffers(1, &clipper.countersSsbo);
     glDeleteBuffers(1, &clipper.visibleCellsSsbo);
     glDeleteBuffers(1, &clipper.faceCellsSsbo);
@@ -1104,6 +1142,7 @@ void bindGpuClipperSourceBuffers(const GpuClipper& clipper) {
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, clipper.facesSsbo);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, clipper.faceIncidentsSsbo);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, clipper.faceCellsSsbo);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 10, clipper.qualitySsbo);
 }
 
 uint32_t countGpuClipFaces(GpuClipper& clipper, const ClipPlane& clip, const Bounds& bounds, uint32_t& visibleCells) {
@@ -1131,7 +1170,25 @@ uint32_t countGpuClipFaces(GpuClipper& clipper, const ClipPlane& clip, const Bou
     return counters[0];
 }
 
-void emitGpuClipMesh(GpuClipper& clipper, GpuMesh& gpu, uint32_t visibleFaces) {
+void updateGpuClipperQuality(GpuClipper& clipper, const std::vector<float>* cellScalars) {
+    if (cellScalars == nullptr) {
+        clipper.qualityCellCount = 0;
+        return;
+    }
+    if (cellScalars->size() < clipper.cellCount) {
+        throw std::runtime_error("Quality scalar buffer is smaller than GPU clipper cell count");
+    }
+    if (clipper.qualityCellCount == clipper.cellCount) {
+        return;
+    }
+    glNamedBufferData(clipper.qualitySsbo,
+                      static_cast<GLsizeiptr>(clipper.cellCount * sizeof(float)),
+                      cellScalars->data(),
+                      GL_STATIC_DRAW);
+    clipper.qualityCellCount = clipper.cellCount;
+}
+
+void emitGpuClipMesh(GpuClipper& clipper, GpuMesh& gpu, uint32_t visibleFaces, bool useQuality) {
     const uint32_t zeroFaceCounter = 0;
     glNamedBufferSubData(clipper.countersSsbo, 0, sizeof(zeroFaceCounter), &zeroFaceCounter);
 
@@ -1166,6 +1223,7 @@ void emitGpuClipMesh(GpuClipper& clipper, GpuMesh& gpu, uint32_t visibleFaces) {
 
     glUseProgram(clipper.emitProgram);
     glUniform1ui(glGetUniformLocation(clipper.emitProgram, "uFaceCount"), clipper.faceCount);
+    glUniform1i(glGetUniformLocation(clipper.emitProgram, "uUseQuality"), useQuality ? 1 : 0);
     glDispatchCompute(dispatchGroupCount(clipper.faceCount), 1, 1);
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT |
                     GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT |
@@ -1175,13 +1233,16 @@ void emitGpuClipMesh(GpuClipper& clipper, GpuMesh& gpu, uint32_t visibleFaces) {
 void updateGpuMeshWithClipCompute(GpuClipper& clipper,
                                   GpuMesh& gpu,
                                   RenderMesh& render,
-                                  const ClipPlane& clip) {
+                                  const ClipPlane& clip,
+                                  const std::vector<float>* cellScalars) {
+    updateGpuClipperQuality(clipper, cellScalars);
     uint32_t visibleCells = 0;
     const uint32_t visibleFaces = countGpuClipFaces(clipper, clip, render.bounds, visibleCells);
     if (visibleFaces > std::numeric_limits<uint32_t>::max() / 8) {
         throw std::runtime_error("Visible render mesh exceeds 32-bit index limits");
     }
-    emitGpuClipMesh(clipper, gpu, visibleFaces);
+    const bool useQuality = cellScalars != nullptr && clipper.qualityCellCount == clipper.cellCount;
+    emitGpuClipMesh(clipper, gpu, visibleFaces, useQuality);
     render.visibleCells = visibleCells;
     render.boundaryFaces = visibleFaces;
 }

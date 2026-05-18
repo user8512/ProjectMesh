@@ -1332,12 +1332,22 @@ int main(int argc, char** argv) {
                                             &scaledJacobian.values);
                                     } else {
                                         ensureClipResources(document.mesh(), clipSource, gpuClipper, gpuClipperAvailable);
-                                        rebuildRenderMesh(
-                                            clipSource,
-                                            qualityClip,
-                                            render,
-                                            visibleCells,
-                                            &scaledJacobian.values);
+                                        if (gpuClipperAvailable) {
+                                            updateGpuMeshWithClipCompute(
+                                                gpuClipper,
+                                                gpu,
+                                                render,
+                                                qualityClip,
+                                                &scaledJacobian.values);
+                                        } else {
+                                            rebuildRenderMesh(
+                                                clipSource,
+                                                qualityClip,
+                                                render,
+                                                visibleCells,
+                                                &scaledJacobian.values);
+                                            updateGpuMesh(gpu, render);
+                                        }
                                     }
                                 } else {
                                     renderSource = buildRenderSource(
@@ -1345,8 +1355,8 @@ int main(int argc, char** argv) {
                                         document.mesh().cells(),
                                         RenderSourceMode::SurfaceOnly);
                                     rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells, &scaledJacobian.values);
+                                    updateGpuMesh(gpu, render);
                                 }
-                                updateGpuMesh(gpu, render);
 
                                 std::ostringstream status;
                                 status << "Scaled Jacobian " << (computeMs > 0.0 ? "computed" : "cached")
@@ -1492,8 +1502,8 @@ int main(int argc, char** argv) {
                             updateGpuMesh(gpu, render);
                         } else {
                             ensureClipResources(document.mesh(), clipSource, gpuClipper, gpuClipperAvailable);
-                            if (gpuClipperAvailable && activeCellScalars == nullptr) {
-                                updateGpuMeshWithClipCompute(gpuClipper, gpu, render, currentClip);
+                            if (gpuClipperAvailable) {
+                                updateGpuMeshWithClipCompute(gpuClipper, gpu, render, currentClip, activeCellScalars);
                             } else {
                                 rebuildRenderMesh(clipSource, currentClip, render, visibleCells, activeCellScalars);
                                 updateGpuMesh(gpu, render);
