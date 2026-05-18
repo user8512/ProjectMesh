@@ -93,6 +93,7 @@ struct ViewerState {
     float lineWidth = 1.0f;
     glm::vec3 surfaceColor = glm::vec3(1.0f);
     glm::vec3 wireColor = glm::vec3(0.0f);
+    bool qualityEnabled = false;
     QualityMetric activeQualityMetric = QualityMetric::None;
     std::string operationStatus = "Ready";
 };
@@ -197,6 +198,7 @@ void resetDisplaySettings(ViewerState& state) {
     state.lineWidth = 1.0f;
     state.surfaceColor = glm::vec3(1.0f);
     state.wireColor = glm::vec3(0.0f);
+    state.qualityEnabled = false;
     state.activeQualityMetric = QualityMetric::None;
 }
 
@@ -1021,6 +1023,7 @@ int main(int argc, char** argv) {
                         "Subdiv");
                     hasScaledJacobian = false;
                     scaledJacobian = {};
+                    state.qualityEnabled = false;
                     state.activeQualityMetric = QualityMetric::None;
                     ViewerRebuildTiming viewerTiming;
                     rebuildViewerCaches(
@@ -1105,6 +1108,7 @@ int main(int argc, char** argv) {
                                 "Import");
                             hasScaledJacobian = false;
                             scaledJacobian = {};
+                            state.qualityEnabled = false;
                             state.activeQualityMetric = QualityMetric::None;
                             renderSource = std::move(newSource);
                             render = std::move(newRender);
@@ -1155,6 +1159,7 @@ int main(int argc, char** argv) {
                         if (document.undo()) {
                             hasScaledJacobian = false;
                             scaledJacobian = {};
+                            state.qualityEnabled = false;
                             state.activeQualityMetric = QualityMetric::None;
                             releaseRenderCaches(
                                 renderSource,
@@ -1209,6 +1214,7 @@ int main(int argc, char** argv) {
                         state.lockClipPlane = false;
                         hasScaledJacobian = false;
                         scaledJacobian = {};
+                        state.qualityEnabled = false;
                         state.activeQualityMetric = QualityMetric::None;
                         lastClipKey = makeClipCacheKey(ClipPlane{});
                         releaseSubdivisionCpuCaches(
@@ -1265,62 +1271,11 @@ int main(int argc, char** argv) {
                 if (qualityDisabled) {
                     ImGui::BeginDisabled();
                 }
-                bool jacobiSelected = state.activeQualityMetric == QualityMetric::ScaledJacobian;
-                bool aspectSelected = state.activeQualityMetric == QualityMetric::AspectRatio;
-                bool skewnessSelected = state.activeQualityMetric == QualityMetric::Skewness;
-                if (ImGui::Checkbox("Scaled Jacobian", &jacobiSelected)) {
+                bool qualityEnabled = state.qualityEnabled;
+                if (ImGui::Checkbox("Quality", &qualityEnabled)) {
                     try {
-                        if (jacobiSelected) {
-                            double computeMs = 0.0;
-                            if (!hasScaledJacobian) {
-                                const auto qualityBegin = std::chrono::steady_clock::now();
-                                scaledJacobian = meshblock::quality::computeScaledJacobianCpu(
-                                    document.mesh().positions(),
-                                    document.mesh().cells());
-                                const auto qualityEnd = std::chrono::steady_clock::now();
-                                computeMs = elapsedMs(qualityBegin, qualityEnd);
-                                hasScaledJacobian = true;
-                            }
-
-                            state.activeQualityMetric = QualityMetric::ScaledJacobian;
-                            state.surfaceColor = glm::vec3(1.0f);
-                            if (state.enableClip) {
-                                const ClipPlane qualityClip = makeActiveClipPlane(state, renderSource.bounds);
-                                if (shouldUseLargeClipPath(document.mesh())) {
-                                    if (gpuClipperAvailable) {
-                                        destroyGpuClipper(gpuClipper);
-                                        gpuClipperAvailable = false;
-                                    }
-                                    clipSource = {};
-                                    rebuildLargeClipRenderMesh(
-                                        renderSource,
-                                        document.mesh().positions(),
-                                        document.mesh().cells(),
-                                        qualityClip,
-                                        render,
-                                        &scaledJacobian.values);
-                                } else {
-                                    ensureClipResources(document.mesh(), clipSource, gpuClipper, gpuClipperAvailable);
-                                    rebuildRenderMesh(clipSource, qualityClip, render, visibleCells, &scaledJacobian.values);
-                                }
-                            } else {
-                                renderSource = buildRenderSource(
-                                    document.mesh().positions(),
-                                    document.mesh().cells(),
-                                    RenderSourceMode::SurfaceOnly);
-                                rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells, &scaledJacobian.values);
-                            }
-                            updateGpuMesh(gpu, render);
-
-                            std::ostringstream status;
-                            status << "Scaled Jacobian " << (computeMs > 0.0 ? "computed" : "cached")
-                                   << ": min " << scaledJacobian.minValue
-                                   << ", mean " << scaledJacobian.meanValue;
-                            if (computeMs > 0.0) {
-                                status << ", " << computeMs << " ms";
-                            }
-                            state.operationStatus = status.str();
-                        } else if (state.activeQualityMetric == QualityMetric::ScaledJacobian) {
+                        state.qualityEnabled = qualityEnabled;
+                        if (!state.qualityEnabled) {
                             state.activeQualityMetric = QualityMetric::None;
                             if (!state.enableClip) {
                                 rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
@@ -1330,21 +1285,113 @@ int main(int argc, char** argv) {
                             }
                         }
                     } catch (const std::exception& e) {
+                        state.qualityEnabled = false;
                         state.activeQualityMetric = QualityMetric::None;
-                        state.operationStatus = std::string("Scaled Jacobian failed: ") + e.what();
+                        state.operationStatus = std::string("Quality failed: ") + e.what();
                         std::cerr << state.operationStatus << '\n';
                     }
                 }
-                ImGui::SameLine();
-                ImGui::BeginDisabled();
-                ImGui::Checkbox("Aspect ratio", &aspectSelected);
-                ImGui::SameLine();
-                ImGui::Checkbox("Skewness", &skewnessSelected);
-                ImGui::EndDisabled();
+                if (state.qualityEnabled) {
+                    ImGui::SameLine();
+                    const char* preview = state.activeQualityMetric == QualityMetric::ScaledJacobian ? "Scaled Jacobian" :
+                        state.activeQualityMetric == QualityMetric::Skewness ? "Skewness" :
+                        state.activeQualityMetric == QualityMetric::AspectRatio ? "Aspect Ratio" :
+                        "Select metric";
+                    ImGui::SetNextItemWidth(250.0f);
+                    if (ImGui::BeginCombo("##QualityMetric", preview)) {
+                        if (ImGui::Selectable("Scaled Jacobian",
+                                              state.activeQualityMetric == QualityMetric::ScaledJacobian)) {
+                            try {
+                                double computeMs = 0.0;
+                                if (!hasScaledJacobian) {
+                                    const auto qualityBegin = std::chrono::steady_clock::now();
+                                    scaledJacobian = meshblock::quality::computeScaledJacobianCpu(
+                                        document.mesh().positions(),
+                                        document.mesh().cells());
+                                    const auto qualityEnd = std::chrono::steady_clock::now();
+                                    computeMs = elapsedMs(qualityBegin, qualityEnd);
+                                    hasScaledJacobian = true;
+                                }
+
+                                state.activeQualityMetric = QualityMetric::ScaledJacobian;
+                                state.surfaceColor = glm::vec3(1.0f);
+                                if (state.enableClip) {
+                                    const ClipPlane qualityClip = makeActiveClipPlane(state, renderSource.bounds);
+                                    if (shouldUseLargeClipPath(document.mesh())) {
+                                        if (gpuClipperAvailable) {
+                                            destroyGpuClipper(gpuClipper);
+                                            gpuClipperAvailable = false;
+                                        }
+                                        clipSource = {};
+                                        rebuildLargeClipRenderMesh(
+                                            renderSource,
+                                            document.mesh().positions(),
+                                            document.mesh().cells(),
+                                            qualityClip,
+                                            render,
+                                            &scaledJacobian.values);
+                                    } else {
+                                        ensureClipResources(document.mesh(), clipSource, gpuClipper, gpuClipperAvailable);
+                                        rebuildRenderMesh(
+                                            clipSource,
+                                            qualityClip,
+                                            render,
+                                            visibleCells,
+                                            &scaledJacobian.values);
+                                    }
+                                } else {
+                                    renderSource = buildRenderSource(
+                                        document.mesh().positions(),
+                                        document.mesh().cells(),
+                                        RenderSourceMode::SurfaceOnly);
+                                    rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells, &scaledJacobian.values);
+                                }
+                                updateGpuMesh(gpu, render);
+
+                                std::ostringstream status;
+                                status << "Scaled Jacobian " << (computeMs > 0.0 ? "computed" : "cached")
+                                       << ": min " << scaledJacobian.minValue
+                                       << ", mean " << scaledJacobian.meanValue;
+                                if (computeMs > 0.0) {
+                                    status << ", " << computeMs << " ms";
+                                }
+                                state.operationStatus = status.str();
+                            } catch (const std::exception& e) {
+                                state.activeQualityMetric = QualityMetric::None;
+                                state.operationStatus = std::string("Scaled Jacobian failed: ") + e.what();
+                                std::cerr << state.operationStatus << '\n';
+                            }
+                        }
+                        if (ImGui::Selectable("Skewness", state.activeQualityMetric == QualityMetric::Skewness)) {
+                            state.activeQualityMetric = QualityMetric::None;
+                            if (!state.enableClip) {
+                                rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
+                                updateGpuMesh(gpu, render);
+                            } else {
+                                lastClipKey = ClipCacheKey{false, 999999.0f, glm::vec3(0.0f)};
+                            }
+                            state.operationStatus = "Skewness is not implemented yet";
+                        }
+                        if (ImGui::Selectable("Aspect Ratio",
+                                              state.activeQualityMetric == QualityMetric::AspectRatio)) {
+                            state.activeQualityMetric = QualityMetric::None;
+                            if (!state.enableClip) {
+                                rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
+                                updateGpuMesh(gpu, render);
+                            } else {
+                                lastClipKey = ClipCacheKey{false, 999999.0f, glm::vec3(0.0f)};
+                            }
+                            state.operationStatus = "Aspect Ratio is not implemented yet";
+                        }
+                        ImGui::EndCombo();
+                    }
+                }
                 if (qualityDisabled) {
                     ImGui::EndDisabled();
                 }
-                if (state.activeQualityMetric == QualityMetric::ScaledJacobian && hasScaledJacobian) {
+                if (state.qualityEnabled &&
+                    state.activeQualityMetric == QualityMetric::ScaledJacobian &&
+                    hasScaledJacobian) {
                     ImGui::Text("Scaled Jacobian min %.4f  mean %.4f  inverted %u  degenerate %u",
                                 scaledJacobian.minValue,
                                 scaledJacobian.meanValue,
@@ -1421,7 +1468,9 @@ int main(int argc, char** argv) {
                 : ClipPlane{};
             const ClipCacheKey currentClipKey = makeClipCacheKey(currentClip);
             const std::vector<float>* activeCellScalars =
-                state.activeQualityMetric == QualityMetric::ScaledJacobian && hasScaledJacobian
+                state.qualityEnabled &&
+                    state.activeQualityMetric == QualityMetric::ScaledJacobian &&
+                    hasScaledJacobian
                     ? &scaledJacobian.values
                     : nullptr;
             if (clipCacheChanged(lastClipKey, currentClipKey)) {
@@ -1491,7 +1540,9 @@ int main(int argc, char** argv) {
 
             if (state.showSurface && gpu.triangleIndexCount > 0) {
                 const glm::vec3 surfaceTint =
-                    state.activeQualityMetric == QualityMetric::None ? state.surfaceColor : glm::vec3(1.0f);
+                    state.qualityEnabled && state.activeQualityMetric != QualityMetric::None
+                        ? glm::vec3(1.0f)
+                        : state.surfaceColor;
                 glUniform3fv(glGetUniformLocation(program, "uColor"), 1, glm::value_ptr(surfaceTint));
                 glUniform1i(glGetUniformLocation(program, "uUseLighting"), 1);
                 glVertexArrayElementBuffer(gpu.vao, gpu.triangleEbo);
@@ -1511,7 +1562,7 @@ int main(int argc, char** argv) {
                 glDepthFunc(GL_LESS);
             }
 
-            drawQualityLegend(state.activeQualityMetric, width, height);
+            drawQualityLegend(state.qualityEnabled ? state.activeQualityMetric : QualityMetric::None, width, height);
             drawAxisOverlay(view, state.modelRotation, width, height);
 
             ImGui::Render();
