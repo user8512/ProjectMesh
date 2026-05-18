@@ -121,6 +121,11 @@ struct SubdivisionJobResult {
     double subdivideWallMs = 0.0;
 };
 
+struct ClipWarmupResult {
+    RenderSource source;
+    double buildSourceMs = 0.0;
+};
+
 enum class ViewResetMode {
     Reset,
     Retarget,
@@ -940,6 +945,8 @@ int main(int argc, char** argv) {
         ClipCacheKey lastClipKey = makeClipCacheKey(ClipPlane{});
         std::future<SubdivisionJobResult> subdivisionJob;
         bool subdivisionInProgress = false;
+        std::future<ClipWarmupResult> clipWarmupJob;
+        bool clipWarmupInProgress = false;
         meshblock::quality::ScaledJacobianResult scaledJacobian;
         bool hasScaledJacobian = false;
 
@@ -1066,9 +1073,38 @@ int main(int argc, char** argv) {
                 subdivisionInProgress = false;
             }
 
+            if (clipWarmupInProgress &&
+                clipWarmupJob.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+                try {
+                    ClipWarmupResult warmup = clipWarmupJob.get();
+                    clipSource = std::move(warmup.source);
+                    const auto clipperBegin = std::chrono::steady_clock::now();
+                    const bool available = recreateGpuClipper(clipSource, gpuClipper, gpuClipperAvailable);
+                    const auto clipperEnd = std::chrono::steady_clock::now();
+                    std::ostringstream status;
+                    status << "Clip cache ready: source " << warmup.buildSourceMs << " ms";
+                    if (available) {
+                        status << ", GPU clipper " << elapsedMs(clipperBegin, clipperEnd) << " ms";
+                    } else {
+                        status << ", GPU clipper unavailable";
+                    }
+                    state.operationStatus = status.str();
+                } catch (const std::exception& e) {
+                    clipSource = {};
+                    if (gpuClipperAvailable) {
+                        destroyGpuClipper(gpuClipper);
+                        gpuClipperAvailable = false;
+                    }
+                    state.operationStatus = std::string("Clip cache warmup failed: ") + e.what();
+                    std::cerr << state.operationStatus << '\n';
+                }
+                clipWarmupInProgress = false;
+            }
+
             if (state.showStats) {
                 ImGui::Begin("Mesh", &state.showStats);
                 const bool hasMesh = !document.mesh().positions().empty() && !document.mesh().cells().empty();
+                const bool operationBusy = subdivisionInProgress || clipWarmupInProgress;
                 ImGui::Text("File: %s", hasMesh ? document.path().c_str() : "(none)");
                 ImGui::Text("Subdivision level: %u", document.subdivisionLevel());
                 ImGui::Text("Vertices: %zu", document.mesh().positions().size());
@@ -1076,7 +1112,7 @@ int main(int argc, char** argv) {
                 ImGui::Text("Visible cells: %u", render.visibleCells);
                 ImGui::Text("Visible faces: %u", render.boundaryFaces);
                 ImGui::Separator();
-                if (subdivisionInProgress) {
+                if (operationBusy) {
                     ImGui::BeginDisabled();
                 }
                 if (ImGui::Button("Import")) {
@@ -1126,7 +1162,7 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                if (subdivisionInProgress) {
+                if (operationBusy) {
                     ImGui::EndDisabled();
                 }
                 ImGui::SameLine();
@@ -1149,7 +1185,7 @@ int main(int argc, char** argv) {
                     ImGui::EndDisabled();
                 }
                 ImGui::SameLine();
-                const bool undoDisabled = !document.canUndo() || subdivisionInProgress;
+                const bool undoDisabled = !document.canUndo() || operationBusy;
                 if (undoDisabled) {
                     ImGui::BeginDisabled();
                 }
@@ -1198,7 +1234,7 @@ int main(int argc, char** argv) {
                     ImGui::EndDisabled();
                 }
                 ImGui::Separator();
-                const bool subdivDisabled = !hasMesh || subdivisionInProgress;
+                const bool subdivDisabled = !hasMesh || operationBusy;
                 if (subdivDisabled) {
                     ImGui::BeginDisabled();
                 }
@@ -1267,7 +1303,7 @@ int main(int argc, char** argv) {
                     ImGui::EndDisabled();
                 }
                 ImGui::Separator();
-                const bool qualityDisabled = !hasMesh || subdivisionInProgress;
+                const bool qualityDisabled = !hasMesh || operationBusy;
                 if (qualityDisabled) {
                     ImGui::BeginDisabled();
                 }
@@ -1365,6 +1401,25 @@ int main(int argc, char** argv) {
                                 if (computeMs > 0.0) {
                                     status << ", " << computeMs << " ms";
                                 }
+                                if (!state.enableClip &&
+                                    !shouldUseLargeClipPath(document.mesh()) &&
+                                    !gpuClipperAvailable &&
+                                    !clipWarmupInProgress) {
+                                    const meshblock::Mesh* sourceMesh = &document.mesh();
+                                    clipWarmupJob = std::async(std::launch::async, [sourceMesh]() {
+                                        ClipWarmupResult result;
+                                        const auto begin = std::chrono::steady_clock::now();
+                                        result.source = buildRenderSource(
+                                            sourceMesh->positions(),
+                                            sourceMesh->cells(),
+                                            RenderSourceMode::FullClipping);
+                                        const auto end = std::chrono::steady_clock::now();
+                                        result.buildSourceMs = elapsedMs(begin, end);
+                                        return result;
+                                    });
+                                    clipWarmupInProgress = true;
+                                    status << "; preparing clip cache";
+                                }
                                 state.operationStatus = status.str();
                             } catch (const std::exception& e) {
                                 state.activeQualityMetric = QualityMetric::None;
@@ -1414,7 +1469,7 @@ int main(int argc, char** argv) {
                 ImGui::Checkbox("Surface", &state.showSurface);
                 ImGui::SameLine();
                 ImGui::Checkbox("Wire", &state.showWireframe);
-                if (!hasMesh || subdivisionInProgress) {
+                if (!hasMesh || operationBusy) {
                     ImGui::BeginDisabled();
                 }
                 if (ImGui::Checkbox("View clip", &state.enableClip)) {
@@ -1446,7 +1501,7 @@ int main(int argc, char** argv) {
                     ImGui::SameLine();
                     ImGui::TextUnformatted("Clip value");
                 }
-                if (!hasMesh || subdivisionInProgress) {
+                if (!hasMesh || operationBusy) {
                     state.enableClip = false;
                     state.lockClipPlane = false;
                     ImGui::EndDisabled();
@@ -1454,7 +1509,7 @@ int main(int argc, char** argv) {
                 ImGui::SliderFloat("Line width", &state.lineWidth, 1.0f, 4.0f, "%.1f");
                 ImGui::ColorEdit3("Surface color", glm::value_ptr(state.surfaceColor));
                 ImGui::ColorEdit3("Wire color", glm::value_ptr(state.wireColor));
-                if (!hasMesh || subdivisionInProgress) {
+                if (!hasMesh || operationBusy) {
                     ImGui::BeginDisabled();
                 }
                 if (ImGui::Button("Reset")) {
@@ -1465,7 +1520,7 @@ int main(int argc, char** argv) {
                         updateGpuMesh(gpu, render);
                     }
                 }
-                if (!hasMesh || subdivisionInProgress) {
+                if (!hasMesh || operationBusy) {
                     ImGui::EndDisabled();
                 }
                 ImGui::End();
@@ -1578,6 +1633,15 @@ int main(int argc, char** argv) {
             ImGui::Render();
             ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
             glfwSwapBuffers(window);
+        }
+
+        if (clipWarmupInProgress) {
+            try {
+                clipWarmupJob.get();
+            } catch (const std::exception& e) {
+                std::cerr << "Clip cache warmup ended during shutdown: " << e.what() << '\n';
+            }
+            clipWarmupInProgress = false;
         }
 
         destroyGpuMesh(gpu);
