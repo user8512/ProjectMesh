@@ -40,6 +40,7 @@ struct SourceFace {
 
 struct RenderSource {
     std::vector<glm::vec3> positions;
+    std::vector<uint32_t> originalVertexIds;
     const std::vector<MeshBlock::Hex>* cells = nullptr;
     std::vector<SourceFace> faces;
     std::vector<uint32_t> faceCells;
@@ -91,6 +92,11 @@ void rebuildRenderMesh(const RenderSource& source,
                        const ClipPlane& clip,
                        RenderMesh& render,
                        std::vector<uint8_t>& visibleCells);
+void rebuildLargeClipRenderMesh(const RenderSource& surfaceSource,
+                                const std::vector<Vec3>& positions,
+                                const std::vector<MeshBlock::Hex>& cells,
+                                const ClipPlane& clip,
+                                RenderMesh& render);
 
 GpuMesh uploadRenderMesh(const RenderMesh& render);
 void updateGpuMesh(GpuMesh& gpu, const RenderMesh& render);

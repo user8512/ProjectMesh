@@ -28,6 +28,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <ctime>
 #include <exception>
 #include <fstream>
@@ -77,6 +78,7 @@ struct ViewerState {
     bool enableClip = false;
     bool lockClipPlane = false;
     float clipPosition = -1.1f;
+    float pendingClipPosition = -1.1f;
     glm::vec3 lockedClipNormal = glm::vec3(0.0f, 0.0f, 1.0f);
     float lineWidth = 1.0f;
     glm::vec3 surfaceColor = glm::vec3(1.0f);
@@ -172,6 +174,7 @@ void resetDisplaySettings(ViewerState& state) {
     state.enableClip = false;
     state.lockClipPlane = false;
     state.clipPosition = -1.1f;
+    state.pendingClipPosition = state.clipPosition;
     state.lineWidth = 1.0f;
     state.surfaceColor = glm::vec3(1.0f);
     state.wireColor = glm::vec3(0.0f);
@@ -217,6 +220,22 @@ bool clipCacheChanged(const ClipCacheKey& a, const ClipCacheKey& b) {
     }
     return std::abs(a.offset - b.offset) > 1.0e-5f ||
            glm::length(a.objectNormal - b.objectNormal) > 1.0e-5f;
+}
+
+uint64_t largeClipCellThreshold() {
+    const char* env = std::getenv("PROJECTMESH_VIEWER_LARGE_CLIP_CELLS");
+    if (env != nullptr && env[0] != '\0') {
+        char* end = nullptr;
+        const unsigned long long value = std::strtoull(env, &end, 10);
+        if (end != env && value > 0) {
+            return static_cast<uint64_t>(value);
+        }
+    }
+    return 20000000ull;
+}
+
+bool shouldUseLargeClipPath(const meshblock::Mesh& mesh) {
+    return mesh.cells().size() >= largeClipCellThreshold();
 }
 
 bool recreateGpuClipper(const RenderSource& source, GpuClipper& clipper, bool& available) {
@@ -781,16 +800,28 @@ int main(int argc, char** argv) {
         ClipCacheKey lastClipKey = makeClipCacheKey(ClipPlane{});
 
         if (clipComputeSmoke) {
-            ensureClipResources(document.mesh(), clipSource, gpuClipper, gpuClipperAvailable);
-            if (!gpuClipperAvailable) {
-                throw std::runtime_error("GPU clipping compute path is not available");
-            }
             state.enableClip = true;
             state.clipPosition = 0.0f;
             const ClipPlane smokeClip = makeActiveClipPlane(state, renderSource.bounds);
-            updateGpuMeshWithClipCompute(gpuClipper, gpu, render, smokeClip);
+            const bool largeClipPath = shouldUseLargeClipPath(document.mesh());
+            if (largeClipPath) {
+                rebuildLargeClipRenderMesh(
+                    renderSource,
+                    document.mesh().positions(),
+                    document.mesh().cells(),
+                    smokeClip,
+                    render);
+                updateGpuMesh(gpu, render);
+            } else {
+                ensureClipResources(document.mesh(), clipSource, gpuClipper, gpuClipperAvailable);
+                if (!gpuClipperAvailable) {
+                    throw std::runtime_error("GPU clipping compute path is not available");
+                }
+                updateGpuMeshWithClipCompute(gpuClipper, gpu, render, smokeClip);
+            }
             std::cout << "GPU clip compute smoke\n";
             std::cout << "  file: " << document.path() << '\n';
+            std::cout << "  path: " << (largeClipPath ? "large-on-demand" : "gpu-compute") << '\n';
             std::cout << "  visible cells: " << render.visibleCells << '\n';
             std::cout << "  visible faces: " << render.boundaryFaces << '\n';
             std::cout << "  triangle indices: " << gpu.triangleIndexCount << '\n';
@@ -1010,6 +1041,7 @@ int main(int argc, char** argv) {
                 if (ImGui::Checkbox("View clip", &state.enableClip)) {
                     if (state.enableClip) {
                         state.clipPosition = -1.1f;
+                        state.pendingClipPosition = state.clipPosition;
                         if (state.lockClipPlane) {
                             state.lockedClipNormal = makeViewClipNormal(state);
                         }
@@ -1022,7 +1054,18 @@ int main(int argc, char** argv) {
                     if (ImGui::Checkbox("Lock clip plane", &state.lockClipPlane) && state.lockClipPlane) {
                         state.lockedClipNormal = makeViewClipNormal(state);
                     }
-                    ImGui::SliderFloat("Clip position", &state.clipPosition, -1.1f, 1.1f, "%.3f");
+                    if (ImGui::SliderFloat("Clip position", &state.clipPosition, -1.1f, 1.1f, "%.3f")) {
+                        state.pendingClipPosition = state.clipPosition;
+                    }
+                    ImGui::SetNextItemWidth(195.0f);
+                    ImGui::InputFloat("##ClipValue", &state.pendingClipPosition, 0.001f, 0.01f, "%.3f");
+                    ImGui::SameLine();
+                    if (ImGui::Button("Apply")) {
+                        state.clipPosition = std::clamp(state.pendingClipPosition, -1.1f, 1.1f);
+                        state.pendingClipPosition = state.clipPosition;
+                    }
+                    ImGui::SameLine();
+                    ImGui::TextUnformatted("Clip value");
                 }
                 ImGui::SliderFloat("Line width", &state.lineWidth, 1.0f, 4.0f, "%.1f");
                 ImGui::ColorEdit3("Surface color", glm::value_ptr(state.surfaceColor));
@@ -1039,12 +1082,27 @@ int main(int argc, char** argv) {
             if (clipCacheChanged(lastClipKey, currentClipKey)) {
                 try {
                     if (currentClip.enabled) {
-                        ensureClipResources(document.mesh(), clipSource, gpuClipper, gpuClipperAvailable);
-                        if (gpuClipperAvailable) {
-                            updateGpuMeshWithClipCompute(gpuClipper, gpu, render, currentClip);
-                        } else {
-                            rebuildRenderMesh(clipSource, currentClip, render, visibleCells);
+                        if (shouldUseLargeClipPath(document.mesh())) {
+                            if (gpuClipperAvailable) {
+                                destroyGpuClipper(gpuClipper);
+                                gpuClipperAvailable = false;
+                            }
+                            clipSource = {};
+                            rebuildLargeClipRenderMesh(
+                                renderSource,
+                                document.mesh().positions(),
+                                document.mesh().cells(),
+                                currentClip,
+                                render);
                             updateGpuMesh(gpu, render);
+                        } else {
+                            ensureClipResources(document.mesh(), clipSource, gpuClipper, gpuClipperAvailable);
+                            if (gpuClipperAvailable) {
+                                updateGpuMeshWithClipCompute(gpuClipper, gpu, render, currentClip);
+                            } else {
+                                rebuildRenderMesh(clipSource, currentClip, render, visibleCells);
+                                updateGpuMesh(gpu, render);
+                            }
                         }
                     } else {
                         rebuildRenderMesh(renderSource, currentClip, render, visibleCells);

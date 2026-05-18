@@ -47,6 +47,10 @@ struct FaceIncidentNode {
     uint32_t next = std::numeric_limits<uint32_t>::max();
 };
 
+struct VisibleFaceCandidate {
+    std::array<uint32_t, 4> verts{};
+    uint32_t visibleIncidentCount = 0;
+};
 
 struct WorkRange {
     std::size_t begin = 0;
@@ -141,9 +145,11 @@ RenderSource buildRenderSource(const std::vector<Vec3>& positions,
     }
 
     source.positions.reserve(positions.size());
+    source.originalVertexIds.reserve(positions.size());
     for (const Vec3& p : positions) {
         const glm::vec3 gp = toGlm(p);
         source.positions.push_back(gp);
+        source.originalVertexIds.push_back(static_cast<uint32_t>(source.originalVertexIds.size()));
         source.bounds.min = glm::min(source.bounds.min, gp);
         source.bounds.max = glm::max(source.bounds.max, gp);
     }
@@ -276,6 +282,7 @@ RenderSource buildRenderSourceFromBoundaryFaces(
     std::unordered_map<uint32_t, uint32_t> boundaryVertexToLocal;
     boundaryVertexToLocal.reserve(boundaryFaces.size() * 2);
     source.positions.reserve(boundaryFaces.size() * 2);
+    source.originalVertexIds.reserve(boundaryFaces.size() * 2);
     source.faces.reserve(boundaryFaces.size());
 
     for (const auto& boundaryFace : boundaryFaces) {
@@ -297,6 +304,7 @@ RenderSource buildRenderSourceFromBoundaryFaces(
             boundaryVertexToLocal.emplace(globalVertex, localVertex);
             const glm::vec3 gp = toGlm(positions[globalVertex]);
             source.positions.push_back(gp);
+            source.originalVertexIds.push_back(globalVertex);
             source.bounds.min = glm::min(source.bounds.min, gp);
             source.bounds.max = glm::max(source.bounds.max, gp);
             face.verts[i] = localVertex;
@@ -460,6 +468,208 @@ void rebuildRenderMesh(const RenderSource& source,
             ++outputFace;
         }
     });
+}
+
+void rebuildLargeClipRenderMesh(const RenderSource& surfaceSource,
+                                const std::vector<Vec3>& positions,
+                                const std::vector<MeshBlock::Hex>& cells,
+                                const ClipPlane& clip,
+                                RenderMesh& render) {
+    render.vertices.clear();
+    render.triangleIndices.clear();
+    render.lineIndices.clear();
+    render.boundaryFaces = 0;
+    render.visibleCells = 0;
+    render.bounds = surfaceSource.bounds;
+
+    if (!clip.enabled || surfaceSource.positions.empty()) {
+        return;
+    }
+
+    const glm::vec3 meshCenter = 0.5f * (surfaceSource.bounds.min + surfaceSource.bounds.max);
+    const auto signedDistance = [&](const glm::vec3& p) {
+        return glm::dot(p - meshCenter, clip.normal) - clip.offset;
+    };
+    const auto globalSignedDistance = [&](uint32_t vertexId) {
+        return signedDistance(toGlm(positions[vertexId]));
+    };
+
+    std::unordered_map<FaceKey, uint8_t, FaceKeyHash> surfaceFaceKeys;
+    surfaceFaceKeys.reserve(surfaceSource.faces.size() * 2 + 1);
+    for (const SourceFace& face : surfaceSource.faces) {
+        std::array<uint32_t, 4> globalFaceVerts{};
+        for (uint32_t i = 0; i < 4; ++i) {
+            const uint32_t localVertex = face.verts[i];
+            if (localVertex >= surfaceSource.originalVertexIds.size()) {
+                throw std::runtime_error("Render source is missing original vertex ids for large clipping");
+            }
+            globalFaceVerts[i] = surfaceSource.originalVertexIds[localVertex];
+        }
+        surfaceFaceKeys.emplace(makeFaceKey(globalFaceVerts), 1);
+    }
+
+    const std::vector<WorkRange> cellRanges = makeWorkRanges(cells.size(), 32768);
+    std::vector<uint32_t> visibleCellCounts(cellRanges.size(), 0);
+    std::vector<std::vector<FaceKey>> candidateFaceKeys(cellRanges.size());
+
+    parallelForRanges(cellRanges, [&](std::size_t rangeId, std::size_t begin, std::size_t end) {
+        std::vector<FaceKey>& localCandidates = candidateFaceKeys[rangeId];
+        localCandidates.reserve((end - begin) / 8);
+        uint32_t localVisibleCells = 0;
+        for (std::size_t cellId = begin; cellId < end; ++cellId) {
+            const MeshBlock::Hex& cell = cells[cellId];
+            std::array<float, 8> distances{};
+            bool allFront = true;
+            bool anyFront = false;
+            bool anyBack = false;
+            for (uint32_t i = 0; i < 8; ++i) {
+                distances[i] = globalSignedDistance(cell[i]);
+                allFront = allFront && distances[i] >= 0.0f;
+                anyFront = anyFront || distances[i] >= 0.0f;
+                anyBack = anyBack || distances[i] < 0.0f;
+            }
+
+            if (allFront) {
+                ++localVisibleCells;
+                continue;
+            }
+            if (!anyFront || !anyBack) {
+                continue;
+            }
+
+            for (const auto& face : kHexFaces) {
+                bool faceFront = true;
+                std::array<uint32_t, 4> faceVerts{};
+                for (uint32_t i = 0; i < 4; ++i) {
+                    const uint32_t corner = face[i];
+                    faceFront = faceFront && distances[corner] >= 0.0f;
+                    faceVerts[i] = cell[corner];
+                }
+                if (faceFront) {
+                    localCandidates.push_back(makeFaceKey(faceVerts));
+                }
+            }
+        }
+        visibleCellCounts[rangeId] = localVisibleCells;
+    });
+
+    uint64_t candidateCount = 0;
+    for (const auto& localCandidates : candidateFaceKeys) {
+        candidateCount += localCandidates.size();
+    }
+
+    std::unordered_map<FaceKey, uint8_t, FaceKeyHash> candidateFaces;
+    candidateFaces.reserve(static_cast<std::size_t>(candidateCount * 2 + 1));
+    for (const auto& localCandidates : candidateFaceKeys) {
+        for (const FaceKey& key : localCandidates) {
+            candidateFaces.emplace(key, 1);
+        }
+    }
+
+    for (uint32_t count : visibleCellCounts) {
+        render.visibleCells += count;
+    }
+
+    std::vector<std::vector<std::array<uint32_t, 4>>> localVisibleFaces(cellRanges.size());
+    if (!candidateFaces.empty() || !surfaceFaceKeys.empty()) {
+        parallelForRanges(cellRanges, [&](std::size_t rangeId, std::size_t begin, std::size_t end) {
+            std::vector<std::array<uint32_t, 4>>& out = localVisibleFaces[rangeId];
+            out.reserve((end - begin) / 8);
+            for (std::size_t cellId = begin; cellId < end; ++cellId) {
+                const MeshBlock::Hex& cell = cells[cellId];
+                bool allFront = true;
+                for (uint32_t vertexId : cell) {
+                    if (globalSignedDistance(vertexId) < 0.0f) {
+                        allFront = false;
+                        break;
+                    }
+                }
+                if (!allFront) {
+                    continue;
+                }
+
+                for (const auto& face : kHexFaces) {
+                    std::array<uint32_t, 4> faceVerts{};
+                    for (uint32_t i = 0; i < 4; ++i) {
+                        faceVerts[i] = cell[face[i]];
+                    }
+                    const FaceKey key = makeFaceKey(faceVerts);
+                    if (surfaceFaceKeys.find(key) != surfaceFaceKeys.end() ||
+                        candidateFaces.find(key) != candidateFaces.end()) {
+                        out.push_back(faceVerts);
+                    }
+                }
+            }
+        });
+    }
+
+    std::unordered_map<FaceKey, VisibleFaceCandidate, FaceKeyHash> visibleFaces;
+    std::size_t visibleFaceEstimate = 0;
+    for (const auto& faces : localVisibleFaces) {
+        visibleFaceEstimate += faces.size();
+    }
+    visibleFaces.reserve(visibleFaceEstimate * 2 + 1);
+    for (const auto& faces : localVisibleFaces) {
+        for (const auto& faceVerts : faces) {
+            VisibleFaceCandidate& face = visibleFaces[makeFaceKey(faceVerts)];
+            if (face.visibleIncidentCount == 0) {
+                face.verts = faceVerts;
+            }
+            ++face.visibleIncidentCount;
+        }
+    }
+
+    std::size_t visibleFaceCount = 0;
+    for (const auto& item : visibleFaces) {
+        visibleFaceCount += item.second.visibleIncidentCount == 1 ? 1u : 0u;
+    }
+    if (visibleFaceCount > static_cast<std::size_t>(std::numeric_limits<uint32_t>::max() / 8)) {
+        throw std::runtime_error("Visible render mesh exceeds 32-bit index limits");
+    }
+    render.boundaryFaces = static_cast<uint32_t>(visibleFaceCount);
+
+    const std::size_t vertexCount = visibleFaceCount * 4;
+    render.vertices.resize(vertexCount);
+    render.triangleIndices.resize(visibleFaceCount * 6);
+    render.lineIndices.resize(visibleFaceCount * 8);
+
+    const auto writeFace = [&](std::size_t outputFace, const std::array<glm::vec3, 4>& p) {
+        const glm::vec3 n = faceNormal(p);
+        const uint32_t base = static_cast<uint32_t>(outputFace * 4);
+        for (uint32_t i = 0; i < 4; ++i) {
+            render.vertices[base + i] = RenderVertex{p[i], n};
+        }
+
+        const uint32_t triangleBase = static_cast<uint32_t>(outputFace * 6);
+        render.triangleIndices[triangleBase + 0] = base + 0;
+        render.triangleIndices[triangleBase + 1] = base + 1;
+        render.triangleIndices[triangleBase + 2] = base + 2;
+        render.triangleIndices[triangleBase + 3] = base + 0;
+        render.triangleIndices[triangleBase + 4] = base + 2;
+        render.triangleIndices[triangleBase + 5] = base + 3;
+
+        const uint32_t lineBase = static_cast<uint32_t>(outputFace * 8);
+        render.lineIndices[lineBase + 0] = base + 0;
+        render.lineIndices[lineBase + 1] = base + 1;
+        render.lineIndices[lineBase + 2] = base + 1;
+        render.lineIndices[lineBase + 3] = base + 2;
+        render.lineIndices[lineBase + 4] = base + 2;
+        render.lineIndices[lineBase + 5] = base + 3;
+        render.lineIndices[lineBase + 6] = base + 3;
+        render.lineIndices[lineBase + 7] = base + 0;
+    };
+
+    std::size_t outputFace = 0;
+    for (const auto& item : visibleFaces) {
+        if (item.second.visibleIncidentCount != 1) {
+            continue;
+        }
+        std::array<glm::vec3, 4> p{};
+        for (uint32_t i = 0; i < 4; ++i) {
+            p[i] = toGlm(positions[item.second.verts[i]]);
+        }
+        writeFace(outputFace++, p);
+    }
 }
 
 

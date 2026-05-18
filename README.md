@@ -7,8 +7,8 @@ ProjectMesh 是一个面向六面体体网格的 C++/CUDA 原型项目。当前�
 1. 读取 MEDIT `.mesh` 文件中的 `Vertices` 和 `Hexahedra`。
 2. 在 `Mesh` 中保存全局 `verts + hexes`。
 3. 执行 Catmull-Clark 体细分时，根据当前级别的 cell 数自动决定单块或多块。
-4. 单块 fast path 直接在一个 `MeshBlock` 上细分，跳过 global id 合并。
-5. 多块路径先做 AABB centroid 分块，给每个 core block 添加 1-ring vertex ribbon，再逐块构建 TCSR/TCSC、细分和合并。
+4. 单块快速路径直接在一个 `MeshBlock` 上细分，跳过全局 id 合并。
+5. 多块路径先做 AABB 中心分块，给每个核心块添加一圈顶点邻域带，再逐块构建 TCSR/TCSC、细分和合并。
 6. 输出新的全局 `verts + hexes`，可选写回 `.mesh`。
 
 ## 当前能力
@@ -16,14 +16,14 @@ ProjectMesh 是一个面向六面体体网格的 C++/CUDA 原型项目。当前�
 - 支持 MEDIT 风格 `.mesh` 读写。
 - 支持六面体体网格 Catmull-Clark 体细分。
 - 支持 CPU 路径；未启用 CUDA 时，GPU API 会自动回退到 CPU 实现。
-- 支持 CUDA 路径，加速体心计算、局部 TCSR/TCSC 构建、单个 `MeshBlock` 上的细分点计算和 child hex 生成。
-- 支持 OpenGL/ImGui Mesh Workbench：导入 `.mesh`、导出当前网格、对当前网格执行一次细分，并在 GUI 中刷新显示。
-- 支持轻量 Workbench 文档状态层：维护当前网格、文件路径、细分级别和一次操作前快照，用于 Import、Subdiv 以及后续编辑操作的单步回退。
+- 支持 CUDA 路径，加速体心计算、局部 TCSR/TCSC 构建、单个 `MeshBlock` 上的细分点计算和子 hex 生成。
+- 支持 OpenGL/ImGui Mesh 工作台：导入 `.mesh`、导出当前网格、对当前网格执行一次细分，并在 GUI 中刷新显示。
+- 支持轻量工作台文档状态层：维护当前网格、文件路径、细分级别和一次操作前快照，用于 Import、Subdiv 以及后续编辑操作的单步回退。
 - 支持自动执行策略：
   - `clusterCount > 0`：显式使用指定块数。
-  - `clusterCount == 0` 且 `cells <= singleBlockFastPathMaxCells`：单块 fast path，默认阈值 `2,000,000`。
-  - `clusterCount == 0` 且超过阈值：按 `targetCellsPerCluster` 自动分块，默认每块约 `200,000` 个 core cells。
-- 支持多级细分。每一级都会对该级输入网格重新应用上述策略，所以早期级别可能单块，后期级别可能触发 clustering 和多块细分。
+  - `clusterCount == 0` 且 `cells <= singleBlockFastPathMaxCells`：单块快速路径，默认阈值 `2,000,000`。
+  - `clusterCount == 0` 且超过阈值：按 `targetCellsPerCluster` 自动分块，默认每块约 `200,000` 个核心 cells。
+- 支持多级细分。每一级都会对该级输入网格重新应用上述策略，所以早期级别可能单块，后期级别可能触发聚类和多块细分。
 
 ## 目录结构
 
@@ -44,17 +44,17 @@ modules/
     MeshBlockSubdivision.h       # CPU/GPU CC 体细分接口
     *Cuda.cuh                    # CUDA 声明
   CCSubdiv/src/
-    MeshBlockSubdivision.cpp     # CPU CC 体细分和 GPU fallback 包装
+    MeshBlockSubdivision.cpp     # CPU CC 体细分和 GPU 回退包装
     *Cuda.cu                     # CUDA 加速实现
   Workbench/include/
-    MeshDocument.h               # 当前 Mesh 文档状态和单步 undo
+    MeshDocument.h               # 当前 Mesh 文档状态和单步回退
   Workbench/src/
     MeshDocument.cpp             # MeshDocument 状态替换和回退实现
   Viewer/include/
-    ViewerRender.h               # viewer render mesh and clipping API
+    ViewerRender.h               # 查看器渲染网格和剖切 API
   Viewer/src/
-    ViewerApp.cpp                # executable entrypoint, window, ImGui, camera, and draw loop
-    ViewerRender.cpp             # render extraction, CPU/GPU clipping, OpenGL buffers
+    ViewerApp.cpp                # 可执行入口、窗口、ImGui、相机和绘制循环
+    ViewerRender.cpp             # 渲染提取、CPU/GPU 剖切和 OpenGL 缓冲
 
 test.cpp                         # 命令行测试程序
 test/run_full_pipeline.py        # 单次细分测试脚本
@@ -69,7 +69,7 @@ output/                          # 测试输出
 
 - `external/eigen`：Eigen 5.0.0。
 - `external/glfw`：GLFW 3.4。
-- `external/glad`：GLAD 1，OpenGL 4.5 Core Profile loader。
+- `external/glad`：GLAD 1，OpenGL 4.5 核心配置加载器。
 - `external/imgui`：Dear ImGui v1.91.9b。
 - `external/glm`：GLM 1.0。
 
@@ -82,7 +82,7 @@ cmake -S . -B build_cpu -DPROJECTMESH_ENABLE_CUDA=OFF
 cmake --build build_cpu --config Release
 ```
 
-默认会构建 OpenGL viewer；如只需要命令行测试程序，可以关闭：
+默认会构建 OpenGL 查看器；如只需要命令行测试程序，可以关闭：
 
 ```powershell
 cmake -S . -B build_cpu -DPROJECTMESH_ENABLE_CUDA=OFF -DPROJECTMESH_BUILD_VIEWER=OFF
@@ -95,7 +95,7 @@ cmake -S . -B build_cuda -DPROJECTMESH_ENABLE_CUDA=ON -DCUDAToolkit_ROOT=D:/CUDA
 cmake --build build_cuda --config Release
 ```
 
-Visual Studio + CUDA toolkit 环境下也可以显式指定 toolset：
+Visual Studio + CUDA toolkit 环境下也可以显式指定工具集：
 
 ```powershell
 cmake -S . -B build_cuda -G "Visual Studio 16 2019" -A x64 -T cuda="D:\CUDA" `
@@ -104,13 +104,12 @@ cmake -S . -B build_cuda -G "Visual Studio 16 2019" -A x64 -T cuda="D:\CUDA" `
   -DCMAKE_CUDA_ARCHITECTURES=86
 ```
 
-## OpenGL Viewer / Mesh Workbench
+## OpenGL 查看器 / Mesh 工作台
 
-Viewer code is split into `ViewerApp` for the window/UI/draw loop and
-`ViewerRender` for render extraction, CPU clipping fallback, OpenGL buffers,
-and the GPU compute clipping path.
+查看器代码拆分为两部分：`ViewerApp` 负责窗口、UI 和绘制循环，`ViewerRender`
+负责渲染提取、CPU 剖切回退、OpenGL 缓冲以及 GPU 计算剖切路径。
 
-`meshblock_viewer` 是当前的基础 Mesh 操作应用。程序通过 `meshblock::workbench::MeshDocument` 维护一个“当前网格” `meshblock::Mesh` 作为 source of truth，同时记录当前文件路径、细分级别和最近一次可回退操作前的快照；OpenGL 顶点缓冲、可见 cell 缓存和剖切结果都只是从当前网格派生出来的渲染缓存。导入新网格、细分完成或执行 Undo 后，当前网格会被替换，GUI 展示也会同步重建。
+`meshblock_viewer` 是当前的基础 Mesh 操作应用。程序通过 `meshblock::workbench::MeshDocument` 维护一个“当前网格” `meshblock::Mesh` 作为唯一数据源，同时记录当前文件路径、细分级别和最近一次可回退操作前的快照；OpenGL 顶点缓冲、可见 cell 缓存和剖切结果都只是从当前网格派生出来的渲染缓存。导入新网格、细分完成或执行 Undo 后，当前网格会被替换，GUI 展示也会同步重建。
 
 运行示例：
 
@@ -118,7 +117,7 @@ and the GPU compute clipping path.
 python test\run_viewer.py cow.mesh
 ```
 
-`run_viewer.py` 默认使用 CUDA 构建目录 `build_cuda`，并以 `--device gpu` 配置 viewer。需要纯 CPU 构建时显式传入 `--device cpu`，此时使用 `build_cpu`：
+`run_viewer.py` 默认使用 CUDA 构建目录 `build_cuda`，并以 `--device gpu` 配置查看器。需要纯 CPU 构建时显式传入 `--device cpu`，此时使用 `build_cpu`：
 
 ```powershell
 python test\run_viewer.py cow.mesh --device cpu
@@ -128,8 +127,8 @@ python test\run_viewer.py cow.mesh --device cpu
 
 - `--device gpu|cpu`：选择 CUDA 或 CPU 构建；默认 `gpu`。
 - `--build-dir`：覆盖构建目录；未指定时 GPU 使用 `build_cuda`，CPU 使用 `build_cpu`。
-- `--skip-build`：跳过 CMake configure/build，直接运行已有 viewer。
-- `--extract-only`：不创建窗口，只加载 mesh 并验证渲染边界面提取，适合命令行 smoke test；该模式不会测试 GUI 按钮。
+- `--skip-build`：跳过 CMake 配置和构建，直接运行已有查看器。
+- `--extract-only`：不创建窗口，只加载 mesh 并验证渲染边界面提取，适合命令行冒烟测试；该模式不会测试 GUI 按钮。
 
 `--extract-only` 示例：
 
@@ -137,35 +136,38 @@ python test\run_viewer.py cow.mesh --device cpu
 python test\run_viewer.py cow.mesh --extract-only
 ```
 
-当前 viewer 支持：
+当前查看器支持：
 
 - `Import`：弹出 Windows 文件选择窗口，读取 `.mesh` 并覆盖为当前网格。
 - `Export`：弹出 Windows 保存窗口，把当前网格写出为 `.mesh`；未输入扩展名时自动补 `.mesh`。
-- `Subdiv`：对当前网格执行一次 `Mesh::catmullClarkSubdivideGpu()`。小网格走单块 fast path，大网格按当前策略自动分块；CUDA 未启用时 GPU API 自动回退到 CPU。细分成功后结果覆盖为当前网格，保留当前观察角度并重建渲染缓存。
-- `Undo`：执行一次单步回退，恢复最近一次 Import 或 Subdiv 前的 `MeshDocument` 状态；回退后会重建 viewer 渲染缓存。该机制后续可复用于 Laplacian/Taubin smoothing、质量修复等编辑操作。
-- 外表面 shaded rendering。
-- 边界线框 overlay。
+- `Subdiv`：对当前网格执行一次 `Mesh::catmullClarkSubdivideGpu()`。小网格走单块快速路径，大网格按当前策略自动分块；CUDA 未启用时 GPU API 自动回退到 CPU。细分成功后结果覆盖为当前网格，保留当前观察角度并重建渲染缓存。
+- `Undo`：执行一次单步回退，恢复最近一次 Import 或 Subdiv 前的 `MeshDocument` 状态；回退后会重建查看器渲染缓存。该机制后续可复用于 Laplacian/Taubin 平滑、质量修复等编辑操作。
+- 外表面着色渲染。
+- 边界线框叠加显示。
 - 鼠标左键旋转网格，中键平移视图，右键缩放，滚轮缩放。
-- ImGui 面板显示顶点数、hex 数、可见 cell/face 数，并可切换 surface/wireframe、调整线宽和颜色。
+- ImGui 面板显示顶点数、hex 数、可见 cell/face 数，并可切换表面/线框显示、调整线宽和颜色。
 - 视角剖面：`View clip` 根据当前视角方向启用裁剪，`Clip position` 沿视线方向推进平面，只保留完全在平面前方的 hex，并显示被裁开的内部暴露面。
 
-View clipping keeps the cut-open internal faces visible. The hot clipping path uses OpenGL compute shaders for cell visibility, face counting, and render-buffer emission; a CPU fallback remains in `ViewerRender`.
+视角剖切会保留被切开的内部暴露面。对于低于大网格剖切阈值的网格，热路径使用 OpenGL 计算着色器计算 cell 可见性、可见面数量以及渲染缓冲输出；`ViewerRender` 中仍保留 CPU 回退路径。
 
-Large-mesh display notes:
+`Clip position` 可用滑块交互调整。需要精确放置时，可以编辑 `Clip value`，然后点击 `Apply`；单独编辑数值输入框不会更新剖切平面，因此大网格不会在每输入一位数字时重新计算剖切。
 
-- GUI `Subdiv` now uses `Mesh::catmullClarkSubdivideGpuWithBoundary()`. Core subdivision returns both the new `Mesh` and the subdivided boundary quad faces, so normal post-subdivision display no longer scans every hex face to rediscover the outer surface.
-- `buildRenderSourceFromBoundaryFaces()` builds the normal surface render cache directly from those boundary faces and copies/remaps only boundary vertices. This makes normal display after large GUI subdivision proportional to visible boundary size instead of total cell count.
-- GUI subdivision timing is written to `output/subdiv_log/gui_subdiv_<timestamp>.log`. The log includes subdivision timing plus `Viewer post-subdiv` timing for surface-source build, render-mesh emission, OpenGL upload, and total viewer-cache rebuild.
-- Full exact clipping data is still built lazily on the first `View clip` activation. This preserves cut-open internal faces but can still be slow for 10M+ cell meshes because the current clipping cache is global.
-- Boundary-subdivision display smoke test:
+大网格显示说明：
+
+- GUI `Subdiv` 现在使用 `Mesh::catmullClarkSubdivideGpuWithBoundary()`。核心细分会同时返回新的 `Mesh` 和细分后的边界四边形面，因此细分后的普通显示不再需要扫描所有 hex face 来重新发现外表面。
+- `buildRenderSourceFromBoundaryFaces()` 直接根据这些边界面构建普通表面渲染缓存，并且只复制/重映射边界顶点。这让大网格 GUI 细分后的普通显示成本与可见边界规模相关，而不是与总体 cell 数相关。
+- GUI 细分计时会写入 `output/subdiv_log/gui_subdiv_<timestamp>.log`。日志包含细分计时，以及 `Viewer post-subdiv` 中表面源构建、渲染网格生成、OpenGL 上传和查看器缓存重建总耗时。
+- 对于低于 `PROJECTMESH_VIEWER_LARGE_CLIP_CELLS`（默认 `20,000,000` cells）的网格，首次启用 `View clip` 时仍会懒构建完整精确剖切数据，之后由 OpenGL 计算剖切路径复用。
+- 对于达到或超过该阈值的网格，查看器使用大网格按需剖切路径。该路径复用表面渲染源，避免构建一个全局 face-incidence 缓存和 GPU clipper SSBO，使得超大网格上的 `View clip` 变得可行。该路径保留精确的切开内部面，但每次更新剖切仍会在 CPU 上扫描网格，因此交互速度可能慢于 GPU 计算路径。
+- 边界细分显示冒烟测试：
 
 ```powershell
 build_cuda\Release\meshblock_viewer.exe input\cow.mesh --subdiv-extract-smoke
 ```
 
-为降低大网格细分时的峰值内存，viewer 在执行 `Subdiv` 前会尽量释放可重建的渲染缓存、OpenGL buffer、可见 cell scratch 和 GPU clipping cache。当前细分仍在 UI 线程同步执行，执行期间窗口会短暂阻塞；后续可优化为后台 worker、进度显示和取消机制。
+为降低大网格细分时的峰值内存，查看器在执行 `Subdiv` 前会尽量释放可重建的渲染缓存、OpenGL 缓冲、可见 cell 临时缓存和 GPU 剖切缓存。当前细分仍在 UI 线程同步执行，执行期间窗口会短暂阻塞；后续可优化为后台工作线程、进度显示和取消机制。
 
-GPU clipping smoke test:
+GPU 剖切冒烟测试：
 
 ```powershell
 build_cuda\Release\meshblock_viewer.exe input\cow.mesh --clip-compute-smoke
@@ -195,7 +197,7 @@ python test\run_full_pipeline.py input\cow_subdiv_4.mesh --write-blocks --no-pro
 默认行为：
 
 - 默认 `--device gpu`，会配置并构建 CUDA 版本。
-- 默认执行一次 CC 细分 profiling。
+- 默认执行一次 CC 细分性能分析。
 - 默认不写 `source.mesh`，除非传入 `--write-source`。
 - 默认不写分块结果，除非传入 `--write-blocks`。
 - 默认不写细分后网格；传入 `--write-subdiv` 才写 `after_subdiv.mesh`。
@@ -214,7 +216,7 @@ output/<input_stem>/blocks/block_001.mesh # 仅 --write-blocks
 output/<input_stem>/after_subdiv.mesh  # 仅 --write-subdiv 且未 --no-subdiv-output
 ```
 
-`--write-blocks` 会在 `pipeline.log` 同级创建 `blocks/`，把当前输入网格按同一套 `ClusteringParams` 划分后的局部块写成 `.mesh`，文件名为 `block_001.mesh`、`block_002.mesh` 等，并同时输出 `block_001_labels.txt` 这类 core/ribbon 标签文件。该选项默认关闭；不传时不会构建或写出这些检查用 blocks。
+`--write-blocks` 会在 `pipeline.log` 同级创建 `blocks/`，把当前输入网格按同一套 `ClusteringParams` 划分后的局部块写成 `.mesh`，文件名为 `block_001.mesh`、`block_002.mesh` 等，并同时输出 `block_001_labels.txt` 这类核心/邻域带标签文件。该选项默认关闭；不传时不会构建或写出这些检查用块。
 
 ### 分块可视化
 
@@ -250,8 +252,8 @@ python test\visualize_blocks.py cow_subdiv_4 --no-global --show-blocks
 
 说明：
 
-- 默认行为：直接展示 global partition。
-- `--show-blocks`：先逐个展示/保存 `block_001`、`block_002` 等局部块，再展示/保存 global partition。
+- 默认行为：直接展示全局分区。
+- `--show-blocks`：先逐个展示/保存 `block_001`、`block_002` 等局部块，再展示/保存全局分区。
 - `--block N`：只选择一个 block；配合 `--show-blocks` 时只展示该 block。
 - `--save <dir>`：不打开窗口，保存截图；默认只保存 `global_partition.png`，传 `--show-blocks` 时还会保存每个 block 的截图。
 - `--no-global`：不展示/保存整体分块视图。
@@ -391,11 +393,11 @@ Memory
 
 - `peak CPU working set`：采样到的进程工作集峰值，Windows 下来自 `GetProcessMemoryInfo`，Linux 下来自 `/proc/<pid>/status`。
 - `peak CPU private`：采样到的进程私有内存指标，平台含义略有差异，主要用于同机同脚本对比。
-- `peak GPU memory`：优先通过 `nvidia-smi --query-compute-apps=pid,used_memory` 按进程采样 NVIDIA 显存峰值；如果驱动不暴露 per-process compute memory，则退化为整卡 `memory.used` 相对测试启动前 baseline 的峰值增量，并在括号中标为 `total-device-delta`。
-- `peak GPU total delta`：当 per-process 查询可用时，额外给出整卡显存相对 baseline 的峰值增量，便于对照。
+- `peak GPU memory`：优先通过 `nvidia-smi --query-compute-apps=pid,used_memory` 按进程采样 NVIDIA 显存峰值；如果驱动不暴露按进程统计的计算显存，则退化为整卡 `memory.used` 相对测试启动前基线的峰值增量，并在括号中标为 `total-device-delta`。
+- `peak GPU total delta`：当按进程查询可用时，额外给出整卡显存相对基线的峰值增量，便于对照。
 - `samples`：采样次数。
 
-这些峰值是外部采样结果，可能漏掉持续时间短于采样间隔的尖峰。`total-device-delta` 还会受到桌面、其他 CUDA 进程或驱动缓存波动影响。它适合比较 single-block fast path 和自动分块路径的内存/显存压力，不适合作为逐 kernel 精确显存分析。
+这些峰值是外部采样结果，可能漏掉持续时间短于采样间隔的尖峰。`total-device-delta` 还会受到桌面、其他 CUDA 进程或驱动缓存波动影响。它适合比较单块快速路径和自动分块路径的内存/显存压力，不适合作为逐 kernel 精确显存分析。
 
 同样的数据会写入 `summary.json` 的 `memory` 字段。
 
@@ -495,9 +497,10 @@ std::vector<MeshBlock::Hex> hexes;
 可用环境变量：
 
 - `PROJECTMESH_SINGLE_BLOCK_MAX_CELLS`：覆盖 auto 模式的单 block 阈值。
-- `PROJECTMESH_DISABLE_SINGLE_BLOCK_FAST_PATH=1`：禁用单 block fast path。
+- `PROJECTMESH_DISABLE_SINGLE_BLOCK_FAST_PATH=1`：禁用单块快速路径。
 - `PROJECTMESH_SUBDIV_PIPELINE_DEPTH`：覆盖多 block 细分流水线深度。
 - `PROJECTMESH_TRACE_CLUSTERING=1`：向 stderr 打印 clustering 阶段细分计时。
+- `PROJECTMESH_VIEWER_LARGE_CLIP_CELLS`：覆盖查看器大网格按需剖切阈值，默认 `20,000,000` cells。
 
 ## 当前限制
 
@@ -508,11 +511,11 @@ std::vector<MeshBlock::Hex> hexes;
 
 ## 后续优化方向
 
-- 优先优化 large-mesh exact clipping：用 block/chunk-level clipping cache 取代当前首次 `View clip` 时构建全局 face-incidence 和全局 GPU clipper 的路径。
-- 在 clipping 优化完成后，评估加入 Laplacian/Taubin smoothing 或 volume-aware smoothing，用于细分后边界/体网格平滑。
-- 在 clipping 优化完成后，加入 hex quality metrics，例如 scaled Jacobian、aspect ratio、skewness、inversion detection，并在 Viewer 中支持质量着色和剖面检查。
-- 在 clipping 优化完成后，研究 feature-preserving subdivision，支持 sharp edge / crease / boundary feature 标记，避免细分和平滑抹掉关键几何特征。
-- 在 clipping 优化完成后，改进 block-aware subdivision scheduling，根据 CPU 内存、GPU 显存、block 大小和 pipeline depth 自动调度，降低峰值内存并提升吞吐。
+- 优先优化大网格精确剖切：用块/分片级剖切缓存取代当前首次 `View clip` 时构建全局 face-incidence 和全局 GPU clipper 的路径。
+- 在剖切优化完成后，评估加入 Laplacian/Taubin 平滑或体积感知平滑，用于细分后边界/体网格平滑。
+- 在剖切优化完成后，加入 hex 质量指标，例如 scaled Jacobian、aspect ratio、skewness、inversion detection，并在 Viewer 中支持质量着色和剖面检查。
+- 在剖切优化完成后，研究特征保持细分，支持 sharp edge / crease / boundary feature 标记，避免细分和平滑抹掉关键几何特征。
+- 在剖切优化完成后，改进块感知细分调度，根据 CPU 内存、GPU 显存、block 大小和 pipeline depth 自动调度，降低峰值内存并提升吞吐。
 - 进一步并行化或 GPU 化多块 global id 生成。
 - 降低多级细分中大网格 raw block 构建和文本读取成本。
 - 增加二进制缓存或内存复用，避免重复文本解析和大规模重组。
