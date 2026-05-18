@@ -1,5 +1,9 @@
 #include "MeshQuality.h"
 
+#ifdef PROJECTMESH_ENABLE_CUDA
+#include "MeshQualityCuda.cuh"
+#endif
+
 #include <Eigen/Geometry>
 
 #include <algorithm>
@@ -95,6 +99,15 @@ ScaledJacobianResult computeScaledJacobianCpu(const std::vector<Vec3>& positions
 
     result.meanValue = sum / static_cast<double>(cells.size());
     return result;
+}
+
+ScaledJacobianResult computeScaledJacobianGpu(const std::vector<Vec3>& positions,
+                                              const std::vector<MeshBlock::Hex>& cells) {
+#ifdef PROJECTMESH_ENABLE_CUDA
+    return computeScaledJacobianCuda(positions, cells);
+#else
+    return computeScaledJacobianCpu(positions, cells);
+#endif
 }
 
 } // namespace meshblock::quality

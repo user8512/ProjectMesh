@@ -18,5 +18,7 @@ struct ScaledJacobianResult {
 
 ScaledJacobianResult computeScaledJacobianCpu(const std::vector<Vec3>& positions,
                                               const std::vector<MeshBlock::Hex>& cells);
+ScaledJacobianResult computeScaledJacobianGpu(const std::vector<Vec3>& positions,
+                                              const std::vector<MeshBlock::Hex>& cells);
 
 } // namespace meshblock::quality

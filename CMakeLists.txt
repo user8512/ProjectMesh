@@ -84,6 +84,8 @@ if(PROJECTMESH_ENABLE_CUDA)
             modules/CCSubdiv/include/MeshBlockConnectivityCuda.cuh
             modules/CCSubdiv/src/MeshBlockSubdivisionCuda.cu
             modules/CCSubdiv/include/MeshBlockSubdivisionCuda.cuh
+            modules/Quality/src/MeshQualityCuda.cu
+            modules/Quality/include/MeshQualityCuda.cuh
     )
     target_compile_definitions(meshblock
         PUBLIC

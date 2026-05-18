@@ -1305,7 +1305,7 @@ int main(int argc, char** argv) {
                                 double computeMs = 0.0;
                                 if (!hasScaledJacobian) {
                                     const auto qualityBegin = std::chrono::steady_clock::now();
-                                    scaledJacobian = meshblock::quality::computeScaledJacobianCpu(
+                                    scaledJacobian = meshblock::quality::computeScaledJacobianGpu(
                                         document.mesh().positions(),
                                         document.mesh().cells());
                                     const auto qualityEnd = std::chrono::steady_clock::now();
