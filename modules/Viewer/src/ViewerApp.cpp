@@ -9,6 +9,7 @@
 #include <GLFW/glfw3.h>
 
 #include "Mesh.h"
+#include "MeshDocument.h"
 
 #include <imgui.h>
 #include <imgui_impl_glfw.h>
@@ -80,7 +81,6 @@ struct ViewerState {
     float lineWidth = 1.0f;
     glm::vec3 surfaceColor = glm::vec3(1.0f);
     glm::vec3 wireColor = glm::vec3(0.0f);
-    uint32_t subdivisionLevel = 0;
     std::string operationStatus = "Ready";
 };
 
@@ -686,10 +686,10 @@ int main(int argc, char** argv) {
     const bool subdivExtractSmoke = hasArgument("--subdiv-extract-smoke");
 
     try {
-        meshblock::Mesh mesh(currentMeshPath);
+        meshblock::workbench::MeshDocument document(meshblock::Mesh(currentMeshPath), currentMeshPath);
         RenderSource renderSource = buildRenderSource(
-            mesh.positions(),
-            mesh.cells(),
+            document.mesh().positions(),
+            document.mesh().cells(),
             RenderSourceMode::SurfaceOnly);
         RenderSource clipSource;
         RenderMesh render;
@@ -701,9 +701,9 @@ int main(int argc, char** argv) {
 
         if (extractOnly) {
             std::cout << "Mesh render extraction\n";
-            std::cout << "  file: " << currentMeshPath << '\n';
-            std::cout << "  vertices: " << mesh.positions().size() << '\n';
-            std::cout << "  cells: " << mesh.cells().size() << '\n';
+            std::cout << "  file: " << document.path() << '\n';
+            std::cout << "  vertices: " << document.mesh().positions().size() << '\n';
+            std::cout << "  cells: " << document.mesh().cells().size() << '\n';
             std::cout << "  boundary faces: " << render.boundaryFaces << '\n';
             std::cout << "  render vertices: " << render.vertices.size() << '\n';
             std::cout << "  triangle indices: " << render.triangleIndices.size() << '\n';
@@ -713,7 +713,8 @@ int main(int argc, char** argv) {
 
         if (subdivExtractSmoke) {
             meshblock::MeshSubdivisionTiming timing;
-            meshblock::MeshSubdivisionWithBoundary subdivided = mesh.catmullClarkSubdivideGpuWithBoundary(&timing);
+            meshblock::MeshSubdivisionWithBoundary subdivided =
+                document.mesh().catmullClarkSubdivideGpuWithBoundary(&timing);
             RenderSource subdivSource = buildRenderSourceFromBoundaryFaces(
                 subdivided.mesh.positions(),
                 subdivided.boundaryFaces);
@@ -721,8 +722,8 @@ int main(int argc, char** argv) {
             std::vector<uint8_t> subdivVisibleCells;
             rebuildRenderMesh(subdivSource, ClipPlane{}, subdivRender, subdivVisibleCells);
             std::cout << "Subdivision render extraction\n";
-            std::cout << "  file: " << currentMeshPath << '\n';
-            std::cout << "  source cells: " << mesh.cells().size() << '\n';
+            std::cout << "  file: " << document.path() << '\n';
+            std::cout << "  source cells: " << document.mesh().cells().size() << '\n';
             std::cout << "  subdivided vertices: " << subdivided.mesh.positions().size() << '\n';
             std::cout << "  subdivided cells: " << subdivided.mesh.cells().size() << '\n';
             std::cout << "  boundary faces: " << subdivRender.boundaryFaces << '\n';
@@ -780,7 +781,7 @@ int main(int argc, char** argv) {
         ClipCacheKey lastClipKey = makeClipCacheKey(ClipPlane{});
 
         if (clipComputeSmoke) {
-            ensureClipResources(mesh, clipSource, gpuClipper, gpuClipperAvailable);
+            ensureClipResources(document.mesh(), clipSource, gpuClipper, gpuClipperAvailable);
             if (!gpuClipperAvailable) {
                 throw std::runtime_error("GPU clipping compute path is not available");
             }
@@ -789,7 +790,7 @@ int main(int argc, char** argv) {
             const ClipPlane smokeClip = makeActiveClipPlane(state, renderSource.bounds);
             updateGpuMeshWithClipCompute(gpuClipper, gpu, render, smokeClip);
             std::cout << "GPU clip compute smoke\n";
-            std::cout << "  file: " << currentMeshPath << '\n';
+            std::cout << "  file: " << document.path() << '\n';
             std::cout << "  visible cells: " << render.visibleCells << '\n';
             std::cout << "  visible faces: " << render.boundaryFaces << '\n';
             std::cout << "  triangle indices: " << gpu.triangleIndexCount << '\n';
@@ -825,10 +826,10 @@ int main(int argc, char** argv) {
 
             if (state.showStats) {
                 ImGui::Begin("Mesh", &state.showStats);
-                ImGui::Text("File: %s", currentMeshPath.c_str());
-                ImGui::Text("Subdivision level: %u", state.subdivisionLevel);
-                ImGui::Text("Vertices: %zu", mesh.positions().size());
-                ImGui::Text("Hex cells: %zu", mesh.cells().size());
+                ImGui::Text("File: %s", document.path().c_str());
+                ImGui::Text("Subdivision level: %u", document.subdivisionLevel());
+                ImGui::Text("Vertices: %zu", document.mesh().positions().size());
+                ImGui::Text("Hex cells: %zu", document.mesh().cells().size());
                 ImGui::Text("Visible cells: %u", render.visibleCells);
                 ImGui::Text("Visible faces: %u", render.boundaryFaces);
                 ImGui::Separator();
@@ -856,9 +857,9 @@ int main(int argc, char** argv) {
                                 gpu,
                                 gpuClipper,
                                 gpuClipperAvailable);
-                            mesh = std::move(imported);
-                            currentMeshPath = path;
-                            state.subdivisionLevel = 0;
+                            document.replaceCurrent(
+                                meshblock::workbench::MeshDocumentState{std::move(imported), path, 0},
+                                "Import");
                             renderSource = std::move(newSource);
                             render = std::move(newRender);
                             visibleCells = std::move(newVisibleCells);
@@ -880,7 +881,7 @@ int main(int argc, char** argv) {
                     const std::string path = chooseExportMeshFile();
                     if (!path.empty()) {
                         try {
-                            mesh.saveMeshFile(path);
+                            document.mesh().saveMeshFile(path);
                             state.operationStatus = "Exported mesh";
                         } catch (const std::exception& e) {
                             state.operationStatus = std::string("Export failed: ") + e.what();
@@ -888,11 +889,49 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
+                ImGui::SameLine();
+                const bool undoDisabled = !document.canUndo();
+                if (undoDisabled) {
+                    ImGui::BeginDisabled();
+                }
+                if (ImGui::Button("Undo")) {
+                    try {
+                        const std::string undoLabel = document.undoLabel();
+                        if (document.undo()) {
+                            releaseRenderCaches(
+                                renderSource,
+                                clipSource,
+                                render,
+                                visibleCells,
+                                gpu,
+                                gpuClipper,
+                                gpuClipperAvailable);
+                            rebuildViewerCaches(
+                                document.mesh(),
+                                state,
+                                undoLabel == "Import" ? ViewResetMode::Reset : ViewResetMode::Retarget,
+                                renderSource,
+                                render,
+                                visibleCells,
+                                gpu,
+                                gpuClipper,
+                                gpuClipperAvailable,
+                                lastClipKey);
+                            state.operationStatus = "Undo complete";
+                        }
+                    } catch (const std::exception& e) {
+                        state.operationStatus = std::string("Undo failed: ") + e.what();
+                        std::cerr << state.operationStatus << '\n';
+                    }
+                }
+                if (undoDisabled) {
+                    ImGui::EndDisabled();
+                }
                 ImGui::Separator();
                 if (ImGui::Button("Subdiv")) {
                     try {
-                        const std::size_t sourceVertexCount = mesh.positions().size();
-                        const std::size_t sourceCellCount = mesh.cells().size();
+                        const std::size_t sourceVertexCount = document.mesh().positions().size();
+                        const std::size_t sourceCellCount = document.mesh().cells().size();
                         releaseRenderCaches(
                             renderSource,
                             clipSource,
@@ -904,12 +943,12 @@ int main(int argc, char** argv) {
                         meshblock::MeshSubdivisionTiming timing;
                         const auto subdivideBegin = std::chrono::steady_clock::now();
                         meshblock::MeshSubdivisionWithBoundary subdivided =
-                            mesh.catmullClarkSubdivideGpuWithBoundary(&timing);
+                            document.mesh().catmullClarkSubdivideGpuWithBoundary(&timing);
                         const auto subdivideEnd = std::chrono::steady_clock::now();
                         const double subdivideWallMs =
                             std::chrono::duration<double, std::milli>(subdivideEnd - subdivideBegin).count();
                         const std::string logPath = writeSubdivisionTimingLog(
-                            currentMeshPath,
+                            document.path(),
                             sourceVertexCount,
                             sourceCellCount,
                             subdivided.mesh.positions().size(),
@@ -918,10 +957,15 @@ int main(int argc, char** argv) {
                             subdivideWallMs,
                             timing);
                         const std::vector<std::array<uint32_t, 4>>& boundaryFaces = subdivided.boundaryFaces;
-                        mesh = std::move(subdivided.mesh);
+                        document.replaceCurrent(
+                            meshblock::workbench::MeshDocumentState{
+                                std::move(subdivided.mesh),
+                                document.path(),
+                                document.subdivisionLevel() + 1},
+                            "Subdiv");
                         ViewerRebuildTiming viewerTiming;
                         rebuildViewerCaches(
-                            mesh,
+                            document.mesh(),
                             state,
                             ViewResetMode::Retarget,
                             renderSource,
@@ -934,13 +978,12 @@ int main(int argc, char** argv) {
                             &viewerTiming,
                             &boundaryFaces);
                         appendViewerRebuildTimingLog(logPath, viewerTiming);
-                        ++state.subdivisionLevel;
                         state.operationStatus = "Subdiv complete: " + std::to_string(timing.totalMs) + " ms";
                     } catch (const std::exception& e) {
                         if (gpu.vao == 0) {
                             try {
                                 rebuildViewerCaches(
-                                    mesh,
+                                    document.mesh(),
                                     state,
                                     ViewResetMode::Retarget,
                                     renderSource,
@@ -996,7 +1039,7 @@ int main(int argc, char** argv) {
             if (clipCacheChanged(lastClipKey, currentClipKey)) {
                 try {
                     if (currentClip.enabled) {
-                        ensureClipResources(mesh, clipSource, gpuClipper, gpuClipperAvailable);
+                        ensureClipResources(document.mesh(), clipSource, gpuClipper, gpuClipperAvailable);
                         if (gpuClipperAvailable) {
                             updateGpuMeshWithClipCompute(gpuClipper, gpu, render, currentClip);
                         } else {

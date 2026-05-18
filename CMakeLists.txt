@@ -57,10 +57,16 @@ set(PROJECTMESH_CCSUBDIV_SOURCES
     modules/CCSubdiv/include/MeshBlockSubdivision.h
 )
 
+set(PROJECTMESH_WORKBENCH_SOURCES
+    modules/Workbench/src/MeshDocument.cpp
+    modules/Workbench/include/MeshDocument.h
+)
+
 add_library(meshblock
     ${PROJECTMESH_CORE_SOURCES}
     ${PROJECTMESH_CLUSTERING_SOURCES}
     ${PROJECTMESH_CCSUBDIV_SOURCES}
+    ${PROJECTMESH_WORKBENCH_SOURCES}
 )
 
 if(PROJECTMESH_ENABLE_CUDA)
@@ -98,6 +104,7 @@ target_include_directories(meshblock
         "${CMAKE_CURRENT_SOURCE_DIR}/modules/Core/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/modules/Clustering/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/modules/CCSubdiv/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/modules/Workbench/include"
         "${EIGEN_INCLUDE_DIR}"
 )
 
