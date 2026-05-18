@@ -19,6 +19,7 @@ ProjectMesh 是一个面向六面体体网格的 C++/CUDA 原型项目。当前�
 - 支持 CUDA 路径，加速体心计算、局部 TCSR/TCSC 构建、单个 `MeshBlock` 上的细分点计算和子 hex 生成。
 - 支持 OpenGL/ImGui Mesh 工作台：导入 `.mesh`、导出当前网格、对当前网格执行一次细分，并在 GUI 中刷新显示。
 - 支持轻量工作台文档状态层：维护当前网格、文件路径、细分级别和一次操作前快照，用于 Import、Subdiv 以及后续编辑操作的单步回退。
+- 支持 Viewer 中的 hex 质量分析第一项：Scaled Jacobian。CPU 构建自动走 CPU 计算，CUDA 构建使用 CUDA kernel 计算 per-cell quality；结果可用于普通表面着色和 `View clip` 剖切着色。
 - 支持自动执行策略：
   - `clusterCount > 0`：显式使用指定块数。
   - `clusterCount == 0` 且 `cells <= singleBlockFastPathMaxCells`：单块快速路径，默认阈值 `2,000,000`。
@@ -50,6 +51,12 @@ modules/
     MeshDocument.h               # 当前 Mesh 文档状态和单步回退
   Workbench/src/
     MeshDocument.cpp             # MeshDocument 状态替换和回退实现
+  Quality/include/
+    MeshQuality.h                 # hex 质量指标接口
+    MeshQualityCuda.cuh           # CUDA 质量计算声明
+  Quality/src/
+    MeshQuality.cpp               # CPU quality 和 GPU fallback 包装
+    MeshQualityCuda.cu            # CUDA Scaled Jacobian 计算
   Viewer/include/
     ViewerRender.h               # 查看器渲染网格和剖切 API
   Viewer/src/
@@ -154,8 +161,18 @@ python test\run_viewer.py cow.mesh --extract-only
 - 鼠标左键旋转网格，中键平移视图，右键缩放，滚轮缩放。
 - ImGui 面板显示顶点数、hex 数、可见 cell/face 数，并可切换表面/线框显示、调整线宽和颜色。
 - 视角剖面：`View clip` 根据当前视角方向启用裁剪，`Clip position` 沿视线方向推进平面，只保留完全在平面前方的 hex，并显示被裁开的内部暴露面。
+- 质量分析：勾选 `Quality` 后可在右侧下拉框选择质量指标。当前已实现 `Scaled Jacobian`；`Aspect Ratio` 和 `Skewness` 是后续指标占位。只勾选 `Quality` 而未选择指标时不会计算。当前网格未改变时会缓存计算结果；Import、Subdiv、Undo 后清空质量缓存。
 
 视角剖切会保留被切开的内部暴露面。对于低于大网格剖切阈值的网格，热路径使用 OpenGL 计算着色器计算 cell 可见性、可见面数量以及渲染缓冲输出；`ViewerRender` 中仍保留 CPU 回退路径。
+
+Scaled Jacobian 说明：
+
+- 每个 hex 独立计算 8 个角点的归一化 Jacobian，并取最小值作为该 cell 的质量值。
+- 取值通常在 `[-1, 1]`：`1` 接近规则正交单元，`0` 表示退化，负值表示局部翻转或反向。
+- CUDA 构建中，per-cell Scaled Jacobian 由 CUDA kernel 计算；CPU 构建中自动回退 CPU 实现。min/max/mean 等统计仍在 CPU 汇总。
+- Viewer 使用 Parula-like 色带显示质量：`1.0` 为蓝色，`0.0` 为黄色，中间经过青、绿、暗黄，负值用紫色标记。右侧色标在启用质量显示时出现。
+- 若先计算 Scaled Jacobian，再开启 `View clip`，低于大网格剖切阈值的网格会复用质量值并将其上传到 OpenGL SSBO，由 OpenGL compute shader 在剖切输出阶段直接给切开面着色。
+- Scaled Jacobian 完成后，若当前未开启 `View clip` 且网格低于大网格剖切阈值，Viewer 会在后台预热完整剖切缓存：后台线程只构建 CPU 侧 `FullClipping RenderSource`，主线程在完成后创建 OpenGL `GpuClipper`。预热期间会暂时禁用会替换 mesh 或修改相关缓存的操作；状态栏会显示 `Clip cache ready`。
 
 `Clip position` 可用滑块交互调整。需要精确放置时，可以编辑 `Clip value`，然后点击 `Apply`；单独编辑数值输入框不会更新剖切平面，因此大网格不会在每输入一位数字时重新计算剖切。
 
@@ -164,7 +181,7 @@ python test\run_viewer.py cow.mesh --extract-only
 - GUI `Subdiv` 现在使用 `Mesh::catmullClarkSubdivideGpuWithBoundary()`。核心细分会同时返回新的 `Mesh` 和细分后的边界四边形面，因此细分后的普通显示不再需要扫描所有 hex face 来重新发现外表面。
 - `buildRenderSourceFromBoundaryFaces()` 直接根据这些边界面构建普通表面渲染缓存，并且只复制/重映射边界顶点。这让大网格 GUI 细分后的普通显示成本与可见边界规模相关，而不是与总体 cell 数相关。
 - GUI 细分计时会写入启动目录下的 `output/subdiv_log/gui_subdiv_<timestamp>.log`。日志包含细分计时，以及 `Viewer post-subdiv` 中表面源构建、渲染网格生成、OpenGL 上传和查看器缓存重建总耗时；写日志本身保留，但不再向终端打印日志路径。
-- 对于低于 `PROJECTMESH_VIEWER_LARGE_CLIP_CELLS`（默认 `20,000,000` cells）的网格，首次启用 `View clip` 时仍会懒构建完整精确剖切数据，之后由 OpenGL 计算剖切路径复用。
+- 对于低于 `PROJECTMESH_VIEWER_LARGE_CLIP_CELLS`（默认 `20,000,000` cells）的网格，首次启用 `View clip` 时仍会构建完整精确剖切数据，之后由 OpenGL 计算剖切路径复用。若此前已完成 Scaled Jacobian，Viewer 会尝试后台预热该剖切缓存，以降低用户点击 `View clip` 时的等待。
 - 对于达到或超过该阈值的网格，查看器使用大网格按需剖切路径。该路径复用表面渲染源，避免构建一个全局 face-incidence 缓存和 GPU clipper SSBO，使得超大网格上的 `View clip` 变得可行。该路径保留精确的切开内部面，但每次更新剖切仍会在 CPU 上扫描网格，因此交互速度可能慢于 GPU 计算路径。
 - 边界细分显示冒烟测试：
 
@@ -518,7 +535,7 @@ std::vector<MeshBlock::Hex> hexes;
 
 ## 后续优化方向
 
-- 下一步优先加入 hex 质量分析，并对接 Viewer：至少包括 scaled Jacobian、skewness、aspect ratio，支持质量统计、质量着色和配合剖面检查。
+- 下一步继续补齐 hex 质量分析指标：按当前 Scaled Jacobian 的模块和 Viewer 接入方式，实现 `Aspect Ratio` 和 `Skewness`，并复用质量下拉框、缓存、色带和剖切着色路径。
 - 之后评估加入 Laplacian/Taubin 平滑或体积感知平滑，用于细分后边界/体网格平滑。
 - 研究特征保持细分，支持 sharp edge / crease / boundary feature 标记，避免细分和平滑抹掉关键几何特征。
 - 改进块感知细分调度，根据 CPU 内存、GPU 显存、block 大小和 pipeline depth 自动调度，降低峰值内存并提升吞吐。
