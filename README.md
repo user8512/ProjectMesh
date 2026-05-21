@@ -26,6 +26,21 @@ ProjectMesh 是一个面向六面体体网格的 C++/CUDA 原型项目。当前�
   - `clusterCount == 0` 且超过阈值：按 `targetCellsPerCluster` 自动分块，默认每块约 `200,000` 个核心 cells。
 - 支持多级细分。每一级都会对该级输入网格重新应用上述策略，所以早期级别可能单块，后期级别可能触发聚类和多块细分。
 
+## 当前聚类实现
+
+所有调用 `buildClusteredRawMeshBlocks()` 的路径，包括细分、`Mesh::saveBlocks()` 和测试程序写 blocks，都已经使用当前的改进式聚类实现；旧的逐块 `vector<vector>` 顶点邻接、`sort + unique` 去重和每块 `unordered_map` 顶点重映射路径不再保留。
+
+当前多块 raw block 构建流程：
+
+1. 计算 hex 体心，并用 AABB 递归切分给 cell 打 cluster label。
+2. 只在显式开启 `enforceConnected` 或 boundary refinement 时构建 face adjacency；默认中小网格分块不会支付这部分成本。
+3. 用 CSR 形式构建 `vertex -> incident cells` 邻接，减少大量小 vector 分配。
+4. 每个 cluster 用 stamp 数组收集 core vertices 和 ribbon cells，避免 `sort + unique`。
+5. 用 dense local remap 数组把全局顶点 id 映射为局部顶点 id，避免逐块哈希表。
+6. per-cluster raw block 组装并行执行；线程数会受 block 数、硬件线程数和 scratch 内存预算限制。
+
+`PROJECTMESH_TRACE_CLUSTERING=1` 会打印 `centroids`、`partition`、`vertex cells`、`raw block threads`、`raw blocks` 等分阶段计时。可以用 `--cluster-only` 只构建 raw blocks，不写 blocks、不跑细分，用于比较不同 block 数和 target size。
+
 ## 目录结构
 
 ```text
@@ -227,6 +242,7 @@ python test\run_full_pipeline.py input\cow_subdiv_4.mesh --write-blocks --no-pro
 - 默认不写细分后网格；传入 `--write-subdiv` 才写 `after_subdiv.mesh`。
 - `--no-subdiv-output` 只影响写盘，不影响细分计算。
 - `--no-profile-subdiv` 会跳过细分，只做读取和基础流程。
+- `--cluster-only` 会只构建 clustered raw blocks 并打印 core/ribbon/local vertex 统计；它不写 blocks，也不执行细分，适合测试不同 `--clusters` / `--target-cells-per-block` 下的纯聚类成本。
 - `--profile-memory` 会在 Python 测试脚本外层采样 `meshblock_test.exe` 的 CPU 内存和 NVIDIA GPU 显存峰值；默认关闭。
 
 输出位置：
@@ -241,6 +257,14 @@ output/<input_stem>/after_subdiv.mesh  # 仅 --write-subdiv 且未 --no-subdiv-o
 ```
 
 `--write-blocks` 会在 `pipeline.log` 同级创建 `blocks/`，把当前输入网格按同一套 `ClusteringParams` 划分后的局部块写成 `.mesh`，文件名为 `block_001.mesh`、`block_002.mesh` 等，并同时输出 `block_001_labels.txt` 这类核心/邻域带标签文件。该选项默认关闭；不传时不会构建或写出这些检查用块。
+
+纯聚类计时示例：
+
+```powershell
+python test\run_full_pipeline.py input\bunny.mesh --cluster-only --clusters 8 --single-block-max-cells 0
+python test\run_full_pipeline.py input\bunny.mesh --cluster-only --clusters 32 --single-block-max-cells 0
+python test\run_full_pipeline.py input\rockerarm_subdiv_2.mesh --cluster-only --clusters auto --single-block-max-cells 0 --target-cells-per-block 200000
+```
 
 ### 分块可视化
 
@@ -318,7 +342,8 @@ Timing
 
 - `read mesh`：C++ 测试程序中 minimal `.mesh` reader 读取输入文件的时间。
 - `subdivide mesh`：C++ 中从进入 `Mesh::catmullClarkSubdivideCpu/Gpu()` 到返回结果 `Mesh` 的时间。
-- `clustering`：仅当单次细分实际处理多个 block 时打印；它是 `subdivide mesh` 的子阶段，来自 `MeshSubdivisionTiming::buildBlocksMs`，主要包括 `buildClusteredRawMeshBlocks()` 的 AABB 分块、ribbon/raw block 构建等。
+- `clustering`：仅当单次细分实际处理多个 block 时打印；它是 `subdivide mesh` 的子阶段，来自 `MeshSubdivisionTiming::buildBlocksMs`，主要包括 `buildClusteredRawMeshBlocks()` 的 AABB 分块、CSR vertex-cell 邻接、ribbon/raw block 并行组装等。
+- `cluster only`：仅在 `--cluster-only` 模式下打印，表示从进入 `buildClusteredRawMeshBlocks()` 到得到全部 raw blocks 的 wall time；这个模式不会写 blocks 或执行细分。
 - `user compute wall`：Python 对整个 `meshblock_test.exe` 子进程掐表得到的 wall time，再减去可选写盘阶段。默认不写 source/subdivided mesh 时，它基本包含 `read mesh + subdivide mesh + 少量进程/输出/路径处理开销`。
 
 因此这些字段不能直接相加。通常：
@@ -524,6 +549,8 @@ std::vector<MeshBlock::Hex> hexes;
 - `PROJECTMESH_DISABLE_SINGLE_BLOCK_FAST_PATH=1`：禁用单块快速路径。
 - `PROJECTMESH_SUBDIV_PIPELINE_DEPTH`：覆盖多 block 细分流水线深度。
 - `PROJECTMESH_TRACE_CLUSTERING=1`：向 stderr 打印 clustering 阶段细分计时。
+- `PROJECTMESH_CLUSTER_BUILD_THREADS`：覆盖 raw block 并行组装的最大线程数；实际线程数还会受 block 数和 scratch 内存预算限制。
+- `PROJECTMESH_CLUSTER_SCRATCH_MB`：限制 raw block 并行组装阶段线程本地 stamp/remap scratch 的总预算，默认 `512` MB。
 - `PROJECTMESH_VIEWER_LARGE_CLIP_CELLS`：覆盖查看器大网格按需剖切阈值，默认 `20,000,000` cells。
 
 ## 当前限制
@@ -531,7 +558,7 @@ std::vector<MeshBlock::Hex> hexes;
 - 只支持六面体体单元。
 - `.mesh` reader 只解析 `Vertices`、`Hexahedra`、`End` 和基础头字段。
 - 输出仍为文本 `.mesh`，超大细分结果写盘会很慢；性能测试默认不写输出网格。
-- 多块路径中 global edge/face/cell id 生成和 raw block 构建成本较高，是后续优化重点。
+- 多块路径中 global edge/face/cell id 生成和每块 TCSR/TCSC 构建仍是后续优化重点；raw block 构建已经改为 CSR vertex-cell 邻接、stamp 去重、dense local remap 和 per-cluster 并行组装。
 
 ## 后续优化方向
 

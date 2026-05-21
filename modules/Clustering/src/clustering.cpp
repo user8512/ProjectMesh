@@ -12,6 +12,7 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 
@@ -105,9 +106,84 @@ struct BoundaryMove {
     double score = 0.0;
 };
 
+struct WorkRange {
+    uint32_t begin = 0;
+    uint32_t end = 0;
+};
+
+struct VertexCellAdjacency {
+    std::vector<uint32_t> offsets;
+    std::vector<uint32_t> cells;
+};
+
 #ifdef PROJECTMESH_ENABLE_CUDA
 constexpr std::size_t CUDA_CENTROID_MIN_CELLS = 1000000;
 #endif
+
+std::vector<WorkRange> makeWorkRanges(uint32_t itemCount, uint32_t workerCount) {
+    if (itemCount == 0 || workerCount == 0) {
+        return {};
+    }
+
+    workerCount = std::max<uint32_t>(1, std::min(workerCount, itemCount));
+    std::vector<WorkRange> ranges;
+    ranges.reserve(workerCount);
+
+    const uint32_t base = itemCount / workerCount;
+    const uint32_t extra = itemCount % workerCount;
+    uint32_t begin = 0;
+    for (uint32_t worker = 0; worker < workerCount; ++worker) {
+        const uint32_t size = base + (worker < extra ? 1u : 0u);
+        ranges.push_back(WorkRange{begin, begin + size});
+        begin += size;
+    }
+    return ranges;
+}
+
+uint32_t envUnsignedOrDefault(const char* name, uint32_t fallback) {
+    const char* value = std::getenv(name);
+    if (value == nullptr || value[0] == '\0') {
+        return fallback;
+    }
+
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(value, &end, 10);
+    if (end == value) {
+        return fallback;
+    }
+    return static_cast<uint32_t>(std::min<unsigned long>(
+        parsed,
+        std::numeric_limits<uint32_t>::max()));
+}
+
+uint32_t chooseRawBlockThreadCount(uint32_t clusterCount,
+                                   std::size_t vertexCount,
+                                   std::size_t cellCount) {
+    if (clusterCount <= 1) {
+        return 1;
+    }
+
+    const uint32_t hardwareThreads = std::max(1u, std::thread::hardware_concurrency());
+    uint32_t requestedThreads = envUnsignedOrDefault("PROJECTMESH_CLUSTER_BUILD_THREADS", hardwareThreads);
+    requestedThreads = std::max<uint32_t>(1, requestedThreads);
+
+    const uint64_t scratchBytesPerThread =
+        static_cast<uint64_t>(vertexCount + cellCount) * sizeof(uint32_t);
+    const uint64_t scratchBudgetMb = std::max<uint32_t>(
+        1,
+        envUnsignedOrDefault("PROJECTMESH_CLUSTER_SCRATCH_MB", 512));
+    const uint64_t scratchBudgetBytes = scratchBudgetMb * 1024ull * 1024ull;
+    uint32_t memoryLimitedThreads = 1;
+    if (scratchBytesPerThread > 0) {
+        memoryLimitedThreads = static_cast<uint32_t>(std::max<uint64_t>(
+            1,
+            scratchBudgetBytes / scratchBytesPerThread));
+    }
+
+    return std::max<uint32_t>(
+        1,
+        std::min<uint32_t>({clusterCount, requestedThreads, memoryLimitedThreads}));
+}
 
 // 鍏潰浣撲綋蹇冿紝鐢ㄤ簬 AABB 绌洪棿鍒囧垎銆?
 MeshBlock buildMeshBlockFromRaw(RawMeshBlock raw) {
@@ -137,10 +213,32 @@ std::vector<Vec3> computeCellCentroids(const std::vector<Vec3>& verts,
     }
 #endif
 
-    std::vector<Vec3> centroids;
-    centroids.reserve(cells.size());
-    for (const MeshBlock::Hex& cell : cells) {
-        centroids.push_back(computeHexCentroid(verts, cell));
+    std::vector<Vec3> centroids(cells.size());
+    const uint32_t workerCount = std::min<uint32_t>(
+        std::max(1u, std::thread::hardware_concurrency()),
+        static_cast<uint32_t>((cells.size() + 32767) / 32768));
+    const std::vector<WorkRange> ranges = makeWorkRanges(static_cast<uint32_t>(cells.size()), workerCount);
+    if (ranges.size() <= 1) {
+        for (uint32_t c = 0; c < cells.size(); ++c) {
+            centroids[c] = computeHexCentroid(verts, cells[c]);
+        }
+        return centroids;
+    }
+
+    std::vector<std::thread> workers;
+    workers.reserve(ranges.size() - 1);
+    for (std::size_t i = 1; i < ranges.size(); ++i) {
+        workers.emplace_back([&, i]() {
+            for (uint32_t c = ranges[i].begin; c < ranges[i].end; ++c) {
+                centroids[c] = computeHexCentroid(verts, cells[c]);
+            }
+        });
+    }
+    for (uint32_t c = ranges[0].begin; c < ranges[0].end; ++c) {
+        centroids[c] = computeHexCentroid(verts, cells[c]);
+    }
+    for (std::thread& worker : workers) {
+        worker.join();
     }
     return centroids;
 }
@@ -202,19 +300,32 @@ std::vector<std::vector<uint32_t>> buildCellFaceAdjacency(
 
 // vertex -> incident cells锛岀敤浜?ribbon 鎵╁紶銆?
 // 褰撳墠 ribbon 瑙勫垯鏄細core cell 鎵€鏈夐《鐐?incident 鍒扮殑 cell 閮藉姞鍏?block銆?
-std::vector<std::vector<uint32_t>> buildVertexCells(
+VertexCellAdjacency buildVertexCells(
     uint32_t vertexCount,
     const std::vector<MeshBlock::Hex>& cells) {
-    std::vector<std::vector<uint32_t>> vertexCells(vertexCount);
+    VertexCellAdjacency adjacency;
+    adjacency.offsets.assign(static_cast<std::size_t>(vertexCount) + 1, 0);
     for (uint32_t c = 0; c < cells.size(); ++c) {
         for (uint32_t v : cells[c]) {
             if (v >= vertexCount) {
                 throw std::runtime_error("Cell vertex index out of range while clustering");
             }
-            vertexCells[v].push_back(c);
+            ++adjacency.offsets[static_cast<std::size_t>(v) + 1];
         }
     }
-    return vertexCells;
+
+    for (uint32_t v = 0; v < vertexCount; ++v) {
+        adjacency.offsets[static_cast<std::size_t>(v) + 1] += adjacency.offsets[v];
+    }
+
+    adjacency.cells.resize(adjacency.offsets.back());
+    std::vector<uint32_t> cursor = adjacency.offsets;
+    for (uint32_t c = 0; c < cells.size(); ++c) {
+        for (uint32_t v : cells[c]) {
+            adjacency.cells[cursor[v]++] = c;
+        }
+    }
+    return adjacency;
 }
 
 // 寮哄埗姣忎釜 label 鍦?face-adjacency 鎰忎箟涓嬪崟杩為€氥€?
@@ -658,95 +769,142 @@ std::vector<RawMeshBlock> buildClusteredRawMeshBlocks(
     const auto coreEnd = std::chrono::steady_clock::now();
 
     const auto vertexCellsBegin = std::chrono::steady_clock::now();
-    const std::vector<std::vector<uint32_t>> vertexCells =
+    const VertexCellAdjacency vertexCells =
         buildVertexCells(static_cast<uint32_t>(verts.size()), cells);
     const auto vertexCellsEnd = std::chrono::steady_clock::now();
 
-    std::vector<RawMeshBlock> blocks;
-    blocks.reserve(clusterCount);
+    std::vector<RawMeshBlock> blockSlots(clusterCount);
+    std::vector<uint8_t> blockPresent(clusterCount, 0);
 
     const auto blockBuildBegin = std::chrono::steady_clock::now();
-    for (uint32_t cluster = 0; cluster < clusterCount; ++cluster) {
-        if (coreCells[cluster].empty()) {
-            continue;
-        }
+    const uint32_t rawBlockThreads = chooseRawBlockThreadCount(clusterCount, verts.size(), cells.size());
+    const std::vector<WorkRange> ranges = makeWorkRanges(clusterCount, rawBlockThreads);
+    const uint32_t invalidIndex = std::numeric_limits<uint32_t>::max();
 
-        std::vector<uint32_t> coreVerts;
-        coreVerts.reserve(coreCells[cluster].size() * 8);
-        std::vector<uint32_t> ribbonCells;
+    auto buildRange = [&](const WorkRange& range) {
+        std::vector<uint32_t> vertexLocal(verts.size(), invalidIndex);
+        std::vector<uint32_t> touchedLocalVerts;
+        std::vector<uint32_t> cellStamp(cells.size(), 0);
 
-        for (uint32_t c : coreCells[cluster]) {
-            for (uint32_t v : cells[c]) {
-                coreVerts.push_back(v);
+        for (uint32_t cluster = range.begin; cluster < range.end; ++cluster) {
+            if (coreCells[cluster].empty()) {
+                continue;
             }
-        }
-        std::sort(coreVerts.begin(), coreVerts.end());
-        coreVerts.erase(std::unique(coreVerts.begin(), coreVerts.end()), coreVerts.end());
 
-        for (uint32_t v : coreVerts) {
-            for (uint32_t adjacentCell : vertexCells[v]) {
-                if (labels[adjacentCell] != cluster) {
-                    ribbonCells.push_back(adjacentCell);
+            std::vector<uint32_t> coreVerts;
+            coreVerts.reserve(coreCells[cluster].size() * 4);
+            std::vector<uint32_t> ribbonCells;
+            ribbonCells.reserve(coreCells[cluster].size());
+
+            for (uint32_t c : coreCells[cluster]) {
+                for (uint32_t v : cells[c]) {
+                    if (vertexLocal[v] == invalidIndex) {
+                        vertexLocal[v] = 0;
+                        coreVerts.push_back(v);
+                    }
                 }
             }
-        }
-        std::sort(ribbonCells.begin(), ribbonCells.end());
-        ribbonCells.erase(std::unique(ribbonCells.begin(), ribbonCells.end()), ribbonCells.end());
 
-        std::vector<uint32_t> orderedCells;
-        orderedCells.reserve(coreCells[cluster].size() + ribbonCells.size());
-        for (uint32_t c : coreCells[cluster]) {
-            orderedCells.push_back(c);
-        }
-        for (uint32_t c : ribbonCells) {
-            orderedCells.push_back(c);
-        }
-
-        std::unordered_map<uint32_t, uint32_t> globalToLocalVert;
-        globalToLocalVert.reserve(orderedCells.size() * 8);
-
-        std::vector<Vec3> localVerts;
-        std::vector<Vec3> localCellCentroids;
-        std::vector<uint32_t> globalVertIds;
-        std::vector<MeshBlock::Hex> localCells;
-        std::vector<uint32_t> globalCellIds;
-        localCells.reserve(orderedCells.size());
-        localCellCentroids.reserve(orderedCells.size());
-        globalCellIds.reserve(orderedCells.size());
-
-        auto localVertex = [&](uint32_t globalId) -> uint32_t {
-            auto it = globalToLocalVert.find(globalId);
-            if (it != globalToLocalVert.end()) {
-                return it->second;
+            const uint32_t cellToken = cluster + 1;
+            for (uint32_t v : coreVerts) {
+                for (uint32_t i = vertexCells.offsets[v]; i < vertexCells.offsets[static_cast<std::size_t>(v) + 1]; ++i) {
+                    const uint32_t adjacentCell = vertexCells.cells[i];
+                    if (labels[adjacentCell] != cluster && cellStamp[adjacentCell] != cellToken) {
+                        cellStamp[adjacentCell] = cellToken;
+                        ribbonCells.push_back(adjacentCell);
+                    }
+                }
             }
-            const uint32_t localId = static_cast<uint32_t>(localVerts.size());
-            globalToLocalVert.emplace(globalId, localId);
-            localVerts.push_back(verts[globalId]);
-            globalVertIds.push_back(globalId);
-            return localId;
-        };
 
-        for (uint32_t globalCell : orderedCells) {
-            MeshBlock::Hex localHex{};
-            for (uint32_t i = 0; i < 8; ++i) {
-                localHex[i] = localVertex(cells[globalCell][i]);
+            for (uint32_t v : coreVerts) {
+                vertexLocal[v] = invalidIndex;
             }
-            localCells.push_back(localHex);
-            localCellCentroids.push_back(centroids[globalCell]);
-            globalCellIds.push_back(globalCell);
-        }
 
-        RawMeshBlock raw;
-        raw.blockId = cluster;
-        raw.coreCellCount = static_cast<uint32_t>(coreCells[cluster].size());
-        raw.verts = std::move(localVerts);
-        raw.cells = std::move(localCells);
-        raw.cellCentroids = std::move(localCellCentroids);
-        raw.globalVertIds = std::move(globalVertIds);
-        raw.globalCellIds = std::move(globalCellIds);
-        blocks.push_back(std::move(raw));
+            const std::size_t orderedCellCount = coreCells[cluster].size() + ribbonCells.size();
+            std::vector<Vec3> localVerts;
+            std::vector<Vec3> localCellCentroids;
+            std::vector<uint32_t> globalVertIds;
+            std::vector<MeshBlock::Hex> localCells;
+            std::vector<uint32_t> globalCellIds;
+            localVerts.reserve(std::min<std::size_t>(verts.size(), orderedCellCount * 4));
+            globalVertIds.reserve(std::min<std::size_t>(verts.size(), orderedCellCount * 4));
+            localCells.reserve(orderedCellCount);
+            localCellCentroids.reserve(orderedCellCount);
+            globalCellIds.reserve(orderedCellCount);
+            touchedLocalVerts.clear();
+            touchedLocalVerts.reserve(std::min<std::size_t>(verts.size(), orderedCellCount * 4));
+
+            auto localVertex = [&](uint32_t globalId) -> uint32_t {
+                uint32_t localId = vertexLocal[globalId];
+                if (localId != invalidIndex) {
+                    return localId;
+                }
+                localId = static_cast<uint32_t>(localVerts.size());
+                vertexLocal[globalId] = localId;
+                touchedLocalVerts.push_back(globalId);
+                localVerts.push_back(verts[globalId]);
+                globalVertIds.push_back(globalId);
+                return localId;
+            };
+
+            auto appendCell = [&](uint32_t globalCell) {
+                MeshBlock::Hex localHex{};
+                for (uint32_t i = 0; i < 8; ++i) {
+                    localHex[i] = localVertex(cells[globalCell][i]);
+                }
+                localCells.push_back(localHex);
+                localCellCentroids.push_back(centroids[globalCell]);
+                globalCellIds.push_back(globalCell);
+            };
+
+            for (uint32_t c : coreCells[cluster]) {
+                appendCell(c);
+            }
+            for (uint32_t c : ribbonCells) {
+                appendCell(c);
+            }
+
+            for (uint32_t v : touchedLocalVerts) {
+                vertexLocal[v] = invalidIndex;
+            }
+
+            RawMeshBlock raw;
+            raw.blockId = cluster;
+            raw.coreCellCount = static_cast<uint32_t>(coreCells[cluster].size());
+            raw.verts = std::move(localVerts);
+            raw.cells = std::move(localCells);
+            raw.cellCentroids = std::move(localCellCentroids);
+            raw.globalVertIds = std::move(globalVertIds);
+            raw.globalCellIds = std::move(globalCellIds);
+            blockSlots[cluster] = std::move(raw);
+            blockPresent[cluster] = 1;
+        }
+    };
+
+    if (ranges.size() <= 1) {
+        buildRange(ranges.empty() ? WorkRange{0, clusterCount} : ranges[0]);
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve(ranges.size() - 1);
+        for (std::size_t i = 1; i < ranges.size(); ++i) {
+            workers.emplace_back([&, i]() {
+                buildRange(ranges[i]);
+            });
+        }
+        buildRange(ranges[0]);
+        for (std::thread& worker : workers) {
+            worker.join();
+        }
     }
     const auto blockBuildEnd = std::chrono::steady_clock::now();
+
+    std::vector<RawMeshBlock> blocks;
+    blocks.reserve(clusterCount);
+    for (uint32_t cluster = 0; cluster < clusterCount; ++cluster) {
+        if (blockPresent[cluster]) {
+            blocks.push_back(std::move(blockSlots[cluster]));
+        }
+    }
 
     if (trace) {
         std::cerr << "clustering detail\n";
@@ -758,6 +916,7 @@ std::vector<RawMeshBlock> buildClusteredRawMeshBlocks(
         std::cerr << "  connected pass2: " << elapsedMs(connected2Begin, connected2End) << " ms\n";
         std::cerr << "  core lists:      " << elapsedMs(coreBegin, coreEnd) << " ms\n";
         std::cerr << "  vertex cells:    " << elapsedMs(vertexCellsBegin, vertexCellsEnd) << " ms\n";
+        std::cerr << "  raw block threads: " << rawBlockThreads << '\n';
         std::cerr << "  raw blocks:      " << elapsedMs(blockBuildBegin, blockBuildEnd) << " ms\n";
         std::cerr << "  total:           " << elapsedMs(totalBegin, std::chrono::steady_clock::now()) << " ms\n";
     }

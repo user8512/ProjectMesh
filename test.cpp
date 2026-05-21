@@ -178,6 +178,26 @@ void printSummary(const meshblock::MeshBlock& source,
     std::cout << "  total block cells:  " << totalBlockCells << '\n';
 }
 
+void printRawBlockSummary(const std::vector<meshblock::RawMeshBlock>& blocks) {
+    std::size_t totalCoreCells = 0;
+    std::size_t totalRibbonCells = 0;
+    std::size_t totalBlockCells = 0;
+    std::size_t totalLocalVertices = 0;
+
+    for (const meshblock::RawMeshBlock& block : blocks) {
+        totalCoreCells += block.coreCellCount;
+        totalBlockCells += block.cells.size();
+        totalRibbonCells += block.cells.size() - block.coreCellCount;
+        totalLocalVertices += block.verts.size();
+    }
+
+    std::cout << "  raw blocks:         " << blocks.size() << '\n';
+    std::cout << "  total core cells:   " << totalCoreCells << '\n';
+    std::cout << "  total ribbon cells: " << totalRibbonCells << '\n';
+    std::cout << "  total block cells:  " << totalBlockCells << '\n';
+    std::cout << "  total local verts:  " << totalLocalVertices << '\n';
+}
+
 void printSubdivisionTiming(const meshblock::MeshSubdivisionTiming& timing) {
     const meshblock::MeshBlockSubdivisionTiming& blocks = timing.blocks;
     std::cout << "  subdivide detail\n";
@@ -231,6 +251,7 @@ int main(int argc, char** argv) {
         const bool skipSubdivisionOutput = hasFlag(argc, argv, "--no-subdivide-output");
         const bool writeSourceMesh = hasFlag(argc, argv, "--write-source");
         const bool writeBlocks = hasFlag(argc, argv, "--write-blocks");
+        const bool clusterOnly = hasFlag(argc, argv, "--cluster-only");
         const std::string subdividedMeshPath =
             optionValue(argc, argv, "--subdivide-output", "after_subdiv.mesh");
         const std::string subdivideDevice =
@@ -281,6 +302,16 @@ int main(int argc, char** argv) {
 
         bool ok = true;
         std::cout << "  validation: " << (ok ? "PASS" : "FAIL") << '\n';
+
+        if (clusterOnly) {
+            const auto clusterBegin = std::chrono::steady_clock::now();
+            const std::vector<meshblock::RawMeshBlock> rawBlocks =
+                meshblock::buildClusteredRawMeshBlocks(verts, cells, params);
+            const auto clusterEnd = std::chrono::steady_clock::now();
+            printRawBlockSummary(rawBlocks);
+            std::cout << "  cluster only:     " << elapsedMs(clusterBegin, clusterEnd) << " ms\n";
+            return ok ? 0 : 2;
+        }
 
         if (writeBlocks || runSubdivision) {
             meshblock::Mesh meshForCompute(std::move(verts), std::move(cells), params);

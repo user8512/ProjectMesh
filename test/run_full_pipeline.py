@@ -496,6 +496,11 @@ def main():
         help="Skip CC subdivision and only run read/clustering.",
     )
     parser.add_argument(
+        "--cluster-only",
+        action="store_true",
+        help="Build clustered raw blocks and report timing without writing blocks or running subdivision.",
+    )
+    parser.add_argument(
         "--no-subdiv-output",
         action="store_true",
         help="Run subdivision timing but skip writing after_subdiv.mesh.",
@@ -588,7 +593,9 @@ def main():
         cmd += ["--write-source"]
     if args.write_blocks:
         cmd += ["--write-blocks"]
-    run_subdivision = not args.no_profile_subdiv
+    if args.cluster_only:
+        cmd += ["--cluster-only"]
+    run_subdivision = not args.no_profile_subdiv and not args.cluster_only
     if args.write_subdiv or run_subdivision:
         if run_subdivision:
             cmd += ["--profile-subdivide"]
