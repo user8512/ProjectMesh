@@ -203,8 +203,9 @@ void printSubdivisionTiming(const meshblock::MeshSubdivisionTiming& timing) {
     std::cout << "  subdivide detail\n";
     std::cout << "    processed blocks:        " << timing.processedBlocks << '\n';
     std::cout << "    pipeline depth:          " << timing.pipelineDepth << '\n';
-    std::cout << "    build global index:      " << timing.buildGlobalIndexMs << " ms\n";
-    std::cout << "    build compute blocks:    " << timing.buildBlocksMs << " ms\n";
+    std::cout << "    compute cell centroids:  " << timing.computeCellCentroidsMs << " ms\n";
+    std::cout << "    AABB clustering:         " << timing.aabbClusteringMs << " ms\n";
+    std::cout << "    build block structures:  " << timing.buildBlocksMs << " ms\n";
     std::cout << "    block total:             " << blocks.totalMs << " ms\n";
     std::cout << "    block point compute:     " << blocks.pointComputeMs << " ms\n";
     std::cout << "    block child topology:    " << blocks.childTopologyMs << " ms\n";
@@ -213,6 +214,7 @@ void printSubdivisionTiming(const meshblock::MeshSubdivisionTiming& timing) {
     std::cout << "    block local/global remap: " << blocks.localGlobalRemapMs << " ms\n";
     std::cout << "    merge/dedup:             " << timing.mergeDedupMs << " ms\n";
     std::cout << "    final raw assembly:      " << timing.finalRawAssemblyMs << " ms\n";
+    std::cout << "    after block build:       " << timing.afterBlockBuildToFinishMs << " ms\n";
     std::cout << "    total measured:          " << timing.totalMs << " ms\n";
 }
 
@@ -314,6 +316,7 @@ int main(int argc, char** argv) {
 
         if (writeBlocks || runSubdivision) {
             meshblock::Mesh meshForCompute(std::move(verts), std::move(cells), params);
+            meshForCompute.precomputeGlobalIds();
 
             if (writeBlocks) {
                 const auto writeBlocksBegin = std::chrono::steady_clock::now();
@@ -359,7 +362,10 @@ int main(int argc, char** argv) {
                 std::cout << "  subdivided mesh output: skipped\n";
             }
             if (subdivisionTimings.size() == 1 && subdivisionTimings.front().processedBlocks > 1) {
-                std::cout << "  clustering:       " << subdivisionTimings.front().buildBlocksMs << " ms\n";
+                const meshblock::MeshSubdivisionTiming& t = subdivisionTimings.front();
+                std::cout << "  compute cell centroids: " << t.computeCellCentroidsMs << " ms\n";
+                std::cout << "  AABB clustering:        " << t.aabbClusteringMs << " ms\n";
+                std::cout << "  build block structures: " << t.buildBlocksMs << " ms\n";
             }
             const double subdivideWallMs = elapsedMs(subdivBegin, subdivEnd);
             double subdivideComputeMs = subdivideWallMs;

@@ -478,14 +478,17 @@ std::string writeSubdivisionTimingLog(const std::filesystem::path& startupDirect
     out << "  boundary faces:      " << boundaryFaceCount << '\n';
     out << "  subdivided mesh output: skipped\n";
     if (timing.processedBlocks > 1) {
-        out << "  clustering:       " << timing.buildBlocksMs << " ms\n";
+        out << "  compute cell centroids: " << timing.computeCellCentroidsMs << " ms\n";
+        out << "  AABB clustering:        " << timing.aabbClusteringMs << " ms\n";
+        out << "  build block structures: " << timing.buildBlocksMs << " ms\n";
     }
     out << "  subdivide mesh:   " << subdivideWallMs << " ms\n";
     out << "  subdivide detail\n";
     out << "    processed blocks:        " << timing.processedBlocks << '\n';
     out << "    pipeline depth:          " << timing.pipelineDepth << '\n';
-    out << "    build global index:      " << timing.buildGlobalIndexMs << " ms\n";
-    out << "    build compute blocks:    " << timing.buildBlocksMs << " ms\n";
+    out << "    compute cell centroids:  " << timing.computeCellCentroidsMs << " ms\n";
+    out << "    AABB clustering:         " << timing.aabbClusteringMs << " ms\n";
+    out << "    build block structures:  " << timing.buildBlocksMs << " ms\n";
     out << "    block total:             " << blocks.totalMs << " ms\n";
     out << "    block point compute:     " << blocks.pointComputeMs << " ms\n";
     out << "    block child topology:    " << blocks.childTopologyMs << " ms\n";
@@ -494,6 +497,7 @@ std::string writeSubdivisionTimingLog(const std::filesystem::path& startupDirect
     out << "    block local/global remap: " << blocks.localGlobalRemapMs << " ms\n";
     out << "    merge/dedup:             " << timing.mergeDedupMs << " ms\n";
     out << "    final raw assembly:      " << timing.finalRawAssemblyMs << " ms\n";
+    out << "    after block build:       " << timing.afterBlockBuildToFinishMs << " ms\n";
     out << "    total measured:          " << timing.totalMs << " ms\n";
 
     return logPath;

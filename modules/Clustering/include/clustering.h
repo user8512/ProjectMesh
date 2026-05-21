@@ -41,6 +41,9 @@ struct RawMeshBlock {
 
 struct ClusteredMeshBlockBuildTiming {
     double totalMs = 0.0;
+    double computeCellCentroidsMs = 0.0;
+    double aabbClusteringMs = 0.0;
+    double buildBlockStructuresMs = 0.0;
     double buildMeshBlocksMs = 0.0;
 };
 

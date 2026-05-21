@@ -335,7 +335,9 @@ output/<input_stem>_levels_<N>/
 ```text
 Timing
   read mesh: 51185.1 ms
-  clustering: 17346.2 ms
+  compute cell centroids: 812.4 ms
+  AABB clustering:        96.7 ms
+  build block structures: 17346.2 ms
   subdivide mesh: 40254.4 ms
   user compute wall: 92105.677 ms
 ```
@@ -344,7 +346,9 @@ Timing
 
 - `read mesh`：C++ 测试程序中 minimal `.mesh` reader 读取输入文件的时间。
 - `subdivide mesh`：C++ 中从进入 `Mesh::catmullClarkSubdivideCpu/Gpu()` 到返回结果 `Mesh` 的时间。
-- `clustering`：仅当单次细分实际处理多个 block 时打印；它是 `subdivide mesh` 的子阶段，来自 `MeshSubdivisionTiming::buildBlocksMs`。当前 subdivision 消费 ready-to-compute `MeshBlock`，因此该字段主要包括 AABB 分块、CSR vertex-cell 邻接、局部 block 组装和每块 TCSR/TCSC 构建，按 wall time 统计。
+- `compute cell centroids`：仅当单次细分实际处理多个 block 时打印；表示 AABB 分块前逐 cell 计算 centroid 的单线程时间。
+- `AABB clustering`：仅当单次细分实际处理多个 block 时打印；表示基于 centroid 生成 AABB partition / cluster label 的单线程时间。
+- `build block structures`：仅当单次细分实际处理多个 block 时打印；从 core cell lists 构建、CSR vertex-cell 邻接到所有 ready-to-compute `MeshBlock` 构建完成的 wall time。当前每个 `MeshBlock` ready 时已完成局部 TCSR/TCSC 构建，并会立即进入 GPU streaming 细分队列。
 - `cluster only`：仅在 `--cluster-only` 模式下打印，表示从进入 `buildClusteredRawMeshBlocks()` 到得到全部 raw blocks 的 wall time；这个模式不会写 blocks 或执行细分。
 - `user compute wall`：Python 对整个 `meshblock_test.exe` 子进程掐表得到的 wall time，再减去可选写盘阶段。默认不写 source/subdivided mesh 时，它基本包含 `read mesh + subdivide mesh + 少量进程/输出/路径处理开销`。
 
@@ -352,7 +356,7 @@ Timing
 
 ```text
 user compute wall ~= read mesh + subdivide mesh + small overhead
-subdivide mesh    包含 clustering
+subdivide mesh    包含 compute cell centroids / AABB clustering / build block structures
 ```
 
 如果启用了 `--write-source` 或 `--write-subdiv`，脚本会从 `user compute wall` 中扣除 C++ 输出的 `write source mesh` / `write subdivided mesh` 时间，让这个字段更接近读取和计算本身。
@@ -365,8 +369,9 @@ subdivide mesh    包含 clustering
 subdivide detail
   processed blocks:        71
   pipeline depth:          4
-  build global index:      17346.2 ms
-  build compute blocks:    20781.2 ms
+  compute cell centroids:  812.4 ms
+  AABB clustering:         96.7 ms
+  build block structures:  20781.2 ms
   block total:             42494.6 ms
   block point compute:     1063.99 ms
   block child topology:    321.974 ms
@@ -375,6 +380,7 @@ subdivide detail
   block local/global remap: 18489.9 ms
   merge/dedup:             4162.25 ms
   final raw assembly:      0.0001 ms
+  after block build:       25642.3 ms
   total measured:          46423.5 ms
 ```
 
@@ -382,9 +388,10 @@ subdivide detail
 
 - `processed blocks`：实际处理的非空 raw blocks 数。
 - `pipeline depth`：本次多块细分提交的非空 block 任务数。当前 GPU streaming 路径暂不限制队列深度；如果后续遇到显存压力，再加上限。
-- `build global index`：从当前全局 `verts + hexes` 预构建全局 edge/face/cell slot 的时间。对于已有完整拓扑 id 的输入网格，这一步可视为外部预处理；单块 fast path 会跳过。
-- `build compute blocks`：进入细分后构建 ready-to-compute `MeshBlock` 的 wall time。多块时包含 clustering、ribbon、局部 block 组装和 TCSR/TCSC 构建；单块时是单个 `MeshBlock` 构建。
-- `block total`：从开始流式提交 block 到全部 block 结果就绪的 wall time，不再是各 block 累计时间；多块 GPU 路径中它会与 `build compute blocks` 重叠。
+- `compute cell centroids`：AABB 聚类前计算 cell centroid 的单线程时间。
+- `AABB clustering`：基于 centroid 生成 AABB partition / cluster label 的单线程时间。
+- `build block structures`：从 core cell lists、CSR vertex-cell 邻接到所有 `MeshBlock` 构建完成的 wall time；多块时包含并行 raw block 组装和每块 TCSR/TCSC 构建。
+- `block total`：从开始流式提交 block 到全部 block 结果就绪的 wall time，不再是各 block 累计时间；多块 GPU 路径中它会与 `build block structures` 重叠。
 - `block point compute`：所有 block 的 vertex/edge/face/cell point 计算阶段的 wall 口径时间，按最早 point 阶段开始到最晚 point 阶段结束统计，不再做各 block 累加。
 - `block child topology`：生成 child hex 拓扑的时间。
 - `block GPU download`：下载细分结果的时间。
@@ -392,6 +399,7 @@ subdivide detail
 - `block local/global remap`：并行 block 任务中局部细分 id 映射到全局 id 的 wall 口径时间；当前按最慢 block 的 remap 阶段统计，不再做各 block 累加。
 - `merge/dedup`：把各 block 的 core child cells 和顶点写入全局结果数组的 wall time 累计。
 - `final raw assembly`：构造最终 `Mesh` 容器的时间。
+- `after block build`：从 `build block structures` 结束到本级细分完成的 wall time；由于 streaming 已在 block 构建期间提交部分 GPU 任务，该字段不等于所有 GPU 任务的累计时间。
 - `total measured`：本级 `Mesh::catmullClarkSubdivide*()` 内部测得的总时间。
 
 ### 多级脚本摘要

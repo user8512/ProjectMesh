@@ -987,6 +987,7 @@ ClusteredMeshBlockBuildResult buildClusteredMeshBlocksWithTiming(
         result.blocks.push_back(buildMeshBlockFromRaw(buildSingleRawMeshBlock(verts, cells), true));
         const auto meshBlockEnd = std::chrono::steady_clock::now();
         result.timing.buildMeshBlocksMs = elapsedMs(meshBlockBegin, meshBlockEnd);
+        result.timing.buildBlockStructuresMs = result.timing.buildMeshBlocksMs;
         result.timing.totalMs = elapsedMs(totalBegin, std::chrono::steady_clock::now());
         if (trace) {
             std::cerr << "clustering detail\n";
@@ -1000,10 +1001,12 @@ ClusteredMeshBlockBuildResult buildClusteredMeshBlocksWithTiming(
     const auto centroidsBegin = std::chrono::steady_clock::now();
     const std::vector<Vec3> centroids = computeCellCentroids(verts, cells);
     const auto centroidsEnd = std::chrono::steady_clock::now();
+    result.timing.computeCellCentroidsMs = elapsedMs(centroidsBegin, centroidsEnd);
 
     const auto partitionBegin = std::chrono::steady_clock::now();
     std::vector<uint32_t> labels = aabbTreePartitionCentroids(centroids, activeClusterCount);
     const auto partitionEnd = std::chrono::steady_clock::now();
+    result.timing.aabbClusteringMs = elapsedMs(partitionBegin, partitionEnd);
 
     const auto adjacencyBegin = std::chrono::steady_clock::now();
     std::vector<std::vector<uint32_t>> adjacency;
@@ -1103,6 +1106,7 @@ ClusteredMeshBlockBuildResult buildClusteredMeshBlocksWithTiming(
         }
     }
     result.timing.buildMeshBlocksMs = elapsedMs(meshBlockBegin, meshBlockEnd);
+    result.timing.buildBlockStructuresMs = elapsedMs(coreBegin, meshBlockEnd);
     result.timing.totalMs = elapsedMs(totalBegin, std::chrono::steady_clock::now());
 
     if (trace) {
@@ -1142,6 +1146,7 @@ ClusteredMeshBlockBuildTiming buildClusteredMeshBlocksStreaming(
         onBlockReady(buildMeshBlockFromRaw(buildSingleRawMeshBlock(verts, cells), true));
         const auto meshBlockEnd = std::chrono::steady_clock::now();
         timing.buildMeshBlocksMs = elapsedMs(meshBlockBegin, meshBlockEnd);
+        timing.buildBlockStructuresMs = timing.buildMeshBlocksMs;
         timing.totalMs = elapsedMs(totalBegin, std::chrono::steady_clock::now());
         if (trace) {
             std::cerr << "clustering detail\n";
@@ -1155,10 +1160,12 @@ ClusteredMeshBlockBuildTiming buildClusteredMeshBlocksStreaming(
     const auto centroidsBegin = std::chrono::steady_clock::now();
     const std::vector<Vec3> centroids = computeCellCentroids(verts, cells);
     const auto centroidsEnd = std::chrono::steady_clock::now();
+    timing.computeCellCentroidsMs = elapsedMs(centroidsBegin, centroidsEnd);
 
     const auto partitionBegin = std::chrono::steady_clock::now();
     std::vector<uint32_t> labels = aabbTreePartitionCentroids(centroids, activeClusterCount);
     const auto partitionEnd = std::chrono::steady_clock::now();
+    timing.aabbClusteringMs = elapsedMs(partitionBegin, partitionEnd);
 
     const auto adjacencyBegin = std::chrono::steady_clock::now();
     std::vector<std::vector<uint32_t>> adjacency;
@@ -1248,6 +1255,7 @@ ClusteredMeshBlockBuildTiming buildClusteredMeshBlocksStreaming(
     const auto meshBlockEnd = std::chrono::steady_clock::now();
 
     timing.buildMeshBlocksMs = elapsedMs(meshBlockBegin, meshBlockEnd);
+    timing.buildBlockStructuresMs = elapsedMs(coreBegin, meshBlockEnd);
     timing.totalMs = elapsedMs(totalBegin, std::chrono::steady_clock::now());
 
     if (trace) {

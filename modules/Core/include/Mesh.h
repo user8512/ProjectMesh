@@ -5,6 +5,7 @@
 #include "clustering.h"
 
 #include <array>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -15,7 +16,10 @@ struct MeshSubdivisionWithBoundary;
 struct MeshSubdivisionTiming {
     double totalMs = 0.0;
     double buildGlobalIndexMs = 0.0;
+    double computeCellCentroidsMs = 0.0;
+    double aabbClusteringMs = 0.0;
     double buildBlocksMs = 0.0;
+    double afterBlockBuildToFinishMs = 0.0;
     MeshBlockSubdivisionTiming blocks;
     double mergeDedupMs = 0.0;
     double finalRawAssemblyMs = 0.0;
@@ -37,6 +41,7 @@ public:
          const ClusteringParams& params = {});
 
     void loadMeshFile(const std::string& meshFileName, const ClusteringParams& params = {});
+    void precomputeGlobalIds();
     void saveMeshFile(const std::string& meshFileName) const;
     void saveBlocks(const std::string& outputDirectory,
                     const std::string& prefix = "block") const;
@@ -61,6 +66,7 @@ private:
     std::vector<Vec3> verts;
     std::vector<MeshBlock::Hex> hexes;
     ClusteringParams clusteringParams;
+    std::shared_ptr<void> globalSubdivisionIndex;
 
     // 顶层 CC 体细分实现：
     // 1. 根据 ClusteringParams 自动生成 RawMeshBlock。
