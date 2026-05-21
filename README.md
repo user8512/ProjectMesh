@@ -2,12 +2,14 @@
 
 ProjectMesh 是一个面向六面体体网格的 C++/CUDA 原型项目。当前代码的主表示是完整网格的“点坐标 + 六面体顶点索引”；`MeshBlock`、TCSR/TCSC 和分块结构只在细分等计算阶段临时构建。
 
+当前点坐标统一使用 `Vec3 = Eigen::Vector3f`，即每个顶点为 `3 * float`，用于降低大规模网格的主机/GPU 内存占用。
+
 当前主流程：
 
 1. 读取 MEDIT `.mesh` 文件中的 `Vertices` 和 `Hexahedra`。
 2. 在 `Mesh` 中保存全局 `verts + hexes`。
 3. 执行 Catmull-Clark 体细分时，根据当前级别的 cell 数自动决定单块或多块。
-4. 单块快速路径直接在一个 `MeshBlock` 上细分，跳过全局 id 合并。
+4. 单块基线直接从全局 `verts + hexes` 构建一个计算用 `MeshBlock` 并细分，跳过聚类、raw block 包装、ribbon 和全局 id 合并。
 5. 多块路径先做 AABB 中心分块，给每个核心块添加一圈顶点邻域带，再逐块构建 TCSR/TCSC、细分和合并。
 6. 输出新的全局 `verts + hexes`，可选写回 `.mesh`。
 
@@ -38,6 +40,8 @@ ProjectMesh 是一个面向六面体体网格的 C++/CUDA 原型项目。当前�
 4. 每个 cluster 用 stamp 数组收集 core vertices 和 ribbon cells，避免 `sort + unique`。
 5. 用 dense local remap 数组把全局顶点 id 映射为局部顶点 id，避免逐块哈希表。
 6. per-cluster block 组装并行执行；通用计算路径会在 worker 中把局部 raw arrays 直接构建成带 TCSR/TCSC 的 `MeshBlock`，供 subdivision、未来 smoothing 等计算直接消费。线程数会受 block 数、硬件线程数和 scratch 内存预算限制。
+
+多块细分中，ribbon cells 只作为邻域参与局部点计算。最终合并时只写回 core child cells 实际引用到的细分顶点；ribbon-only 细分顶点不会写回全局结果，避免分块边界附近由非 owner block 覆盖正确顶点位置。
 
 CUDA 构建下，`MeshBlock` connectivity 按 TCSR 论文思路分成两个阶段：先生成 top-down TCSR（`edgeVerts`、`faceEdges`、`cellFaces`），再通过 GPU 上的 count + prefix-sum + scatter 转置步骤构建 bottom-up TCSC（`vertEdges`、`edgeFaces`、`faceCells`）和 surface flags。构建完成后会保留一份 CUDA-only 的 device-resident connectivity cache；CC 细分优先直接消费这份 GPU 侧 TCSR/TCSC，避免 “GPU 构建 TCSC -> 拷回 CPU -> 细分时再上传 GPU” 的往返。用于多块合并的全局 id remap 仍保留轻量 host-side top-down TCSR 和 `faceOnSurf`；普通 CPU 路径、调试输出和 block 可视化仍可构建完整 host-side `MeshBlock` 字段。
 
@@ -171,7 +175,8 @@ python test\run_viewer.py cow.mesh --extract-only
 
 - `Import`：弹出 Windows 文件选择窗口，读取 `.mesh` 并覆盖为当前网格。
 - `Export`：弹出 Windows 保存窗口，把当前网格写出为 `.mesh`；未输入扩展名时自动补 `.mesh`。
-- `Subdiv`：在后台 worker 中对当前网格执行一次 `Mesh::catmullClarkSubdivideGpu()`，UI 线程保持响应。小网格走单块快速路径，大网格按当前策略自动分块；CUDA 未启用时 GPU API 自动回退到 CPU。细分过程中状态栏显示 `Subdividing...`，并暂时禁用会修改文档或剖切缓存的操作；细分成功后结果覆盖为当前网格，保留当前观察角度并在 UI 线程重建渲染缓存。
+- `Subdiv`：在后台 worker 中对当前网格执行一次 `Mesh::catmullClarkSubdivideGpuWithBoundary()`，UI 线程保持响应。GUI 默认使用 `Cluster blocks = 32` 的显式分块数；CUDA 未启用时 GPU API 自动回退到 CPU。细分过程中状态栏显示 `Subdividing...`，并暂时禁用会修改文档或剖切缓存的操作；细分成功后结果覆盖为当前网格，保留当前观察角度并在 UI 线程重建渲染缓存。
+- `Cluster blocks`：GUI 中的细分块数输入框，默认 `32`。导入网格和点击 `CC_Subdiv` 前都会把该值写入当前 `Mesh` 的 `ClusteringParams`；设为 `1` 可测试单块 direct baseline，设为更大值可测试多块流水线。
 - `Undo`：执行一次单步回退，恢复最近一次 Import 或 Subdiv 前的 `MeshDocument` 状态；回退后会重建查看器渲染缓存。该机制后续可复用于 Laplacian/Taubin 平滑、质量修复等编辑操作。
 - 外表面着色渲染。
 - 边界线框叠加显示。
@@ -335,6 +340,7 @@ output/<input_stem>_levels_<N>/
 ```text
 Timing
   read mesh: 51185.1 ms
+  build global ids: 4777.0 ms
   compute cell centroids: 812.4 ms
   AABB clustering:        96.7 ms
   build block structures: 17346.2 ms
@@ -345,6 +351,7 @@ Timing
 含义和包含关系：
 
 - `read mesh`：C++ 测试程序中 minimal `.mesh` reader 读取输入文件的时间。
+- `build global ids`：从全局 `verts + hexes` 构建 edge/face/cell 全局 id 的预处理时间；它在进入细分计时前打印，不计入 `subdivide mesh`，用于正确性和基线对照。
 - `subdivide mesh`：C++ 中从进入 `Mesh::catmullClarkSubdivideCpu/Gpu()` 到返回结果 `Mesh` 的时间。
 - `compute cell centroids`：仅当单次细分实际处理多个 block 时打印；表示 AABB 分块前逐 cell 计算 centroid 的单线程时间。
 - `AABB clustering`：仅当单次细分实际处理多个 block 时打印；表示基于 centroid 生成 AABB partition / cluster label 的单线程时间。
@@ -355,7 +362,7 @@ Timing
 因此这些字段不能直接相加。通常：
 
 ```text
-user compute wall ~= read mesh + subdivide mesh + small overhead
+user compute wall ~= read mesh + build global ids + subdivide mesh + small overhead
 subdivide mesh    包含 compute cell centroids / AABB clustering / build block structures
 ```
 
@@ -566,11 +573,12 @@ std::vector<MeshBlock::Hex> hexes;
 - 只支持六面体体单元。
 - `.mesh` reader 只解析 `Vertices`、`Hexahedra`、`End` 和基础头字段。
 - 输出仍为文本 `.mesh`，超大细分结果写盘会很慢；性能测试默认不写输出网格。
-- 多块路径中 global edge/face/cell id 生成仍是后续优化重点；block 构建已经改为 CSR vertex-cell 邻接、stamp 去重、dense local remap 和 per-cluster 并行 `MeshBlock`/TCSR/TCSC 构建。
+- 多块路径中 global edge/face/cell id 生成已作为预处理单独计时；block 构建已经改为 CSR vertex-cell 邻接、stamp 去重、dense local remap 和 per-cluster 并行 `MeshBlock`/TCSR/TCSC 构建。后续仍可继续优化该预处理和局部/全局 remap 的内存访问。
 
 ## 后续优化方向
 
-- 下一步继续补齐 hex 质量分析指标：按当前 Scaled Jacobian 的模块和 Viewer 接入方式，实现 `Aspect Ratio` 和 `Skewness`，并复用质量下拉框、缓存、色带和剖切着色路径。
+- 下一步暂定继续提升细分计算速度、减少总 wall time。重点关注 global ids 预处理、单块 direct baseline、AABB 分块数量选择、block TCSR/TCSC 构建、局部/全局 remap、GPU point compute、GPU download/merge，以及 CPU/GPU streaming overlap。
+- 后续再补齐 hex 质量分析指标：按当前 Scaled Jacobian 的模块和 Viewer 接入方式，实现 `Aspect Ratio` 和 `Skewness`，并复用质量下拉框、缓存、色带和剖切着色路径。
 - 之后评估加入 Laplacian/Taubin 平滑或体积感知平滑，用于细分后边界/体网格平滑。
 - 研究特征保持细分，支持 sharp edge / crease / boundary feature 标记，避免细分和平滑抹掉关键几何特征。
 - 改进块感知细分调度，根据 CPU 内存、GPU 显存、block 大小和 pipeline depth 自动调度，降低峰值内存并提升吞吐。
