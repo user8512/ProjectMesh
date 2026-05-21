@@ -11,7 +11,7 @@
 namespace meshblock::quality {
 namespace {
 
-constexpr double kDegenerateEdgeEpsilon = 1.0e-14;
+constexpr float kDegenerateEdgeEpsilon = 1.0e-7f;
 
 void checkCuda(cudaError_t error, const char* context) {
     if (error != cudaSuccess) {
@@ -20,9 +20,9 @@ void checkCuda(cudaError_t error, const char* context) {
 }
 
 struct DeviceVec3 {
-    double x;
-    double y;
-    double z;
+    float x;
+    float y;
+    float z;
 };
 
 __device__ DeviceVec3 sub(DeviceVec3 a, DeviceVec3 b) {
@@ -37,22 +37,22 @@ __device__ DeviceVec3 cross(DeviceVec3 a, DeviceVec3 b) {
     };
 }
 
-__device__ double dot(DeviceVec3 a, DeviceVec3 b) {
+__device__ float dot(DeviceVec3 a, DeviceVec3 b) {
     return a.x * b.x + a.y * b.y + a.z * b.z;
 }
 
-__device__ double norm(DeviceVec3 v) {
-    return sqrt(dot(v, v));
+__device__ float norm(DeviceVec3 v) {
+    return sqrtf(dot(v, v));
 }
 
-__device__ float clampUnit(double value) {
-    if (value < -1.0) {
+__device__ float clampUnit(float value) {
+    if (value < -1.0f) {
         return -1.0f;
     }
-    if (value > 1.0) {
+    if (value > 1.0f) {
         return 1.0f;
     }
-    return static_cast<float>(value);
+    return value;
 }
 
 __device__ float scaledJacobianAtCorner(const DeviceVec3* p,
@@ -63,7 +63,7 @@ __device__ float scaledJacobianAtCorner(const DeviceVec3* p,
     const DeviceVec3 e0 = sub(p[neighbors[base + 0u]], p[corner]);
     const DeviceVec3 e1 = sub(p[neighbors[base + 1u]], p[corner]);
     const DeviceVec3 e2 = sub(p[neighbors[base + 2u]], p[corner]);
-    const double denom = norm(e0) * norm(e1) * norm(e2);
+    const float denom = norm(e0) * norm(e1) * norm(e2);
     if (denom <= kDegenerateEdgeEpsilon) {
         degenerate = true;
         return 0.0f;

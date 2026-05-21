@@ -113,6 +113,7 @@ MeshBlockSubdivisionResult catmullClarkSubdivideCpuRaw(const MeshBlock& block,
     const uint32_t cellCount = static_cast<uint32_t>(block.cellVerts.size());
 
     const auto pointBegin = std::chrono::steady_clock::now();
+    localTiming.pointComputeBeginTime = pointBegin;
 
     std::vector<Vec3> edgeCenters(edgeCount, Vec3::Zero());
     for (uint32_t e = 0; e < edgeCount; ++e) {
@@ -259,6 +260,7 @@ MeshBlockSubdivisionResult catmullClarkSubdivideCpuRaw(const MeshBlock& block,
     newVerts.insert(newVerts.end(), facePoints.begin(), facePoints.end());
     newVerts.insert(newVerts.end(), cellPoints.begin(), cellPoints.end());
     const auto pointEnd = std::chrono::steady_clock::now();
+    localTiming.pointComputeEndTime = pointEnd;
     localTiming.pointComputeMs = elapsedMs(pointBegin, pointEnd);
 
     const auto topologyBegin = std::chrono::steady_clock::now();

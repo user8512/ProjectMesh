@@ -112,7 +112,7 @@ void saveMeshFileRaw(const std::string& meshFileName,
     out << "MeshVersionFormatted 1\n";
     out << "Dimension 3\n";
     out << "Vertices " << verts.size() << "\n";
-    out << std::setprecision(17);
+    out << std::setprecision(9);
     for (const Vec3& p : verts) {
         out << p[0] << ' ' << p[1] << ' ' << p[2] << " 0\n";
     }
@@ -490,6 +490,22 @@ void appendSubdividedBoundaryFaces(const MeshBlock& parent,
 
 constexpr uint32_t GLOBAL_ID_PARALLEL_MIN_VERTS = 200000;
 
+void expandTimingRange(std::chrono::steady_clock::time_point begin,
+                       std::chrono::steady_clock::time_point end,
+                       std::chrono::steady_clock::time_point& rangeBegin,
+                       std::chrono::steady_clock::time_point& rangeEnd) {
+    if (begin == std::chrono::steady_clock::time_point{} ||
+        end == std::chrono::steady_clock::time_point{}) {
+        return;
+    }
+    if (rangeBegin == std::chrono::steady_clock::time_point{} || begin < rangeBegin) {
+        rangeBegin = begin;
+    }
+    if (rangeEnd == std::chrono::steady_clock::time_point{} || end > rangeEnd) {
+        rangeEnd = end;
+    }
+}
+
 uint32_t parallelGlobalIdsThreadCount() {
     const uint32_t hardwareThreads = std::max(1u, std::thread::hardware_concurrency());
     return std::min<uint32_t>(4, hardwareThreads);
@@ -808,11 +824,18 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
         localTiming.pipelineDepth = static_cast<uint32_t>(tasks.size());
 
         double localGlobalRemapWallMs = 0.0;
+        std::chrono::steady_clock::time_point pointWallBegin{};
+        std::chrono::steady_clock::time_point pointWallEnd{};
         for (std::future<ProcessedSubdivisionBlock>& task : tasks) {
             ProcessedSubdivisionBlock processed = task.get();
             localGlobalRemapWallMs = std::max(
                 localGlobalRemapWallMs,
                 processed.timing.localGlobalRemapMs);
+            expandTimingRange(
+                processed.timing.pointComputeBeginTime,
+                processed.timing.pointComputeEndTime,
+                pointWallBegin,
+                pointWallEnd);
             localTiming.blocks.add(processed.timing);
             ++localTiming.processedBlocks;
 
@@ -833,6 +856,10 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
             localTiming.mergeDedupMs += elapsedMs(mergeBegin, mergeEnd);
         }
         localTiming.blocks.localGlobalRemapMs = localGlobalRemapWallMs;
+        if (pointWallBegin != std::chrono::steady_clock::time_point{} &&
+            pointWallEnd != std::chrono::steady_clock::time_point{}) {
+            localTiming.blocks.pointComputeMs = elapsedMs(pointWallBegin, pointWallEnd);
+        }
         localTiming.blocks.totalMs = elapsedMs(blockPipelineBegin, std::chrono::steady_clock::now());
 
         Mesh result;
@@ -921,6 +948,8 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
     }
 
     double localGlobalRemapWallMs = 0.0;
+    std::chrono::steady_clock::time_point pointWallBegin{};
+    std::chrono::steady_clock::time_point pointWallEnd{};
     while (!pendingBlocks.empty()) {
         ProcessedSubdivisionBlock processed = pendingBlocks.front().get();
         pendingBlocks.pop_front();
@@ -929,6 +958,11 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
         localGlobalRemapWallMs = std::max(
             localGlobalRemapWallMs,
             processed.timing.localGlobalRemapMs);
+        expandTimingRange(
+            processed.timing.pointComputeBeginTime,
+            processed.timing.pointComputeEndTime,
+            pointWallBegin,
+            pointWallEnd);
         localTiming.blocks.add(processed.timing);
         ++localTiming.processedBlocks;
 
@@ -949,6 +983,10 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
         localTiming.mergeDedupMs += elapsedMs(mergeBegin, mergeEnd);
     }
     localTiming.blocks.localGlobalRemapMs = localGlobalRemapWallMs;
+    if (pointWallBegin != std::chrono::steady_clock::time_point{} &&
+        pointWallEnd != std::chrono::steady_clock::time_point{}) {
+        localTiming.blocks.pointComputeMs = elapsedMs(pointWallBegin, pointWallEnd);
+    }
     localTiming.blocks.totalMs = elapsedMs(blockProcessBegin, std::chrono::steady_clock::now());
 
     Mesh result;

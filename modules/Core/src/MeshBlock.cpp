@@ -397,7 +397,7 @@ void MeshBlock::saveMeshFile(const std::string& meshFileName) const {
     out << "MeshVersionFormatted 1\n";
     out << "Dimension 3\n";
     out << "Vertices " << vertsPos.size() << "\n";
-    out << std::setprecision(17);
+    out << std::setprecision(9);
     for (const Vec3& p : vertsPos) {
         out << p[0] << ' ' << p[1] << ' ' << p[2] << " 0\n";
     }

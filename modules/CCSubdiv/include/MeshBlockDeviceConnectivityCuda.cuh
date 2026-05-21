@@ -9,9 +9,9 @@
 namespace meshblock {
 
 struct CudaVec3 {
-    double x;
-    double y;
-    double z;
+    float x;
+    float y;
+    float z;
 };
 
 struct CudaHex {

@@ -12,8 +12,8 @@ namespace meshblock {
 
 struct MeshBlockDeviceConnectivity;
 
-// 项目统一使用 Eigen::Vector3d 表示三维点坐标。
-using Vec3 = Eigen::Vector3d;
+// 项目统一使用 3 * float 表示三维点坐标，降低大规模细分的主机/GPU内存占用。
+using Vec3 = Eigen::Vector3f;
 
 // MeshBlockStats 是运行时统计信息，主要用于测试、日志和结果检查。
 struct MeshBlockStats {

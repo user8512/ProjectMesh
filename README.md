@@ -385,7 +385,7 @@ subdivide detail
 - `build global index`：从当前全局 `verts + hexes` 预构建全局 edge/face/cell slot 的时间。对于已有完整拓扑 id 的输入网格，这一步可视为外部预处理；单块 fast path 会跳过。
 - `build compute blocks`：进入细分后构建 ready-to-compute `MeshBlock` 的 wall time。多块时包含 clustering、ribbon、局部 block 组装和 TCSR/TCSC 构建；单块时是单个 `MeshBlock` 构建。
 - `block total`：从开始流式提交 block 到全部 block 结果就绪的 wall time，不再是各 block 累计时间；多块 GPU 路径中它会与 `build compute blocks` 重叠。
-- `block point compute`：计算 vertex/edge/face/cell points 的时间。
+- `block point compute`：所有 block 的 vertex/edge/face/cell point 计算阶段的 wall 口径时间，按最早 point 阶段开始到最晚 point 阶段结束统计，不再做各 block 累加。
 - `block child topology`：生成 child hex 拓扑的时间。
 - `block GPU download`：下载细分结果的时间。
 - `block build TCSR/TCSC`：所有 `MeshBlock` 构建到 TCSR/TCSC ready 的 wall time；GPU streaming 路径中，每个 block ready 后会立即提交给 GPU，细分直接消费 device-resident TCSR/TCSC。

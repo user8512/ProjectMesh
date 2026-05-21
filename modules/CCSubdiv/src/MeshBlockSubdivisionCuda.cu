@@ -105,7 +105,7 @@ __device__ CudaVec3 add(CudaVec3 a, CudaVec3 b) {
     return CudaVec3{a.x + b.x, a.y + b.y, a.z + b.z};
 }
 
-__device__ CudaVec3 scale(CudaVec3 a, double s) {
+__device__ CudaVec3 scale(CudaVec3 a, float s) {
     return CudaVec3{a.x * s, a.y * s, a.z * s};
 }
 
@@ -153,13 +153,13 @@ __device__ CudaVec3 averageCellsForFace(
     const uint32_t* faceCellsOffset,
     const int32_t* faceCells,
     const CudaVec3* cellPoints) {
-    CudaVec3 sum{0.0, 0.0, 0.0};
+    CudaVec3 sum{0.0f, 0.0f, 0.0f};
     uint32_t count = 0;
     for (uint32_t p = faceCellsOffset[f]; p < faceCellsOffset[f + 1]; ++p) {
         sum = add(sum, cellPoints[decodeIndex(faceCells[p])]);
         ++count;
     }
-    return count == 0 ? sum : scale(sum, 1.0 / static_cast<double>(count));
+    return count == 0 ? sum : scale(sum, 1.0f / static_cast<float>(count));
 }
 
 __global__ void computeEdgeCentersKernel(
@@ -170,7 +170,7 @@ __global__ void computeEdgeCentersKernel(
     const uint32_t e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= edgeCount) return;
 
-    edgeCenters[e] = scale(add(verts[edges[e].v[0]], verts[edges[e].v[1]]), 0.5);
+    edgeCenters[e] = scale(add(verts[edges[e].v[0]], verts[edges[e].v[1]]), 0.5f);
 }
 
 __global__ void computeFacePointsKernel(
@@ -188,20 +188,20 @@ __global__ void computeFacePointsKernel(
     const uint32_t f = blockIdx.x * blockDim.x + threadIdx.x;
     if (f >= faceCount) return;
 
-    CudaVec3 sum{0.0, 0.0, 0.0};
+    CudaVec3 sum{0.0f, 0.0f, 0.0f};
     for (uint32_t p = faceEdgesOffset[f]; p < faceEdgesOffset[f + 1]; ++p) {
         const int32_t encoded = faceEdges[p];
         const CudaEdge edge = edges[decodeIndex(encoded)];
         const uint32_t v = encoded >= 0 ? edge.v[0] : edge.v[1];
         sum = add(sum, verts[v]);
     }
-    const CudaVec3 center = scale(sum, 0.25);
+    const CudaVec3 center = scale(sum, 0.25f);
     faceCenters[f] = center;
 
     if (faceOnSurf[f] != 0 || faceCellsOffset[f] == faceCellsOffset[f + 1]) {
         facePoints[f] = center;
     } else {
-        facePoints[f] = scale(add(center, averageCellsForFace(f, faceCellsOffset, faceCells, cellPoints)), 0.5);
+        facePoints[f] = scale(add(center, averageCellsForFace(f, faceCellsOffset, faceCells, cellPoints)), 0.5f);
     }
 }
 
@@ -239,9 +239,9 @@ __global__ void computeEdgePointsKernel(
     const uint32_t e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= edgeCount) return;
 
-    CudaVec3 faceSum{0.0, 0.0, 0.0};
-    CudaVec3 boundaryFaceSum{0.0, 0.0, 0.0};
-    CudaVec3 cellSum{0.0, 0.0, 0.0};
+    CudaVec3 faceSum{0.0f, 0.0f, 0.0f};
+    CudaVec3 boundaryFaceSum{0.0f, 0.0f, 0.0f};
+    CudaVec3 cellSum{0.0f, 0.0f, 0.0f};
     uint32_t faceCount = 0;
     uint32_t boundaryFaceCount = 0;
     uint32_t cellCount = 0;
@@ -264,21 +264,21 @@ __global__ void computeEdgePointsKernel(
     }
 
     if (edgeOnSurf[e] != 0 && boundaryFaceCount > 0) {
-        edgePoints[e] = scale(add(edgeCenters[e], scale(boundaryFaceSum, 1.0 / boundaryFaceCount)), 0.5);
+        edgePoints[e] = scale(add(edgeCenters[e], scale(boundaryFaceSum, 1.0f / boundaryFaceCount)), 0.5f);
         return;
     }
 
     CudaVec3 sum = edgeCenters[e];
-    double weight = 1.0;
+    float weight = 1.0f;
     if (faceCount > 0) {
-        sum = add(sum, scale(faceSum, 1.0 / faceCount));
-        weight += 1.0;
+        sum = add(sum, scale(faceSum, 1.0f / faceCount));
+        weight += 1.0f;
     }
     if (cellCount > 0) {
-        sum = add(sum, scale(cellSum, 1.0 / cellCount));
-        weight += 1.0;
+        sum = add(sum, scale(cellSum, 1.0f / cellCount));
+        weight += 1.0f;
     }
-    edgePoints[e] = scale(sum, 1.0 / weight);
+    edgePoints[e] = scale(sum, 1.0f / weight);
 }
 
 __device__ bool faceSeenForVertex(
@@ -348,11 +348,11 @@ __global__ void computeVertexPointsKernel(
     const uint32_t v = blockIdx.x * blockDim.x + threadIdx.x;
     if (v >= vertexCount) return;
 
-    CudaVec3 edgePointSum{0.0, 0.0, 0.0};
-    CudaVec3 boundaryEdgeCenterSum{0.0, 0.0, 0.0};
-    CudaVec3 faceSum{0.0, 0.0, 0.0};
-    CudaVec3 boundaryFaceSum{0.0, 0.0, 0.0};
-    CudaVec3 cellSum{0.0, 0.0, 0.0};
+    CudaVec3 edgePointSum{0.0f, 0.0f, 0.0f};
+    CudaVec3 boundaryEdgeCenterSum{0.0f, 0.0f, 0.0f};
+    CudaVec3 faceSum{0.0f, 0.0f, 0.0f};
+    CudaVec3 boundaryFaceSum{0.0f, 0.0f, 0.0f};
+    CudaVec3 cellSum{0.0f, 0.0f, 0.0f};
     uint32_t edgeCount = 0;
     uint32_t boundaryEdgeCount = 0;
     uint32_t faceCount = 0;
@@ -392,30 +392,30 @@ __global__ void computeVertexPointsKernel(
     }
 
     if (vertOnSurf[v] != 0 && boundaryFaceCount > 0 && boundaryEdgeCount > 0) {
-        const double n = static_cast<double>(boundaryFaceCount);
-        const CudaVec3 faceAverage = scale(boundaryFaceSum, 1.0 / boundaryFaceCount);
-        const CudaVec3 edgeAverage = scale(boundaryEdgeCenterSum, 1.0 / boundaryEdgeCount);
+        const float n = static_cast<float>(boundaryFaceCount);
+        const CudaVec3 faceAverage = scale(boundaryFaceSum, 1.0f / boundaryFaceCount);
+        const CudaVec3 edgeAverage = scale(boundaryEdgeCenterSum, 1.0f / boundaryEdgeCount);
         vertexPoints[v] = scale(
-            add(add(faceAverage, scale(edgeAverage, 2.0)), scale(verts[v], n - 3.0)),
-            1.0 / n);
+            add(add(faceAverage, scale(edgeAverage, 2.0f)), scale(verts[v], n - 3.0f)),
+            1.0f / n);
         return;
     }
 
     CudaVec3 sum = verts[v];
-    double weight = 1.0;
+    float weight = 1.0f;
     if (edgeCount > 0) {
-        sum = add(sum, scale(edgePointSum, 1.0 / edgeCount));
-        weight += 1.0;
+        sum = add(sum, scale(edgePointSum, 1.0f / edgeCount));
+        weight += 1.0f;
     }
     if (faceCount > 0) {
-        sum = add(sum, scale(faceSum, 1.0 / faceCount));
-        weight += 1.0;
+        sum = add(sum, scale(faceSum, 1.0f / faceCount));
+        weight += 1.0f;
     }
     if (cellCount > 0) {
-        sum = add(sum, scale(cellSum, 1.0 / cellCount));
-        weight += 1.0;
+        sum = add(sum, scale(cellSum, 1.0f / cellCount));
+        weight += 1.0f;
     }
-    vertexPoints[v] = scale(sum, 1.0 / weight);
+    vertexPoints[v] = scale(sum, 1.0f / weight);
 }
 
 __global__ void assembleVerticesKernel(
@@ -616,6 +616,7 @@ MeshBlockSubdivisionResult catmullClarkSubdivideCudaRawDeviceResident(
 
         constexpr uint32_t threads = 256;
         const auto pointBegin = std::chrono::steady_clock::now();
+        localTiming.pointComputeBeginTime = pointBegin;
 
         computeEdgeCentersKernel<<<blocksFor(edgeCount), threads>>>(
             deviceVerts, deviceEdges, deviceEdgeCenters, edgeCount);
@@ -681,6 +682,7 @@ MeshBlockSubdivisionResult catmullClarkSubdivideCudaRawDeviceResident(
         checkCuda(cudaGetLastError(), "assembleVerticesKernel launch");
         checkCuda(cudaStreamSynchronize(0), "CUDA subdivision point sync");
         const auto pointEnd = std::chrono::steady_clock::now();
+        localTiming.pointComputeEndTime = pointEnd;
         localTiming.pointComputeMs = elapsedMs(pointBegin, pointEnd);
 
         const auto topologyBegin = std::chrono::steady_clock::now();
@@ -871,6 +873,7 @@ MeshBlockSubdivisionResult catmullClarkSubdivideCudaRawImpl(
         };
 
         const auto pointBegin = std::chrono::steady_clock::now();
+        localTiming.pointComputeBeginTime = pointBegin;
 
         computeEdgeCentersKernel<<<blocksFor(edgeCount), threads>>>(
             deviceVerts, deviceEdges, deviceEdgeCenters, edgeCount);
@@ -936,6 +939,7 @@ MeshBlockSubdivisionResult catmullClarkSubdivideCudaRawImpl(
         checkCuda(cudaGetLastError(), "assembleVerticesKernel launch");
         checkCuda(cudaStreamSynchronize(0), "CUDA subdivision point sync");
         const auto pointEnd = std::chrono::steady_clock::now();
+        localTiming.pointComputeEndTime = pointEnd;
         localTiming.pointComputeMs = elapsedMs(pointBegin, pointEnd);
 
         const auto topologyBegin = std::chrono::steady_clock::now();

@@ -2,6 +2,8 @@
 
 #include "MeshBlock.h"
 
+#include <chrono>
+
 namespace meshblock {
 
 struct MeshBlockSubdivisionResult {
@@ -17,14 +19,14 @@ struct MeshBlockSubdivisionTiming {
     double gpuDownloadMs = 0.0;
     double buildTcsrTcscMs = 0.0;
     double localGlobalRemapMs = 0.0;
+    std::chrono::steady_clock::time_point pointComputeBeginTime{};
+    std::chrono::steady_clock::time_point pointComputeEndTime{};
 
     void add(const MeshBlockSubdivisionTiming& other) {
         totalMs += other.totalMs;
         pointComputeMs += other.pointComputeMs;
         childTopologyMs += other.childTopologyMs;
         gpuDownloadMs += other.gpuDownloadMs;
-        buildTcsrTcscMs += other.buildTcsrTcscMs;
-        localGlobalRemapMs += other.localGlobalRemapMs;
     }
 };
 

@@ -9,9 +9,9 @@ namespace meshblock {
 namespace {
 
 struct CudaVec3 {
-    double x;
-    double y;
-    double z;
+    float x;
+    float y;
+    float z;
 };
 
 struct CudaHex {
@@ -36,9 +36,9 @@ __global__ void computeHexCentroidsKernel(
     }
 
     const CudaHex cell = cells[cellId];
-    double x = 0.0;
-    double y = 0.0;
-    double z = 0.0;
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
     for (uint32_t i = 0; i < 8; ++i) {
         const CudaVec3 p = verts[cell.v[i]];
         x += p.x;
@@ -46,7 +46,7 @@ __global__ void computeHexCentroidsKernel(
         z += p.z;
     }
 
-    centroids[cellId] = CudaVec3{x / 8.0, y / 8.0, z / 8.0};
+    centroids[cellId] = CudaVec3{x / 8.0f, y / 8.0f, z / 8.0f};
 }
 
 } // namespace
