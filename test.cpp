@@ -316,7 +316,8 @@ int main(int argc, char** argv) {
 
         if (writeBlocks || runSubdivision) {
             meshblock::Mesh meshForCompute(std::move(verts), std::move(cells), params);
-            meshForCompute.precomputeGlobalIds();
+            const double globalIdsMs = meshForCompute.precomputeGlobalIds();
+            std::cout << "  build global ids: " << globalIdsMs << " ms\n";
 
             if (writeBlocks) {
                 const auto writeBlocksBegin = std::chrono::steady_clock::now();

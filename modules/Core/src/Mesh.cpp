@@ -424,6 +424,26 @@ MeshBlock makeMeshBlockForSubdivision(RawMeshBlock raw) {
     return block;
 }
 
+MeshBlock buildSingleMeshBlockDirect(const std::vector<Vec3>& verts,
+                                     const std::vector<MeshBlock::Hex>& cells,
+                                     bool useGpu) {
+    MeshBlock block;
+    std::vector<Vec3> blockVerts(verts.begin(), verts.end());
+    std::vector<MeshBlock::Hex> blockCells(cells.begin(), cells.end());
+    if (useGpu) {
+        block.buildFromHexesForGpuComputeDirect(
+            std::move(blockVerts),
+            std::move(blockCells));
+    } else {
+        block.buildFromHexes(std::move(blockVerts), std::move(blockCells));
+        block.globalVertIds.clear();
+        block.globalCellIds.clear();
+    }
+    block.blockId = 0;
+    block.coreCellCount = static_cast<uint32_t>(block.cellVerts.size());
+    return block;
+}
+
 struct ProcessedSubdivisionBlock {
     MeshBlockSubdivisionTiming timing;
     std::vector<uint32_t> vertexIds;
@@ -609,8 +629,7 @@ ProcessedSubdivisionBlock processSubdivisionBlock(MeshBlock parent,
     const auto remapIdsEnd = std::chrono::steady_clock::now();
 
     MeshBlockSubdivisionResult subdivided = useGpu
-        ? meshblock::catmullClarkSubdivideGpuRawWithGlobalCells(
-              parent, localToGlobal, &processed.timing)
+        ? meshblock::catmullClarkSubdivideGpuRaw(parent, &processed.timing)
         : meshblock::catmullClarkSubdivideCpuRaw(parent, &processed.timing);
 
     const uint32_t coreChildCells = static_cast<uint32_t>(
@@ -621,10 +640,24 @@ ProcessedSubdivisionBlock processSubdivisionBlock(MeshBlock parent,
     processed.vertexPositions.reserve(subdivided.verts.size());
 
     if (useGpu) {
-        processed.vertexIds = std::move(localToGlobal);
-        processed.vertexPositions = std::move(subdivided.verts);
+        std::vector<uint8_t> emitted(subdivided.verts.size(), 0);
         for (uint32_t childCell = 0; childCell < coreChildCells; ++childCell) {
-            processed.cells[childCell] = subdivided.cells[childCell];
+            MeshBlock::Hex globalHex{};
+            const MeshBlock::Hex& localHex = subdivided.cells[childCell];
+            for (uint32_t i = 0; i < 8; ++i) {
+                const uint32_t localVertex = localHex[i];
+                if (localVertex >= localToGlobal.size()) {
+                    throw std::runtime_error("Subdivided local vertex id out of range");
+                }
+                const uint32_t globalVertex = localToGlobal[localVertex];
+                if (!emitted[localVertex]) {
+                    emitted[localVertex] = 1;
+                    processed.vertexIds.push_back(globalVertex);
+                    processed.vertexPositions.push_back(subdivided.verts[localVertex]);
+                }
+                globalHex[i] = globalVertex;
+            }
+            processed.cells[childCell] = globalHex;
             processed.cellIds[childCell] = subdividedGlobalCellId(parent, childCell / 8, childCell % 8);
         }
     } else {
@@ -753,13 +786,19 @@ void Mesh::loadMeshFile(const std::string& meshFileName, const ClusteringParams&
 
 }
 
-void Mesh::precomputeGlobalIds() {
+void Mesh::setClusteringParams(const ClusteringParams& params) {
+    clusteringParams = params;
+}
+
+double Mesh::precomputeGlobalIds() {
+    const auto begin = std::chrono::steady_clock::now();
     if (verts.empty() || hexes.empty()) {
         globalSubdivisionIndex.reset();
-        return;
+        return elapsedMs(begin, std::chrono::steady_clock::now());
     }
     globalSubdivisionIndex = std::make_shared<GlobalSubdivisionIndex>(
         buildGlobalSubdivisionIndex(verts, hexes));
+    return elapsedMs(begin, std::chrono::steady_clock::now());
 }
 
 void Mesh::saveMeshFile(const std::string& meshFileName) const {
@@ -896,7 +935,13 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
     }
 
     std::vector<MeshBlock> inputBlocks;
-    if (precomputedBlocks != nullptr) {
+    if (precomputedBlocks == nullptr && activeClusterCount == 1) {
+        const auto buildBlocksBegin = std::chrono::steady_clock::now();
+        inputBlocks.push_back(buildSingleMeshBlockDirect(verts, hexes, useGpu));
+        const auto buildBlocksEnd = std::chrono::steady_clock::now();
+        localTiming.buildBlocksMs = elapsedMs(buildBlocksBegin, buildBlocksEnd);
+        localTiming.blocks.buildTcsrTcscMs = localTiming.buildBlocksMs;
+    } else if (precomputedBlocks != nullptr) {
         const auto buildBlocksBegin = std::chrono::steady_clock::now();
         inputBlocks.reserve(precomputedBlocks->size());
         for (RawMeshBlock& raw : *precomputedBlocks) {

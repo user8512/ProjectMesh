@@ -836,6 +836,13 @@ int main(int argc, char** argv) {
     const bool extractOnly = hasArgument("--extract-only");
     const bool clipComputeSmoke = hasArgument("--clip-compute-smoke");
     const bool subdivExtractSmoke = hasArgument("--subdiv-extract-smoke");
+    int guiClusterBlocks = 32;
+    auto viewerClusteringParams = [&]() {
+        meshblock::ClusteringParams params;
+        params.clusterCount = static_cast<uint32_t>(std::max(guiClusterBlocks, 1));
+        params.singleBlockFastPathMaxCells = 0;
+        return params;
+    };
 
     try {
         const std::filesystem::path startupDirectory = std::filesystem::current_path();
@@ -846,7 +853,9 @@ int main(int argc, char** argv) {
         meshblock::workbench::MeshDocument document =
             currentMeshPath.empty()
                 ? meshblock::workbench::MeshDocument()
-                : meshblock::workbench::MeshDocument(meshblock::Mesh(currentMeshPath), currentMeshPath);
+                : meshblock::workbench::MeshDocument(
+                    meshblock::Mesh(currentMeshPath, viewerClusteringParams()),
+                    currentMeshPath);
         RenderSource renderSource = currentMeshPath.empty()
             ? RenderSource{}
             : buildRenderSource(
@@ -1114,6 +1123,14 @@ int main(int argc, char** argv) {
                 ImGui::Text("Hex cells: %zu", document.mesh().cells().size());
                 ImGui::Text("Visible cells: %u", render.visibleCells);
                 ImGui::Text("Visible faces: %u", render.boundaryFaces);
+                int editedClusterBlocks = guiClusterBlocks;
+                ImGui::SetNextItemWidth(120.0f);
+                if (ImGui::InputInt("Cluster blocks", &editedClusterBlocks)) {
+                    guiClusterBlocks = std::max(1, editedClusterBlocks);
+                    if (hasMesh) {
+                        document.mesh().setClusteringParams(viewerClusteringParams());
+                    }
+                }
                 ImGui::Separator();
                 if (operationBusy) {
                     ImGui::BeginDisabled();
@@ -1122,7 +1139,7 @@ int main(int argc, char** argv) {
                     const std::string path = chooseImportMeshFile();
                     if (!path.empty()) {
                         try {
-                            meshblock::Mesh imported(path);
+                            meshblock::Mesh imported(path, viewerClusteringParams());
                             RenderSource newSource = buildRenderSource(
                                 imported.positions(),
                                 imported.cells(),
@@ -1262,6 +1279,7 @@ int main(int argc, char** argv) {
                             visibleCells,
                             gpuClipper,
                             gpuClipperAvailable);
+                        document.mesh().setClusteringParams(viewerClusteringParams());
                         const meshblock::Mesh* sourceMesh = &document.mesh();
                         subdivisionJob = std::async(
                             std::launch::async,

@@ -58,6 +58,11 @@ public:
     void buildFromHexesForGpuCompute(std::vector<Vec3> verts,
                                       std::vector<Hex> hexes,
                                       std::vector<Vec3> centroids);
+    void buildFromHexesForGpuComputeDirect(std::vector<Vec3> verts,
+                                           std::vector<Hex> hexes);
+    void buildFromHexesForGpuComputeDirect(std::vector<Vec3> verts,
+                                           std::vector<Hex> hexes,
+                                           std::vector<Vec3> centroids);
     MeshBlock catmullClarkSubdivideCpu() const;
     MeshBlock catmullClarkSubdivideGpu() const;
     void clear();

@@ -489,6 +489,33 @@ void MeshBlock::buildFromHexesForGpuCompute(std::vector<Vec3> verts,
 #endif
 }
 
+void MeshBlock::buildFromHexesForGpuComputeDirect(std::vector<Vec3> verts,
+                                                  std::vector<Hex> hexes) {
+    std::vector<Vec3> centroids = computeLocalHexCentroids(verts, hexes);
+    buildFromHexesForGpuComputeDirect(std::move(verts), std::move(hexes), std::move(centroids));
+}
+
+void MeshBlock::buildFromHexesForGpuComputeDirect(std::vector<Vec3> verts,
+                                                  std::vector<Hex> hexes,
+                                                  std::vector<Vec3> centroids) {
+#ifdef PROJECTMESH_ENABLE_CUDA
+    clear();
+    vertsPos = std::move(verts);
+    cellVerts = std::move(hexes);
+    if (centroids.size() != cellVerts.size()) {
+        throw std::runtime_error("Cell centroid count must match cell count");
+    }
+    cellCentroids = std::move(centroids);
+    coreCellCount = static_cast<uint32_t>(cellVerts.size());
+
+    buildConnectivityCuda(*this, false);
+#else
+    buildFromHexes(std::move(verts), std::move(hexes), std::move(centroids));
+    globalVertIds.clear();
+    globalCellIds.clear();
+#endif
+}
+
 void MeshBlock::buildConnectivityCpuHash() {
     std::unordered_map<FaceKey, FaceRecord, FaceKeyHash> faceMap;
     std::unordered_map<EdgeKey, uint32_t, EdgeKeyHash> edgeMap;

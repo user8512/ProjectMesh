@@ -41,7 +41,8 @@ public:
          const ClusteringParams& params = {});
 
     void loadMeshFile(const std::string& meshFileName, const ClusteringParams& params = {});
-    void precomputeGlobalIds();
+    void setClusteringParams(const ClusteringParams& params);
+    double precomputeGlobalIds();
     void saveMeshFile(const std::string& meshFileName) const;
     void saveBlocks(const std::string& outputDirectory,
                     const std::string& prefix = "block") const;
