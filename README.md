@@ -37,7 +37,9 @@ ProjectMesh 是一个面向六面体体网格的 C++/CUDA 原型项目。当前�
 3. 用 CSR 形式构建 `vertex -> incident cells` 邻接，减少大量小 vector 分配。
 4. 每个 cluster 用 stamp 数组收集 core vertices 和 ribbon cells，避免 `sort + unique`。
 5. 用 dense local remap 数组把全局顶点 id 映射为局部顶点 id，避免逐块哈希表。
-6. per-cluster raw block 组装并行执行；线程数会受 block 数、硬件线程数和 scratch 内存预算限制。
+6. per-cluster block 组装并行执行；通用计算路径会在 worker 中把局部 raw arrays 直接构建成带 TCSR/TCSC 的 `MeshBlock`，供 subdivision、未来 smoothing 等计算直接消费。线程数会受 block 数、硬件线程数和 scratch 内存预算限制。
+
+CUDA 构建下，`MeshBlock` connectivity 按 TCSR 论文思路分成两个阶段：先生成 top-down TCSR（`edgeVerts`、`faceEdges`、`cellFaces`），再通过 GPU 上的 count + prefix-sum + scatter 转置步骤构建 bottom-up TCSC（`vertEdges`、`edgeFaces`、`faceCells`）和 surface flags。构建完成后会保留一份 CUDA-only 的 device-resident connectivity cache；CC 细分优先直接消费这份 GPU 侧 TCSR/TCSC，避免 “GPU 构建 TCSC -> 拷回 CPU -> 细分时再上传 GPU” 的往返。用于多块合并的全局 id remap 仍保留轻量 host-side top-down TCSR 和 `faceOnSurf`；普通 CPU 路径、调试输出和 block 可视化仍可构建完整 host-side `MeshBlock` 字段。
 
 `PROJECTMESH_TRACE_CLUSTERING=1` 会打印 `centroids`、`partition`、`vertex cells`、`raw block threads`、`raw blocks` 等分阶段计时。可以用 `--cluster-only` 只构建 raw blocks，不写 blocks、不跑细分，用于比较不同 block 数和 target size。
 
@@ -342,7 +344,7 @@ Timing
 
 - `read mesh`：C++ 测试程序中 minimal `.mesh` reader 读取输入文件的时间。
 - `subdivide mesh`：C++ 中从进入 `Mesh::catmullClarkSubdivideCpu/Gpu()` 到返回结果 `Mesh` 的时间。
-- `clustering`：仅当单次细分实际处理多个 block 时打印；它是 `subdivide mesh` 的子阶段，来自 `MeshSubdivisionTiming::buildBlocksMs`，主要包括 `buildClusteredRawMeshBlocks()` 的 AABB 分块、CSR vertex-cell 邻接、ribbon/raw block 并行组装等。
+- `clustering`：仅当单次细分实际处理多个 block 时打印；它是 `subdivide mesh` 的子阶段，来自 `MeshSubdivisionTiming::buildBlocksMs`。当前 subdivision 消费 ready-to-compute `MeshBlock`，因此该字段主要包括 AABB 分块、CSR vertex-cell 邻接、局部 block 组装和每块 TCSR/TCSC 构建，按 wall time 统计。
 - `cluster only`：仅在 `--cluster-only` 模式下打印，表示从进入 `buildClusteredRawMeshBlocks()` 到得到全部 raw blocks 的 wall time；这个模式不会写 blocks 或执行细分。
 - `user compute wall`：Python 对整个 `meshblock_test.exe` 子进程掐表得到的 wall time，再减去可选写盘阶段。默认不写 source/subdivided mesh 时，它基本包含 `read mesh + subdivide mesh + 少量进程/输出/路径处理开销`。
 
@@ -363,15 +365,14 @@ subdivide mesh    包含 clustering
 subdivide detail
   processed blocks:        71
   pipeline depth:          4
+  build global index:      17346.2 ms
   build compute blocks:    20781.2 ms
   block total:             42494.6 ms
-  block host prepare:      4398.65 ms
-  block GPU upload:        3284.54 ms
   block point compute:     1063.99 ms
   block child topology:    321.974 ms
   block GPU download:      3323.93 ms
   block build TCSR/TCSC:   18515.8 ms
-  block global ids:        18489.9 ms
+  block local/global remap: 18489.9 ms
   merge/dedup:             4162.25 ms
   final raw assembly:      0.0001 ms
   total measured:          46423.5 ms
@@ -380,16 +381,15 @@ subdivide detail
 字段说明：
 
 - `processed blocks`：实际处理的非空 raw blocks 数。
-- `pipeline depth`：多块细分时并发/流水队列深度。GPU 默认最多 4 或 8，受 block 数和 `PROJECTMESH_SUBDIV_PIPELINE_DEPTH` 限制。
-- `build compute blocks`：进入细分后构建 `RawMeshBlock` 的时间。多块时包含 clustering、ribbon 和 raw block 组装；单块时是单个 raw block 构建。
-- `block total`：所有 block 内部处理时间的累计值。多块并发时它是各块累计时间，不等同于 wall time。
-- `block host prepare`：CUDA raw subdivision 中主机侧输入打包准备时间。
-- `block GPU upload`：上传 block 数据到 GPU 的时间。
+- `pipeline depth`：本次多块细分提交的非空 block 任务数。当前 GPU streaming 路径暂不限制队列深度；如果后续遇到显存压力，再加上限。
+- `build global index`：从当前全局 `verts + hexes` 预构建全局 edge/face/cell slot 的时间。对于已有完整拓扑 id 的输入网格，这一步可视为外部预处理；单块 fast path 会跳过。
+- `build compute blocks`：进入细分后构建 ready-to-compute `MeshBlock` 的 wall time。多块时包含 clustering、ribbon、局部 block 组装和 TCSR/TCSC 构建；单块时是单个 `MeshBlock` 构建。
+- `block total`：从开始流式提交 block 到全部 block 结果就绪的 wall time，不再是各 block 累计时间；多块 GPU 路径中它会与 `build compute blocks` 重叠。
 - `block point compute`：计算 vertex/edge/face/cell points 的时间。
 - `block child topology`：生成 child hex 拓扑的时间。
 - `block GPU download`：下载细分结果的时间。
-- `block build TCSR/TCSC`：每个 raw block 转成 `MeshBlock` 并构建局部 TCSR/TCSC 的累计时间。
-- `block global ids`：为局部细分结果生成全局 vertex/cell id 的累计时间；多块合并依赖它。
+- `block build TCSR/TCSC`：所有 `MeshBlock` 构建到 TCSR/TCSC ready 的 wall time；GPU streaming 路径中，每个 block ready 后会立即提交给 GPU，细分直接消费 device-resident TCSR/TCSC。
+- `block local/global remap`：并行 block 任务中局部细分 id 映射到全局 id 的 wall 口径时间；当前按最慢 block 的 remap 阶段统计，不再做各 block 累加。
 - `merge/dedup`：把各 block 的 core child cells 和顶点写入全局结果数组的 wall time 累计。
 - `final raw assembly`：构造最终 `Mesh` 容器的时间。
 - `total measured`：本级 `Mesh::catmullClarkSubdivide*()` 内部测得的总时间。
@@ -558,7 +558,7 @@ std::vector<MeshBlock::Hex> hexes;
 - 只支持六面体体单元。
 - `.mesh` reader 只解析 `Vertices`、`Hexahedra`、`End` 和基础头字段。
 - 输出仍为文本 `.mesh`，超大细分结果写盘会很慢；性能测试默认不写输出网格。
-- 多块路径中 global edge/face/cell id 生成和每块 TCSR/TCSC 构建仍是后续优化重点；raw block 构建已经改为 CSR vertex-cell 邻接、stamp 去重、dense local remap 和 per-cluster 并行组装。
+- 多块路径中 global edge/face/cell id 生成仍是后续优化重点；block 构建已经改为 CSR vertex-cell 邻接、stamp 去重、dense local remap 和 per-cluster 并行 `MeshBlock`/TCSR/TCSC 构建。
 
 ## 后续优化方向
 

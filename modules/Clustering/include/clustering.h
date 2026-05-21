@@ -3,7 +3,9 @@
 #include "MeshBlock.h"
 #include "configure.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace meshblock {
@@ -37,15 +39,38 @@ struct RawMeshBlock {
     std::vector<uint32_t> globalCellIds;
 };
 
+struct ClusteredMeshBlockBuildTiming {
+    double totalMs = 0.0;
+    double buildMeshBlocksMs = 0.0;
+};
+
+struct ClusteredMeshBlockBuildResult {
+    std::vector<MeshBlock> blocks;
+    ClusteredMeshBlockBuildTiming timing;
+};
+
 std::vector<RawMeshBlock> buildClusteredRawMeshBlocks(
     const std::vector<Vec3>& verts,
     const std::vector<MeshBlock::Hex>& cells,
     const ClusteringParams& params = {});
 
+uint32_t effectiveClusterCount(std::size_t cellCount, const ClusteringParams& params = {});
+
 std::vector<MeshBlock> buildClusteredMeshBlocks(
     const std::vector<Vec3>& verts,
     const std::vector<MeshBlock::Hex>& cells,
     const ClusteringParams& params = {});
+
+ClusteredMeshBlockBuildResult buildClusteredMeshBlocksWithTiming(
+    const std::vector<Vec3>& verts,
+    const std::vector<MeshBlock::Hex>& cells,
+    const ClusteringParams& params = {});
+
+ClusteredMeshBlockBuildTiming buildClusteredMeshBlocksStreaming(
+    const std::vector<Vec3>& verts,
+    const std::vector<MeshBlock::Hex>& cells,
+    const ClusteringParams& params,
+    const std::function<void(MeshBlock&&)>& onBlockReady);
 
 std::vector<uint32_t> aabbTreePartitionHexes(
     const std::vector<Vec3>& verts,

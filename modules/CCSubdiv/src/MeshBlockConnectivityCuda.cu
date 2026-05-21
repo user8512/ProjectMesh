@@ -1,4 +1,5 @@
 #include "MeshBlockConnectivityCuda.cuh"
+#include "MeshBlockDeviceConnectivityCuda.cuh"
 
 #include <cuda_runtime.h>
 
@@ -13,17 +14,13 @@
 #include <thrust/transform.h>
 
 #include <algorithm>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace meshblock {
 namespace {
-
-struct CudaEdge {
-    uint32_t v0;
-    uint32_t v1;
-};
 
 struct FaceOcc {
     uint32_t key[4];
@@ -310,10 +307,10 @@ __global__ void fillEdgesAndFaceEdgesKernel(
     faceEdges[ref.face * 4u + ref.localEdge] = encodeIndex(edgeId, ref.positive != 0);
 
     if (edgeFlags[i] != 0) {
-        edges[edgeId] = CudaEdge{
+        edges[edgeId] = CudaEdge{{
             static_cast<uint32_t>(ref.key >> 32),
             static_cast<uint32_t>(ref.key & 0xffffffffu)
-        };
+        }};
     }
 }
 
@@ -355,8 +352,8 @@ __global__ void countVertEdgesKernel(
     if (e >= edgeCount) {
         return;
     }
-    atomicAdd(&vertOffsets[edges[e].v0 + 1u], 1u);
-    atomicAdd(&vertOffsets[edges[e].v1 + 1u], 1u);
+    atomicAdd(&vertOffsets[edges[e].v[0] + 1u], 1u);
+    atomicAdd(&vertOffsets[edges[e].v[1] + 1u], 1u);
 }
 
 __global__ void scatterVertEdgesKernel(
@@ -368,9 +365,9 @@ __global__ void scatterVertEdgesKernel(
     if (e >= edgeCount) {
         return;
     }
-    const uint32_t p0 = atomicAdd(&cursor[edges[e].v0], 1u);
+    const uint32_t p0 = atomicAdd(&cursor[edges[e].v[0]], 1u);
     vertEdges[p0] = encodeIndex(e, true);
-    const uint32_t p1 = atomicAdd(&cursor[edges[e].v1], 1u);
+    const uint32_t p1 = atomicAdd(&cursor[edges[e].v[1]], 1u);
     vertEdges[p1] = encodeIndex(e, false);
 }
 
@@ -439,13 +436,167 @@ std::vector<bool> copyBoolFlags(const thrust::device_vector<uint8_t>& flags) {
     return out;
 }
 
+std::vector<CudaVec3> toCudaVec3(const std::vector<Vec3>& src) {
+    std::vector<CudaVec3> dst;
+    dst.reserve(src.size());
+    for (const Vec3& p : src) {
+        dst.push_back(CudaVec3{p[0], p[1], p[2]});
+    }
+    return dst;
+}
+
+std::vector<CudaHex> toCudaHex(const std::vector<MeshBlock::Hex>& src) {
+    std::vector<CudaHex> dst(src.size());
+    for (std::size_t c = 0; c < src.size(); ++c) {
+        for (uint32_t i = 0; i < 8; ++i) {
+            dst[c].v[i] = src[c][i];
+        }
+    }
+    return dst;
+}
+
+uint32_t blocksFor(uint32_t count);
+
+void buildTcscFromTcsrCuda(
+    MeshBlock& block,
+    const thrust::device_vector<CudaEdge>& edges,
+    const thrust::device_vector<int32_t>& faceEdges,
+    const thrust::device_vector<int32_t>& cellFaces,
+    uint32_t vertexCount,
+    uint32_t edgeCount,
+    uint32_t faceCount,
+    uint32_t cellCount,
+    bool keepHostConnectivity) {
+    thrust::device_vector<uint32_t> edgeFacesOffset(edgeCount + 1u, 0);
+    countTransposeFixedRowsKernel<<<blocksFor(faceCount * 4u), 256>>>(
+        thrust::raw_pointer_cast(faceEdges.data()),
+        faceCount,
+        4u,
+        thrust::raw_pointer_cast(edgeFacesOffset.data()));
+    checkCuda(cudaGetLastError(), "count edgeFaces transpose launch");
+    thrust::inclusive_scan(edgeFacesOffset.begin(), edgeFacesOffset.end(), edgeFacesOffset.begin());
+    thrust::device_vector<uint32_t> edgeFacesCursor = edgeFacesOffset;
+    thrust::device_vector<int32_t> edgeFaces(std::size_t(faceCount) * 4);
+    scatterTransposeFixedRowsKernel<<<blocksFor(faceCount * 4u), 256>>>(
+        thrust::raw_pointer_cast(faceEdges.data()),
+        faceCount,
+        4u,
+        thrust::raw_pointer_cast(edgeFacesCursor.data()),
+        thrust::raw_pointer_cast(edgeFaces.data()));
+    checkCuda(cudaGetLastError(), "scatter edgeFaces transpose launch");
+
+    thrust::device_vector<uint32_t> faceCellsOffset(faceCount + 1u, 0);
+    countTransposeFixedRowsKernel<<<blocksFor(cellCount * 6u), 256>>>(
+        thrust::raw_pointer_cast(cellFaces.data()),
+        cellCount,
+        6u,
+        thrust::raw_pointer_cast(faceCellsOffset.data()));
+    checkCuda(cudaGetLastError(), "count faceCells transpose launch");
+    thrust::inclusive_scan(faceCellsOffset.begin(), faceCellsOffset.end(), faceCellsOffset.begin());
+    thrust::device_vector<uint32_t> faceCellsCursor = faceCellsOffset;
+    thrust::device_vector<int32_t> faceCells(std::size_t(cellCount) * 6);
+    scatterTransposeFixedRowsKernel<<<blocksFor(cellCount * 6u), 256>>>(
+        thrust::raw_pointer_cast(cellFaces.data()),
+        cellCount,
+        6u,
+        thrust::raw_pointer_cast(faceCellsCursor.data()),
+        thrust::raw_pointer_cast(faceCells.data()));
+    checkCuda(cudaGetLastError(), "scatter faceCells transpose launch");
+
+    thrust::device_vector<uint32_t> vertEdgesOffset(vertexCount + 1u, 0);
+    countVertEdgesKernel<<<blocksFor(edgeCount), 256>>>(
+        thrust::raw_pointer_cast(edges.data()),
+        edgeCount,
+        thrust::raw_pointer_cast(vertEdgesOffset.data()));
+    checkCuda(cudaGetLastError(), "countVertEdgesKernel launch");
+    thrust::inclusive_scan(vertEdgesOffset.begin(), vertEdgesOffset.end(), vertEdgesOffset.begin());
+    thrust::device_vector<uint32_t> vertEdgesCursor = vertEdgesOffset;
+    thrust::device_vector<int32_t> vertEdges(std::size_t(edgeCount) * 2);
+    scatterVertEdgesKernel<<<blocksFor(edgeCount), 256>>>(
+        thrust::raw_pointer_cast(edges.data()),
+        edgeCount,
+        thrust::raw_pointer_cast(vertEdgesCursor.data()),
+        thrust::raw_pointer_cast(vertEdges.data()));
+    checkCuda(cudaGetLastError(), "scatterVertEdgesKernel launch");
+
+    thrust::device_vector<uint8_t> faceOnSurf(faceCount, 0);
+    thrust::device_vector<uint8_t> edgeOnSurf(edgeCount, 0);
+    thrust::device_vector<uint8_t> vertOnSurf(vertexCount, 0);
+    faceSurfKernel<<<blocksFor(faceCount), 256>>>(
+        thrust::raw_pointer_cast(faceCellsOffset.data()),
+        thrust::raw_pointer_cast(faceOnSurf.data()),
+        faceCount);
+    checkCuda(cudaGetLastError(), "faceSurfKernel launch");
+    edgeSurfKernel<<<blocksFor(edgeCount), 256>>>(
+        thrust::raw_pointer_cast(edgeFacesOffset.data()),
+        thrust::raw_pointer_cast(edgeFaces.data()),
+        thrust::raw_pointer_cast(faceOnSurf.data()),
+        thrust::raw_pointer_cast(edgeOnSurf.data()),
+        edgeCount);
+    checkCuda(cudaGetLastError(), "edgeSurfKernel launch");
+    vertSurfKernel<<<blocksFor(vertexCount), 256>>>(
+        thrust::raw_pointer_cast(vertEdgesOffset.data()),
+        thrust::raw_pointer_cast(vertEdges.data()),
+        thrust::raw_pointer_cast(edgeOnSurf.data()),
+        thrust::raw_pointer_cast(vertOnSurf.data()),
+        vertexCount);
+    checkCuda(cudaGetLastError(), "vertSurfKernel launch");
+    checkCuda(cudaStreamSynchronize(0), "buildTcscFromTcsrCuda sync");
+
+    auto cache = std::make_shared<MeshBlockDeviceConnectivity>();
+    cache->vertexCount = vertexCount;
+    cache->edgeCount = edgeCount;
+    cache->faceCount = faceCount;
+    cache->cellCount = cellCount;
+    cache->verts = toCudaVec3(block.vertsPos);
+    cache->cellCentroids = toCudaVec3(block.cellCentroids);
+    cache->cells = toCudaHex(block.cellVerts);
+    cache->edgeVerts = edges;
+    cache->faceEdges = faceEdges;
+    cache->cellFaces = cellFaces;
+    cache->vertEdges = vertEdges;
+    cache->edgeFaces = edgeFaces;
+    cache->faceCells = faceCells;
+    const std::vector<uint32_t> edgeVertsOffset = makeFixedOffsets(edgeCount, 2u);
+    const std::vector<uint32_t> faceEdgesOffset = makeFixedOffsets(faceCount, 4u);
+    const std::vector<uint32_t> cellFacesOffset = makeFixedOffsets(cellCount, 6u);
+    cache->edgeVertsOffset.assign(edgeVertsOffset.begin(), edgeVertsOffset.end());
+    cache->faceEdgesOffset.assign(faceEdgesOffset.begin(), faceEdgesOffset.end());
+    cache->cellFacesOffset.assign(cellFacesOffset.begin(), cellFacesOffset.end());
+    cache->vertEdgesOffset = vertEdgesOffset;
+    cache->edgeFacesOffset = edgeFacesOffset;
+    cache->faceCellsOffset = faceCellsOffset;
+    cache->vertOnSurf = vertOnSurf;
+    cache->edgeOnSurf = edgeOnSurf;
+    cache->faceOnSurf = faceOnSurf;
+    block.deviceConnectivity = std::move(cache);
+
+    block.faceOnSurf = copyBoolFlags(faceOnSurf);
+
+    if (!keepHostConnectivity) {
+        return;
+    }
+
+    block.vertEdges = copyEncodedVector(vertEdges);
+    block.edgeFaces = copyEncodedVector(edgeFaces);
+    block.faceCells = copyEncodedVector(faceCells);
+    block.vertEdgesOffset = copyOffsets(vertEdgesOffset);
+    block.edgeFacesOffset = copyOffsets(edgeFacesOffset);
+    block.faceCellsOffset = copyOffsets(faceCellsOffset);
+    fillNumsFromOffsets(block.vertEdgesOffset, block.vertEdgesNums);
+    fillNumsFromOffsets(block.edgeFacesOffset, block.edgeFacesNums);
+    fillNumsFromOffsets(block.faceCellsOffset, block.faceCellsNums);
+    block.edgeOnSurf = copyBoolFlags(edgeOnSurf);
+    block.vertOnSurf = copyBoolFlags(vertOnSurf);
+}
+
 uint32_t blocksFor(uint32_t count) {
     return (count + 255u) / 256u;
 }
 
 } // namespace
 
-void buildConnectivityCuda(MeshBlock& block) {
+void buildConnectivityCuda(MeshBlock& block, bool keepHostConnectivity) {
     const uint32_t vertexCount = static_cast<uint32_t>(block.vertsPos.size());
     const uint32_t cellCount = static_cast<uint32_t>(block.cellVerts.size());
     if (vertexCount == 0 || cellCount == 0) {
@@ -537,111 +688,35 @@ void buildConnectivityCuda(MeshBlock& block) {
             edgeRefCount);
         checkCuda(cudaGetLastError(), "fillEdgesAndFaceEdgesKernel launch");
 
-        thrust::device_vector<uint32_t> edgeFacesOffset(edgeCount + 1u, 0);
-        countTransposeFixedRowsKernel<<<blocksFor(faceCount * 4u), 256>>>(
-            thrust::raw_pointer_cast(faceEdges.data()),
-            faceCount,
-            4u,
-            thrust::raw_pointer_cast(edgeFacesOffset.data()));
-        checkCuda(cudaGetLastError(), "count edgeFaces transpose launch");
-        thrust::inclusive_scan(edgeFacesOffset.begin(), edgeFacesOffset.end(), edgeFacesOffset.begin());
-        thrust::device_vector<uint32_t> edgeFacesCursor = edgeFacesOffset;
-        thrust::device_vector<int32_t> edgeFaces(std::size_t(faceCount) * 4);
-        scatterTransposeFixedRowsKernel<<<blocksFor(faceCount * 4u), 256>>>(
-            thrust::raw_pointer_cast(faceEdges.data()),
-            faceCount,
-            4u,
-            thrust::raw_pointer_cast(edgeFacesCursor.data()),
-            thrust::raw_pointer_cast(edgeFaces.data()));
-        checkCuda(cudaGetLastError(), "scatter edgeFaces transpose launch");
-
-        thrust::device_vector<uint32_t> faceCellsOffset(faceCount + 1u, 0);
-        countTransposeFixedRowsKernel<<<blocksFor(cellCount * 6u), 256>>>(
-            thrust::raw_pointer_cast(cellFaces.data()),
-            cellCount,
-            6u,
-            thrust::raw_pointer_cast(faceCellsOffset.data()));
-        checkCuda(cudaGetLastError(), "count faceCells transpose launch");
-        thrust::inclusive_scan(faceCellsOffset.begin(), faceCellsOffset.end(), faceCellsOffset.begin());
-        thrust::device_vector<uint32_t> faceCellsCursor = faceCellsOffset;
-        thrust::device_vector<int32_t> faceCells(std::size_t(cellCount) * 6);
-        scatterTransposeFixedRowsKernel<<<blocksFor(cellCount * 6u), 256>>>(
-            thrust::raw_pointer_cast(cellFaces.data()),
-            cellCount,
-            6u,
-            thrust::raw_pointer_cast(faceCellsCursor.data()),
-            thrust::raw_pointer_cast(faceCells.data()));
-        checkCuda(cudaGetLastError(), "scatter faceCells transpose launch");
-
-        thrust::device_vector<uint32_t> vertEdgesOffset(vertexCount + 1u, 0);
-        countVertEdgesKernel<<<blocksFor(edgeCount), 256>>>(
-            thrust::raw_pointer_cast(edges.data()),
-            edgeCount,
-            thrust::raw_pointer_cast(vertEdgesOffset.data()));
-        checkCuda(cudaGetLastError(), "countVertEdgesKernel launch");
-        thrust::inclusive_scan(vertEdgesOffset.begin(), vertEdgesOffset.end(), vertEdgesOffset.begin());
-        thrust::device_vector<uint32_t> vertEdgesCursor = vertEdgesOffset;
-        thrust::device_vector<int32_t> vertEdges(std::size_t(edgeCount) * 2);
-        scatterVertEdgesKernel<<<blocksFor(edgeCount), 256>>>(
-            thrust::raw_pointer_cast(edges.data()),
-            edgeCount,
-            thrust::raw_pointer_cast(vertEdgesCursor.data()),
-            thrust::raw_pointer_cast(vertEdges.data()));
-        checkCuda(cudaGetLastError(), "scatterVertEdgesKernel launch");
-
-        thrust::device_vector<uint8_t> faceOnSurf(faceCount, 0);
-        thrust::device_vector<uint8_t> edgeOnSurf(edgeCount, 0);
-        thrust::device_vector<uint8_t> vertOnSurf(vertexCount, 0);
-        faceSurfKernel<<<blocksFor(faceCount), 256>>>(
-            thrust::raw_pointer_cast(faceCellsOffset.data()),
-            thrust::raw_pointer_cast(faceOnSurf.data()),
-            faceCount);
-        checkCuda(cudaGetLastError(), "faceSurfKernel launch");
-        edgeSurfKernel<<<blocksFor(edgeCount), 256>>>(
-            thrust::raw_pointer_cast(edgeFacesOffset.data()),
-            thrust::raw_pointer_cast(edgeFaces.data()),
-            thrust::raw_pointer_cast(faceOnSurf.data()),
-            thrust::raw_pointer_cast(edgeOnSurf.data()),
-            edgeCount);
-        checkCuda(cudaGetLastError(), "edgeSurfKernel launch");
-        vertSurfKernel<<<blocksFor(vertexCount), 256>>>(
-            thrust::raw_pointer_cast(vertEdgesOffset.data()),
-            thrust::raw_pointer_cast(vertEdges.data()),
-            thrust::raw_pointer_cast(edgeOnSurf.data()),
-            thrust::raw_pointer_cast(vertOnSurf.data()),
-            vertexCount);
-        checkCuda(cudaGetLastError(), "vertSurfKernel launch");
-        checkCuda(cudaStreamSynchronize(0), "buildConnectivityCuda sync");
-
         thrust::host_vector<CudaEdge> hostEdges = edges;
         block.edgeVerts.resize(hostEdges.size());
         for (std::size_t e = 0; e < hostEdges.size(); ++e) {
-            block.edgeVerts[e] = MeshBlock::EdgeVerts{hostEdges[e].v0, hostEdges[e].v1};
+            block.edgeVerts[e] = MeshBlock::EdgeVerts{hostEdges[e].v[0], hostEdges[e].v[1]};
         }
 
         block.cellFaces = copyEncodedVector(cellFaces);
         block.faceEdges = copyEncodedVector(faceEdges);
-        block.vertEdges = copyEncodedVector(vertEdges);
-        block.edgeFaces = copyEncodedVector(edgeFaces);
-        block.faceCells = copyEncodedVector(faceCells);
 
         block.edgeVertsOffset = makeFixedOffsets(edgeCount, 2u);
         block.faceEdgesOffset = makeFixedOffsets(faceCount, 4u);
         block.cellFacesOffset = makeFixedOffsets(cellCount, 6u);
-        block.vertEdgesOffset = copyOffsets(vertEdgesOffset);
-        block.edgeFacesOffset = copyOffsets(edgeFacesOffset);
-        block.faceCellsOffset = copyOffsets(faceCellsOffset);
 
         fillNumsFromOffsets(block.edgeVertsOffset, block.edgeNums);
         fillNumsFromOffsets(block.faceEdgesOffset, block.faceEdgesNums);
         fillNumsFromOffsets(block.cellFacesOffset, block.cellFacesNums);
-        fillNumsFromOffsets(block.vertEdgesOffset, block.vertEdgesNums);
-        fillNumsFromOffsets(block.edgeFacesOffset, block.edgeFacesNums);
-        fillNumsFromOffsets(block.faceCellsOffset, block.faceCellsNums);
 
-        block.faceOnSurf = copyBoolFlags(faceOnSurf);
-        block.edgeOnSurf = copyBoolFlags(edgeOnSurf);
-        block.vertOnSurf = copyBoolFlags(vertOnSurf);
+        // Explicit TCSR -> TCSC GPU stage: transpose top-down adjacency and
+        // derive bottom-up adjacency/surface flags before downstream compute.
+        buildTcscFromTcsrCuda(
+            block,
+            edges,
+            faceEdges,
+            cellFaces,
+            vertexCount,
+            edgeCount,
+            faceCount,
+            cellCount,
+            keepHostConnectivity);
 
         cudaFree(deviceCells);
     } catch (...) {

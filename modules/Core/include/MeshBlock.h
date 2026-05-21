@@ -2,12 +2,15 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include <Eigen/Core>
 
 namespace meshblock {
+
+struct MeshBlockDeviceConnectivity;
 
 // 项目统一使用 Eigen::Vector3d 表示三维点坐标。
 using Vec3 = Eigen::Vector3d;
@@ -52,6 +55,9 @@ public:
     void saveCellLabelsFile(const std::string& labelFileName) const;
     void buildFromHexes(std::vector<Vec3> verts, std::vector<Hex> hexes);
     void buildFromHexes(std::vector<Vec3> verts, std::vector<Hex> hexes, std::vector<Vec3> centroids);
+    void buildFromHexesForGpuCompute(std::vector<Vec3> verts,
+                                      std::vector<Hex> hexes,
+                                      std::vector<Vec3> centroids);
     MeshBlock catmullClarkSubdivideCpu() const;
     MeshBlock catmullClarkSubdivideGpu() const;
     void clear();
@@ -121,6 +127,11 @@ public:
     std::vector<bool> vertOnSurf;
     std::vector<bool> edgeOnSurf;
     std::vector<bool> faceOnSurf;
+
+    // CUDA-only device-resident connectivity cache. Host fields above remain
+    // the canonical/debug representation; CUDA subdivision consumes this cache
+    // when available to avoid downloading TCSR/TCSC and uploading it again.
+    std::shared_ptr<MeshBlockDeviceConnectivity> deviceConnectivity;
 
     // 构建阶段记录的基础合法性计数，用于快速发现输入网格或朝向问题。
     uint32_t duplicateCellVerts = 0;

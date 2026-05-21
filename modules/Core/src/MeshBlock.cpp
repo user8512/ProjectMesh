@@ -331,6 +331,7 @@ void MeshBlock::clear() {
     vertOnSurf.clear();
     edgeOnSurf.clear();
     faceOnSurf.clear();
+    deviceConnectivity.reset();
     duplicateCellVerts = 0;
     invalidFaceOrientation = 0;
     sharedFaceOrientationConflicts = 0;
@@ -459,6 +460,33 @@ void MeshBlock::buildFromHexes(std::vector<Vec3> verts,
     {
         buildConnectivityCpuHash();
     }
+}
+
+void MeshBlock::buildFromHexesForGpuCompute(std::vector<Vec3> verts,
+                                            std::vector<Hex> hexes,
+                                            std::vector<Vec3> centroids) {
+#ifdef PROJECTMESH_ENABLE_CUDA
+    clear();
+    vertsPos = std::move(verts);
+    cellVerts = std::move(hexes);
+    if (centroids.size() != cellVerts.size()) {
+        throw std::runtime_error("Cell centroid count must match cell count");
+    }
+    cellCentroids = std::move(centroids);
+    coreCellCount = static_cast<uint32_t>(cellVerts.size());
+    globalVertIds.resize(vertsPos.size());
+    for (uint32_t v = 0; v < globalVertIds.size(); ++v) {
+        globalVertIds[v] = v;
+    }
+    globalCellIds.resize(cellVerts.size());
+    for (uint32_t c = 0; c < globalCellIds.size(); ++c) {
+        globalCellIds[c] = c;
+    }
+
+    buildConnectivityCuda(*this, false);
+#else
+    buildFromHexes(std::move(verts), std::move(hexes), std::move(centroids));
+#endif
 }
 
 void MeshBlock::buildConnectivityCpuHash() {

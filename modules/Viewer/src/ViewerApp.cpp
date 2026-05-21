@@ -484,15 +484,14 @@ std::string writeSubdivisionTimingLog(const std::filesystem::path& startupDirect
     out << "  subdivide detail\n";
     out << "    processed blocks:        " << timing.processedBlocks << '\n';
     out << "    pipeline depth:          " << timing.pipelineDepth << '\n';
+    out << "    build global index:      " << timing.buildGlobalIndexMs << " ms\n";
     out << "    build compute blocks:    " << timing.buildBlocksMs << " ms\n";
     out << "    block total:             " << blocks.totalMs << " ms\n";
-    out << "    block host prepare:      " << blocks.hostPrepareMs << " ms\n";
-    out << "    block GPU upload:        " << blocks.gpuUploadMs << " ms\n";
     out << "    block point compute:     " << blocks.pointComputeMs << " ms\n";
     out << "    block child topology:    " << blocks.childTopologyMs << " ms\n";
     out << "    block GPU download:      " << blocks.gpuDownloadMs << " ms\n";
     out << "    block build TCSR/TCSC:   " << blocks.buildTcsrTcscMs << " ms\n";
-    out << "    block global ids:        " << blocks.globalIdsMs << " ms\n";
+    out << "    block local/global remap: " << blocks.localGlobalRemapMs << " ms\n";
     out << "    merge/dedup:             " << timing.mergeDedupMs << " ms\n";
     out << "    final raw assembly:      " << timing.finalRawAssemblyMs << " ms\n";
     out << "    total measured:          " << timing.totalMs << " ms\n";

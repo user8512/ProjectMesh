@@ -203,15 +203,14 @@ void printSubdivisionTiming(const meshblock::MeshSubdivisionTiming& timing) {
     std::cout << "  subdivide detail\n";
     std::cout << "    processed blocks:        " << timing.processedBlocks << '\n';
     std::cout << "    pipeline depth:          " << timing.pipelineDepth << '\n';
+    std::cout << "    build global index:      " << timing.buildGlobalIndexMs << " ms\n";
     std::cout << "    build compute blocks:    " << timing.buildBlocksMs << " ms\n";
     std::cout << "    block total:             " << blocks.totalMs << " ms\n";
-    std::cout << "    block host prepare:      " << blocks.hostPrepareMs << " ms\n";
-    std::cout << "    block GPU upload:        " << blocks.gpuUploadMs << " ms\n";
     std::cout << "    block point compute:     " << blocks.pointComputeMs << " ms\n";
     std::cout << "    block child topology:    " << blocks.childTopologyMs << " ms\n";
     std::cout << "    block GPU download:      " << blocks.gpuDownloadMs << " ms\n";
     std::cout << "    block build TCSR/TCSC:   " << blocks.buildTcsrTcscMs << " ms\n";
-    std::cout << "    block global ids:        " << blocks.globalIdsMs << " ms\n";
+    std::cout << "    block local/global remap: " << blocks.localGlobalRemapMs << " ms\n";
     std::cout << "    merge/dedup:             " << timing.mergeDedupMs << " ms\n";
     std::cout << "    final raw assembly:      " << timing.finalRawAssemblyMs << " ms\n";
     std::cout << "    total measured:          " << timing.totalMs << " ms\n";
@@ -362,7 +361,17 @@ int main(int argc, char** argv) {
             if (subdivisionTimings.size() == 1 && subdivisionTimings.front().processedBlocks > 1) {
                 std::cout << "  clustering:       " << subdivisionTimings.front().buildBlocksMs << " ms\n";
             }
-            std::cout << "  subdivide mesh:   " << elapsedMs(subdivBegin, subdivEnd) << " ms\n";
+            const double subdivideWallMs = elapsedMs(subdivBegin, subdivEnd);
+            double subdivideComputeMs = subdivideWallMs;
+            if (subdivisionTimings.size() == 1) {
+                subdivideComputeMs = subdivisionTimings.front().totalMs;
+            } else if (!subdivisionTimings.empty()) {
+                subdivideComputeMs = 0.0;
+                for (const meshblock::MeshSubdivisionTiming& levelTiming : subdivisionTimings) {
+                    subdivideComputeMs += levelTiming.totalMs;
+                }
+            }
+            std::cout << "  subdivide mesh:   " << subdivideComputeMs << " ms\n";
             if (subdivisionTimings.size() == 1) {
                 printSubdivisionTiming(subdivisionTimings.front());
             } else {

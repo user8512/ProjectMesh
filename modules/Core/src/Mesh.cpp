@@ -15,6 +15,8 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <mutex>
+#include <optional>
 #include <utility>
 #include <sstream>
 #include <stdexcept>
@@ -576,64 +578,41 @@ uint32_t subdivisionPipelineDepth(bool useGpu, std::size_t blockCount) {
     return static_cast<uint32_t>(std::min<std::size_t>(cpuDepth, blockCount));
 }
 
-ProcessedSubdivisionBlock processSubdivisionBlock(RawMeshBlock rawBlock,
+ProcessedSubdivisionBlock processSubdivisionBlock(MeshBlock parent,
                                                   bool useGpu,
                                                   const GlobalSubdivisionIndex* globalIndex) {
     ProcessedSubdivisionBlock processed;
-    const auto blockBuildBegin = std::chrono::steady_clock::now();
-    MeshBlock parent = makeMeshBlockForSubdivision(std::move(rawBlock));
-    const auto blockBuildEnd = std::chrono::steady_clock::now();
-    const double blockConnectivityMs = elapsedMs(blockBuildBegin, blockBuildEnd);
-
-    const bool precomputeGlobalIds = useGpu;
-    const bool parallelGlobalIds =
-        precomputeGlobalIds && localSubdivisionVertexCount(parent) >= GLOBAL_ID_PARALLEL_MIN_VERTS;
-    std::future<std::vector<uint32_t>> prefetchedLocalToGlobal;
-    if (precomputeGlobalIds) {
-        // Global ids depend only on parent-block topology, so this can overlap CUDA subdivision.
-        prefetchedLocalToGlobal = std::async(
-            std::launch::async,
-            [&parent, globalIndex, parallelGlobalIds]() {
-                return buildLocalSubdivisionGlobalIds(parent, *globalIndex, parallelGlobalIds);
-            });
-    }
-
-    MeshBlockSubdivisionResult subdivided = useGpu
-        ? meshblock::catmullClarkSubdivideGpuRaw(parent, &processed.timing)
-        : meshblock::catmullClarkSubdivideCpuRaw(parent, &processed.timing);
-    processed.timing.buildTcsrTcscMs += blockConnectivityMs;
-    processed.timing.totalMs += blockConnectivityMs;
 
     const auto remapBegin = std::chrono::steady_clock::now();
+    std::vector<uint32_t> localToGlobal;
+    if (useGpu) {
+        const bool parallelGlobalIds =
+            localSubdivisionVertexCount(parent) >= GLOBAL_ID_PARALLEL_MIN_VERTS;
+        localToGlobal = buildLocalSubdivisionGlobalIds(parent, *globalIndex, parallelGlobalIds);
+    }
+    const auto remapIdsEnd = std::chrono::steady_clock::now();
+
+    MeshBlockSubdivisionResult subdivided = useGpu
+        ? meshblock::catmullClarkSubdivideGpuRawWithGlobalCells(
+              parent, localToGlobal, &processed.timing)
+        : meshblock::catmullClarkSubdivideCpuRaw(parent, &processed.timing);
+
     const uint32_t coreChildCells = static_cast<uint32_t>(
         std::min<std::size_t>(std::size_t(parent.coreCellCount) * 8, subdivided.cells.size()));
-    std::vector<uint32_t> localToGlobal = precomputeGlobalIds
-        ? prefetchedLocalToGlobal.get()
-        : std::vector<uint32_t>(subdivided.verts.size(), std::numeric_limits<uint32_t>::max());
     processed.cells.resize(coreChildCells);
     processed.cellIds.resize(coreChildCells);
     processed.vertexIds.reserve(subdivided.verts.size());
     processed.vertexPositions.reserve(subdivided.verts.size());
 
-    if (precomputeGlobalIds) {
-        std::vector<uint8_t> emittedLocalVertex(subdivided.verts.size(), 0);
+    if (useGpu) {
+        processed.vertexIds = std::move(localToGlobal);
+        processed.vertexPositions = std::move(subdivided.verts);
         for (uint32_t childCell = 0; childCell < coreChildCells; ++childCell) {
-            MeshBlock::Hex globalHex{};
-            const MeshBlock::Hex& localHex = subdivided.cells[childCell];
-            for (uint32_t i = 0; i < 8; ++i) {
-                const uint32_t localVertex = localHex[i];
-                const uint32_t globalVertex = localToGlobal[localVertex];
-                if (emittedLocalVertex[localVertex] == 0) {
-                    emittedLocalVertex[localVertex] = 1;
-                    processed.vertexIds.push_back(globalVertex);
-                    processed.vertexPositions.push_back(subdivided.verts[localVertex]);
-                }
-                globalHex[i] = globalVertex;
-            }
-            processed.cells[childCell] = globalHex;
+            processed.cells[childCell] = subdivided.cells[childCell];
             processed.cellIds[childCell] = subdividedGlobalCellId(parent, childCell / 8, childCell % 8);
         }
     } else {
+        localToGlobal.assign(subdivided.verts.size(), std::numeric_limits<uint32_t>::max());
         for (uint32_t childCell = 0; childCell < coreChildCells; ++childCell) {
             MeshBlock::Hex globalHex{};
             const MeshBlock::Hex& localHex = subdivided.cells[childCell];
@@ -656,8 +635,9 @@ ProcessedSubdivisionBlock processSubdivisionBlock(RawMeshBlock rawBlock,
     appendSubdividedBoundaryFaces(parent, processed.cells, processed.boundaryFaces);
 
     const auto remapEnd = std::chrono::steady_clock::now();
-    const double remapMs = elapsedMs(remapBegin, remapEnd);
-    processed.timing.globalIdsMs += remapMs;
+    const double remapMs =
+        elapsedMs(remapBegin, remapIdsEnd) + elapsedMs(remapIdsEnd, remapEnd);
+    processed.timing.localGlobalRemapMs += remapMs;
     processed.timing.totalMs += remapMs;
     return processed;
 }
@@ -683,23 +663,30 @@ std::size_t onlyNonEmptyBlockIndex(const std::vector<RawMeshBlock>& blocks) {
     return found;
 }
 
-Mesh singleBlockSubdivideFastPath(RawMeshBlock rawBlock,
+std::size_t onlyNonEmptyBlockIndex(const std::vector<MeshBlock>& blocks) {
+    std::size_t found = blocks.size();
+    for (std::size_t i = 0; i < blocks.size(); ++i) {
+        if (blocks[i].cellVerts.empty()) {
+            continue;
+        }
+        if (found != blocks.size()) {
+            return blocks.size();
+        }
+        found = i;
+    }
+    return found;
+}
+
+Mesh singleBlockSubdivideFastPath(MeshBlock parent,
                                   bool useGpu,
                                   const ClusteringParams& clusteringParams,
                                   MeshSubdivisionTiming& timing,
                                   std::chrono::steady_clock::time_point totalBegin,
                                   std::vector<std::array<uint32_t, 4>>* boundaryFaces) {
-    const auto blockBuildBegin = std::chrono::steady_clock::now();
-    MeshBlock parent = makeMeshBlockForSubdivision(std::move(rawBlock));
-    const auto blockBuildEnd = std::chrono::steady_clock::now();
-    const double blockConnectivityMs = elapsedMs(blockBuildBegin, blockBuildEnd);
-
     MeshBlockSubdivisionTiming blockTiming;
     MeshBlockSubdivisionResult subdivided = useGpu
         ? meshblock::catmullClarkSubdivideGpuRaw(parent, &blockTiming)
         : meshblock::catmullClarkSubdivideCpuRaw(parent, &blockTiming);
-    blockTiming.buildTcsrTcscMs += blockConnectivityMs;
-    blockTiming.totalMs += blockConnectivityMs;
     if (boundaryFaces != nullptr) {
         boundaryFaces->clear();
         appendSubdividedBoundaryFaces(parent, subdivided.cells, *boundaryFaces);
@@ -767,22 +754,123 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
                                      std::vector<RawMeshBlock>* precomputedBlocks,
                                      std::vector<std::array<uint32_t, 4>>* boundaryFaces) const {
     MeshSubdivisionTiming localTiming;
-    const auto totalBegin = std::chrono::steady_clock::now();
     if (boundaryFaces != nullptr) {
         boundaryFaces->clear();
     }
 
-    const auto buildBlocksBegin = std::chrono::steady_clock::now();
-    std::vector<RawMeshBlock> inputBlocks = precomputedBlocks != nullptr
-        ? std::move(*precomputedBlocks)
-        : buildClusteredRawMeshBlocks(verts, hexes, clusteringParams);
-    const auto buildBlocksEnd = std::chrono::steady_clock::now();
-    localTiming.buildBlocksMs = elapsedMs(buildBlocksBegin, buildBlocksEnd);
+    std::optional<GlobalSubdivisionIndex> globalIndexStorage;
+    const uint32_t activeClusterCount = effectiveClusterCount(hexes.size(), clusteringParams);
+    const bool shouldPrebuildGlobalIndex = precomputedBlocks == nullptr && activeClusterCount > 1;
+    if (shouldPrebuildGlobalIndex) {
+        const auto globalIndexBegin = std::chrono::steady_clock::now();
+        globalIndexStorage = buildGlobalSubdivisionIndex(verts, hexes);
+        const auto globalIndexEnd = std::chrono::steady_clock::now();
+        localTiming.buildGlobalIndexMs = elapsedMs(globalIndexBegin, globalIndexEnd);
+    }
+
+    const auto totalBegin = std::chrono::steady_clock::now();
+    if (precomputedBlocks == nullptr && activeClusterCount > 1) {
+        const GlobalSubdivisionIndex& globalIndex = *globalIndexStorage;
+        std::vector<Vec3> mergedVerts(globalIndex.totalVertexCount, Vec3::Zero());
+        std::vector<MeshBlock::Hex> mergedCells(std::size_t(hexes.size()) * 8);
+
+        std::vector<std::future<ProcessedSubdivisionBlock>> pendingBlocks;
+        std::mutex pendingMutex;
+        const auto blockPipelineBegin = std::chrono::steady_clock::now();
+
+        ClusteredMeshBlockBuildTiming blockBuildTiming =
+            buildClusteredMeshBlocksStreaming(
+                verts,
+                hexes,
+                clusteringParams,
+                [&](MeshBlock&& block) {
+                    if (block.cellVerts.empty()) {
+                        return;
+                    }
+                    std::future<ProcessedSubdivisionBlock> task = std::async(
+                        std::launch::async,
+                        processSubdivisionBlock,
+                        std::move(block),
+                        useGpu,
+                        &globalIndex);
+                    std::lock_guard<std::mutex> lock(pendingMutex);
+                    pendingBlocks.push_back(std::move(task));
+                });
+
+        localTiming.buildBlocksMs = blockBuildTiming.totalMs;
+        localTiming.blocks.buildTcsrTcscMs = blockBuildTiming.buildMeshBlocksMs;
+
+        std::vector<std::future<ProcessedSubdivisionBlock>> tasks;
+        {
+            std::lock_guard<std::mutex> lock(pendingMutex);
+            tasks = std::move(pendingBlocks);
+        }
+        localTiming.pipelineDepth = static_cast<uint32_t>(tasks.size());
+
+        double localGlobalRemapWallMs = 0.0;
+        for (std::future<ProcessedSubdivisionBlock>& task : tasks) {
+            ProcessedSubdivisionBlock processed = task.get();
+            localGlobalRemapWallMs = std::max(
+                localGlobalRemapWallMs,
+                processed.timing.localGlobalRemapMs);
+            localTiming.blocks.add(processed.timing);
+            ++localTiming.processedBlocks;
+
+            const auto mergeBegin = std::chrono::steady_clock::now();
+            for (std::size_t i = 0; i < processed.vertexIds.size(); ++i) {
+                mergedVerts[processed.vertexIds[i]] = processed.vertexPositions[i];
+            }
+            for (std::size_t i = 0; i < processed.cellIds.size(); ++i) {
+                mergedCells[processed.cellIds[i]] = processed.cells[i];
+            }
+            if (boundaryFaces != nullptr) {
+                boundaryFaces->insert(
+                    boundaryFaces->end(),
+                    processed.boundaryFaces.begin(),
+                    processed.boundaryFaces.end());
+            }
+            const auto mergeEnd = std::chrono::steady_clock::now();
+            localTiming.mergeDedupMs += elapsedMs(mergeBegin, mergeEnd);
+        }
+        localTiming.blocks.localGlobalRemapMs = localGlobalRemapWallMs;
+        localTiming.blocks.totalMs = elapsedMs(blockPipelineBegin, std::chrono::steady_clock::now());
+
+        Mesh result;
+        const auto finalBuildBegin = std::chrono::steady_clock::now();
+        result.verts = std::move(mergedVerts);
+        result.hexes = std::move(mergedCells);
+        result.clusteringParams = clusteringParams;
+        const auto finalBuildEnd = std::chrono::steady_clock::now();
+        localTiming.finalRawAssemblyMs = elapsedMs(finalBuildBegin, finalBuildEnd);
+        localTiming.totalMs = elapsedMs(totalBegin, std::chrono::steady_clock::now());
+        if (timing != nullptr) {
+            *timing = localTiming;
+        }
+        return result;
+    }
+
+    std::vector<MeshBlock> inputBlocks;
+    if (precomputedBlocks != nullptr) {
+        const auto buildBlocksBegin = std::chrono::steady_clock::now();
+        inputBlocks.reserve(precomputedBlocks->size());
+        for (RawMeshBlock& raw : *precomputedBlocks) {
+            inputBlocks.push_back(makeMeshBlockForSubdivision(std::move(raw)));
+        }
+        const auto buildBlocksEnd = std::chrono::steady_clock::now();
+        localTiming.buildBlocksMs = elapsedMs(buildBlocksBegin, buildBlocksEnd);
+        localTiming.blocks.buildTcsrTcscMs = localTiming.buildBlocksMs;
+    } else {
+        ClusteredMeshBlockBuildResult blockBuild =
+            buildClusteredMeshBlocksWithTiming(verts, hexes, clusteringParams);
+        inputBlocks = std::move(blockBuild.blocks);
+        localTiming.buildBlocksMs = blockBuild.timing.totalMs;
+        localTiming.blocks.buildTcsrTcscMs = blockBuild.timing.buildMeshBlocksMs;
+    }
 
     const std::size_t singleBlock = onlyNonEmptyBlockIndex(inputBlocks);
     if (!singleBlockFastPathDisabled() &&
         singleBlock < inputBlocks.size() &&
-        inputBlocks[singleBlock].coreCellCount == inputBlocks[singleBlock].cells.size()) {
+        inputBlocks[singleBlock].coreCellCount == inputBlocks[singleBlock].cellVerts.size()) {
         Mesh result = singleBlockSubdivideFastPath(
             std::move(inputBlocks[singleBlock]),
             useGpu,
@@ -796,10 +884,13 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
         return result;
     }
 
-    const auto globalIndexBegin = std::chrono::steady_clock::now();
-    const GlobalSubdivisionIndex globalIndex = buildGlobalSubdivisionIndex(verts, hexes);
-    const auto globalIndexEnd = std::chrono::steady_clock::now();
-    localTiming.blocks.globalIdsMs += elapsedMs(globalIndexBegin, globalIndexEnd);
+    if (!globalIndexStorage) {
+        const auto globalIndexBegin = std::chrono::steady_clock::now();
+        globalIndexStorage = buildGlobalSubdivisionIndex(verts, hexes);
+        const auto globalIndexEnd = std::chrono::steady_clock::now();
+        localTiming.buildGlobalIndexMs = elapsedMs(globalIndexBegin, globalIndexEnd);
+    }
+    const GlobalSubdivisionIndex& globalIndex = *globalIndexStorage;
     std::vector<Vec3> mergedVerts(globalIndex.totalVertexCount, Vec3::Zero());
     std::vector<MeshBlock::Hex> mergedCells(std::size_t(hexes.size()) * 8);
 
@@ -807,9 +898,10 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
     const uint32_t pipelineDepth = subdivisionPipelineDepth(useGpu, inputBlocks.size());
     localTiming.pipelineDepth = pipelineDepth;
     std::size_t nextBlock = 0;
+    const auto blockProcessBegin = std::chrono::steady_clock::now();
 
     auto launchNextBlock = [&]() {
-        while (nextBlock < inputBlocks.size() && inputBlocks[nextBlock].cells.empty()) {
+        while (nextBlock < inputBlocks.size() && inputBlocks[nextBlock].cellVerts.empty()) {
             ++nextBlock;
         }
         if (nextBlock >= inputBlocks.size()) {
@@ -828,11 +920,15 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
         launchNextBlock();
     }
 
+    double localGlobalRemapWallMs = 0.0;
     while (!pendingBlocks.empty()) {
         ProcessedSubdivisionBlock processed = pendingBlocks.front().get();
         pendingBlocks.pop_front();
         launchNextBlock();
 
+        localGlobalRemapWallMs = std::max(
+            localGlobalRemapWallMs,
+            processed.timing.localGlobalRemapMs);
         localTiming.blocks.add(processed.timing);
         ++localTiming.processedBlocks;
 
@@ -852,6 +948,8 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
         const auto mergeEnd = std::chrono::steady_clock::now();
         localTiming.mergeDedupMs += elapsedMs(mergeBegin, mergeEnd);
     }
+    localTiming.blocks.localGlobalRemapMs = localGlobalRemapWallMs;
+    localTiming.blocks.totalMs = elapsedMs(blockProcessBegin, std::chrono::steady_clock::now());
 
     Mesh result;
     const auto finalBuildBegin = std::chrono::steady_clock::now();

@@ -374,6 +374,23 @@ MeshBlockSubdivisionResult catmullClarkSubdivideGpuRaw(const MeshBlock& block,
 #endif
 }
 
+MeshBlockSubdivisionResult catmullClarkSubdivideGpuRawWithGlobalCells(
+    const MeshBlock& block,
+    const std::vector<uint32_t>& localToGlobal,
+    MeshBlockSubdivisionTiming* timing) {
+#ifdef PROJECTMESH_ENABLE_CUDA
+    return catmullClarkSubdivideCudaRawWithGlobalCells(block, localToGlobal, timing);
+#else
+    MeshBlockSubdivisionResult result = catmullClarkSubdivideCpuRaw(block, timing);
+    for (MeshBlock::Hex& cell : result.cells) {
+        for (uint32_t& vertex : cell) {
+            vertex = localToGlobal[vertex];
+        }
+    }
+    return result;
+#endif
+}
+
 MeshBlock catmullClarkSubdivideGpu(const MeshBlock& block) {
     return catmullClarkSubdivideGpu(block, nullptr);
 }

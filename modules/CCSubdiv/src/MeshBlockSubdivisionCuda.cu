@@ -1,4 +1,5 @@
 #include "MeshBlockSubdivisionCuda.cuh"
+#include "MeshBlockDeviceConnectivityCuda.cuh"
 
 #include <cuda_runtime.h>
 
@@ -18,25 +19,15 @@ double elapsedMs(std::chrono::steady_clock::time_point begin,
     return std::chrono::duration<double, std::milli>(end - begin).count();
 }
 
-struct CudaVec3 {
-    double x;
-    double y;
-    double z;
-};
-
-struct CudaHex {
-    uint32_t v[8];
-};
-
-struct CudaEdge {
-    uint32_t v[2];
-};
-
 void checkCuda(cudaError_t result, const char* operation) {
     if (result != cudaSuccess) {
         throw std::runtime_error(
             std::string(operation) + " failed: " + cudaGetErrorString(result));
     }
+}
+
+uint32_t blocksFor(uint32_t n) {
+    return static_cast<uint32_t>((n + 255u) / 256u);
 }
 
 template <typename T>
@@ -545,10 +536,234 @@ __global__ void buildChildCellsKernel(
     outCells[outCell] = result;
 }
 
+__global__ void localCellsToGlobalKernel(
+    CudaHex* cells,
+    const uint32_t* localToGlobal,
+    uint32_t cellCount) {
+    const uint32_t cell = blockIdx.x * blockDim.x + threadIdx.x;
+    if (cell >= cellCount) return;
+
+    CudaHex hex = cells[cell];
+    for (uint32_t i = 0; i < 8; ++i) {
+        hex.v[i] = localToGlobal[hex.v[i]];
+    }
+    cells[cell] = hex;
+}
+
+MeshBlockSubdivisionResult catmullClarkSubdivideCudaRawDeviceResident(
+    const MeshBlock& block,
+    const MeshBlockDeviceConnectivity& cache,
+    const std::vector<uint32_t>* localToGlobal,
+    MeshBlockSubdivisionTiming* timing) {
+    MeshBlockSubdivisionTiming localTiming;
+    const auto totalBegin = std::chrono::steady_clock::now();
+
+    const uint32_t vertexCount = cache.vertexCount;
+    const uint32_t edgeCount = cache.edgeCount;
+    const uint32_t faceCount = cache.faceCount;
+    const uint32_t cellCount = cache.cellCount;
+    const uint32_t newVertexCount = vertexCount + edgeCount + faceCount + cellCount;
+    const uint32_t newCellCount = cellCount * 8;
+
+    CudaVec3* deviceEdgeCenters = nullptr;
+    CudaVec3* deviceFaceCenters = nullptr;
+    CudaVec3* deviceFacePoints = nullptr;
+    CudaVec3* deviceEdgePoints = nullptr;
+    CudaVec3* deviceVertexPoints = nullptr;
+    CudaVec3* deviceOutVerts = nullptr;
+    CudaHex* deviceOutCells = nullptr;
+    uint32_t* deviceLocalToGlobal = nullptr;
+
+    try {
+        const CudaVec3* deviceVerts = thrust::raw_pointer_cast(cache.verts.data());
+        const CudaVec3* deviceCellPoints = thrust::raw_pointer_cast(cache.cellCentroids.data());
+        const CudaHex* deviceCells = thrust::raw_pointer_cast(cache.cells.data());
+        const CudaEdge* deviceEdges = thrust::raw_pointer_cast(cache.edgeVerts.data());
+        const uint32_t* deviceVertEdgesOffset = thrust::raw_pointer_cast(cache.vertEdgesOffset.data());
+        const uint32_t* deviceEdgeFacesOffset = thrust::raw_pointer_cast(cache.edgeFacesOffset.data());
+        const uint32_t* deviceFaceCellsOffset = thrust::raw_pointer_cast(cache.faceCellsOffset.data());
+        const uint32_t* deviceFaceEdgesOffset = thrust::raw_pointer_cast(cache.faceEdgesOffset.data());
+        const uint32_t* deviceCellFacesOffset = thrust::raw_pointer_cast(cache.cellFacesOffset.data());
+        const int32_t* deviceVertEdges = thrust::raw_pointer_cast(cache.vertEdges.data());
+        const int32_t* deviceEdgeFaces = thrust::raw_pointer_cast(cache.edgeFaces.data());
+        const int32_t* deviceFaceCells = thrust::raw_pointer_cast(cache.faceCells.data());
+        const int32_t* deviceFaceEdges = thrust::raw_pointer_cast(cache.faceEdges.data());
+        const int32_t* deviceCellFaces = thrust::raw_pointer_cast(cache.cellFaces.data());
+        const uint8_t* deviceVertOnSurf = thrust::raw_pointer_cast(cache.vertOnSurf.data());
+        const uint8_t* deviceEdgeOnSurf = thrust::raw_pointer_cast(cache.edgeOnSurf.data());
+        const uint8_t* deviceFaceOnSurf = thrust::raw_pointer_cast(cache.faceOnSurf.data());
+
+        checkCuda(cudaMalloc(&deviceEdgeCenters, edgeCount * sizeof(CudaVec3)), "cudaMalloc edge centers");
+        checkCuda(cudaMalloc(&deviceFaceCenters, faceCount * sizeof(CudaVec3)), "cudaMalloc face centers");
+        checkCuda(cudaMalloc(&deviceFacePoints, faceCount * sizeof(CudaVec3)), "cudaMalloc face points");
+        checkCuda(cudaMalloc(&deviceEdgePoints, edgeCount * sizeof(CudaVec3)), "cudaMalloc edge points");
+        checkCuda(cudaMalloc(&deviceVertexPoints, vertexCount * sizeof(CudaVec3)), "cudaMalloc vertex points");
+        checkCuda(cudaMalloc(&deviceOutVerts, newVertexCount * sizeof(CudaVec3)), "cudaMalloc output vertices");
+        checkCuda(cudaMalloc(&deviceOutCells, newCellCount * sizeof(CudaHex)), "cudaMalloc output cells");
+        if (localToGlobal != nullptr) {
+            if (localToGlobal->size() != newVertexCount) {
+                throw std::runtime_error("localToGlobal size does not match CUDA subdivision vertex count");
+            }
+            checkCuda(cudaMalloc(&deviceLocalToGlobal, localToGlobal->size() * sizeof(uint32_t)),
+                      "cudaMalloc localToGlobal");
+            checkCuda(cudaMemcpy(
+                          deviceLocalToGlobal,
+                          localToGlobal->data(),
+                          localToGlobal->size() * sizeof(uint32_t),
+                          cudaMemcpyHostToDevice),
+                      "cudaMemcpy localToGlobal");
+        }
+
+        constexpr uint32_t threads = 256;
+        const auto pointBegin = std::chrono::steady_clock::now();
+
+        computeEdgeCentersKernel<<<blocksFor(edgeCount), threads>>>(
+            deviceVerts, deviceEdges, deviceEdgeCenters, edgeCount);
+        checkCuda(cudaGetLastError(), "computeEdgeCentersKernel launch");
+
+        computeFacePointsKernel<<<blocksFor(faceCount), threads>>>(
+            deviceVerts,
+            deviceEdges,
+            deviceFaceEdgesOffset,
+            deviceFaceEdges,
+            deviceFaceCellsOffset,
+            deviceFaceCells,
+            deviceFaceOnSurf,
+            deviceCellPoints,
+            deviceFaceCenters,
+            deviceFacePoints,
+            faceCount);
+        checkCuda(cudaGetLastError(), "computeFacePointsKernel launch");
+
+        computeEdgePointsKernel<<<blocksFor(edgeCount), threads>>>(
+            deviceEdgeFacesOffset,
+            deviceEdgeFaces,
+            deviceFaceCellsOffset,
+            deviceFaceCells,
+            deviceFaceOnSurf,
+            deviceEdgeOnSurf,
+            deviceEdgeCenters,
+            deviceFacePoints,
+            deviceCellPoints,
+            deviceEdgePoints,
+            edgeCount);
+        checkCuda(cudaGetLastError(), "computeEdgePointsKernel launch");
+
+        computeVertexPointsKernel<<<blocksFor(vertexCount), threads>>>(
+            deviceVerts,
+            deviceVertEdgesOffset,
+            deviceVertEdges,
+            deviceEdgeFacesOffset,
+            deviceEdgeFaces,
+            deviceFaceCellsOffset,
+            deviceFaceCells,
+            deviceVertOnSurf,
+            deviceEdgeOnSurf,
+            deviceFaceOnSurf,
+            deviceEdgeCenters,
+            deviceEdgePoints,
+            deviceFacePoints,
+            deviceCellPoints,
+            deviceVertexPoints,
+            vertexCount);
+        checkCuda(cudaGetLastError(), "computeVertexPointsKernel launch");
+
+        assembleVerticesKernel<<<blocksFor(newVertexCount), threads>>>(
+            deviceVertexPoints,
+            deviceEdgePoints,
+            deviceFacePoints,
+            deviceCellPoints,
+            deviceOutVerts,
+            vertexCount,
+            edgeCount,
+            faceCount,
+            cellCount);
+        checkCuda(cudaGetLastError(), "assembleVerticesKernel launch");
+        checkCuda(cudaStreamSynchronize(0), "CUDA subdivision point sync");
+        const auto pointEnd = std::chrono::steady_clock::now();
+        localTiming.pointComputeMs = elapsedMs(pointBegin, pointEnd);
+
+        const auto topologyBegin = std::chrono::steady_clock::now();
+        buildChildCellsKernel<<<blocksFor(newCellCount), threads>>>(
+            deviceCells,
+            deviceEdges,
+            deviceCellFacesOffset,
+            deviceCellFaces,
+            deviceFaceEdgesOffset,
+            deviceFaceEdges,
+            deviceOutCells,
+            vertexCount,
+            edgeCount,
+            faceCount,
+            cellCount);
+        checkCuda(cudaGetLastError(), "buildChildCellsKernel launch");
+        if (deviceLocalToGlobal != nullptr) {
+            localCellsToGlobalKernel<<<blocksFor(newCellCount), threads>>>(
+                deviceOutCells,
+                deviceLocalToGlobal,
+                newCellCount);
+            checkCuda(cudaGetLastError(), "localCellsToGlobalKernel launch");
+        }
+        checkCuda(cudaStreamSynchronize(0), "CUDA subdivision topology sync");
+        const auto topologyEnd = std::chrono::steady_clock::now();
+        localTiming.childTopologyMs = elapsedMs(topologyBegin, topologyEnd);
+
+        const auto downloadBegin = std::chrono::steady_clock::now();
+        std::vector<CudaVec3> hostOutVerts(newVertexCount);
+        std::vector<CudaHex> hostOutCells(newCellCount);
+        checkCuda(cudaMemcpy(
+                      hostOutVerts.data(),
+                      deviceOutVerts,
+                      hostOutVerts.size() * sizeof(CudaVec3),
+                      cudaMemcpyDeviceToHost),
+                  "cudaMemcpy output vertices");
+        checkCuda(cudaMemcpy(
+                      hostOutCells.data(),
+                      deviceOutCells,
+                      hostOutCells.size() * sizeof(CudaHex),
+                      cudaMemcpyDeviceToHost),
+                  "cudaMemcpy output cells");
+        const auto downloadEnd = std::chrono::steady_clock::now();
+        localTiming.gpuDownloadMs = elapsedMs(downloadBegin, downloadEnd);
+
+        MeshBlockSubdivisionResult result;
+        result.verts = toHostVec3(hostOutVerts);
+        result.cells = toHostHex(hostOutCells);
+        result.coreCellCount = static_cast<uint32_t>(
+            std::min<std::size_t>(std::size_t(block.coreCellCount) * 8, result.cells.size()));
+        localTiming.totalMs = elapsedMs(totalBegin, std::chrono::steady_clock::now());
+        if (timing != nullptr) {
+            *timing = localTiming;
+        }
+
+        cudaFree(deviceOutCells);
+        cudaFree(deviceLocalToGlobal);
+        cudaFree(deviceOutVerts);
+        cudaFree(deviceVertexPoints);
+        cudaFree(deviceEdgePoints);
+        cudaFree(deviceFacePoints);
+        cudaFree(deviceFaceCenters);
+        cudaFree(deviceEdgeCenters);
+        return result;
+    } catch (...) {
+        cudaFree(deviceOutCells);
+        cudaFree(deviceLocalToGlobal);
+        cudaFree(deviceOutVerts);
+        cudaFree(deviceVertexPoints);
+        cudaFree(deviceEdgePoints);
+        cudaFree(deviceFacePoints);
+        cudaFree(deviceFaceCenters);
+        cudaFree(deviceEdgeCenters);
+        throw;
+    }
+}
+
 } // namespace
 
-MeshBlockSubdivisionResult catmullClarkSubdivideCudaRaw(const MeshBlock& block,
-                                                        MeshBlockSubdivisionTiming* timing) {
+MeshBlockSubdivisionResult catmullClarkSubdivideCudaRawImpl(
+    const MeshBlock& block,
+    const std::vector<uint32_t>* localToGlobal,
+    MeshBlockSubdivisionTiming* timing) {
     MeshBlockSubdivisionTiming localTiming;
     const auto totalBegin = std::chrono::steady_clock::now();
 
@@ -561,6 +776,12 @@ MeshBlockSubdivisionResult catmullClarkSubdivideCudaRaw(const MeshBlock& block,
     if (block.cellCentroids.size() != block.cellVerts.size()) {
         throw std::runtime_error("MeshBlock CUDA subdivision requires per-cell centroids");
     }
+    if (block.deviceConnectivity &&
+        block.deviceConnectivity->vertexCount == block.vertsPos.size() &&
+        block.deviceConnectivity->cellCount == block.cellVerts.size()) {
+        return catmullClarkSubdivideCudaRawDeviceResident(
+            block, *block.deviceConnectivity, localToGlobal, timing);
+    }
 
     const uint32_t vertexCount = static_cast<uint32_t>(block.vertsPos.size());
     const uint32_t edgeCount = static_cast<uint32_t>(block.edgeVerts.size());
@@ -570,7 +791,6 @@ MeshBlockSubdivisionResult catmullClarkSubdivideCudaRaw(const MeshBlock& block,
     const uint32_t newVertexCount = vertexCount + edgeCount + faceCount + cellCount;
     const uint32_t newCellCount = cellCount * 8;
 
-    const auto hostPrepareBegin = std::chrono::steady_clock::now();
     const std::vector<CudaVec3> hostVerts = toCudaVec3(block.vertsPos);
     const std::vector<CudaVec3> hostCellPoints = toCudaVec3(block.cellCentroids);
     const std::vector<CudaHex> hostCells = toCudaHex(block.cellVerts);
@@ -578,8 +798,6 @@ MeshBlockSubdivisionResult catmullClarkSubdivideCudaRaw(const MeshBlock& block,
     const std::vector<uint8_t> hostVertOnSurf = toBytes(block.vertOnSurf);
     const std::vector<uint8_t> hostEdgeOnSurf = toBytes(block.edgeOnSurf);
     const std::vector<uint8_t> hostFaceOnSurf = toBytes(block.faceOnSurf);
-    const auto hostPrepareEnd = std::chrono::steady_clock::now();
-    localTiming.hostPrepareMs = elapsedMs(hostPrepareBegin, hostPrepareEnd);
 
     CudaVec3* deviceVerts = nullptr;
     CudaVec3* deviceCellPoints = nullptr;
@@ -605,9 +823,9 @@ MeshBlockSubdivisionResult catmullClarkSubdivideCudaRaw(const MeshBlock& block,
     uint8_t* deviceVertOnSurf = nullptr;
     uint8_t* deviceEdgeOnSurf = nullptr;
     uint8_t* deviceFaceOnSurf = nullptr;
+    uint32_t* deviceLocalToGlobal = nullptr;
 
     try {
-        const auto uploadBegin = std::chrono::steady_clock::now();
         deviceVerts = copyToDevice(hostVerts, "cudaMemcpy verts");
         deviceCellPoints = copyToDevice(hostCellPoints, "cudaMemcpy cell points");
         deviceCells = copyToDevice(hostCells, "cudaMemcpy cells");
@@ -633,8 +851,19 @@ MeshBlockSubdivisionResult catmullClarkSubdivideCudaRaw(const MeshBlock& block,
         checkCuda(cudaMalloc(&deviceVertexPoints, vertexCount * sizeof(CudaVec3)), "cudaMalloc vertex points");
         checkCuda(cudaMalloc(&deviceOutVerts, newVertexCount * sizeof(CudaVec3)), "cudaMalloc output vertices");
         checkCuda(cudaMalloc(&deviceOutCells, newCellCount * sizeof(CudaHex)), "cudaMalloc output cells");
-        const auto uploadEnd = std::chrono::steady_clock::now();
-        localTiming.gpuUploadMs = elapsedMs(uploadBegin, uploadEnd);
+        if (localToGlobal != nullptr) {
+            if (localToGlobal->size() != newVertexCount) {
+                throw std::runtime_error("localToGlobal size does not match CUDA subdivision vertex count");
+            }
+            checkCuda(cudaMalloc(&deviceLocalToGlobal, localToGlobal->size() * sizeof(uint32_t)),
+                      "cudaMalloc localToGlobal");
+            checkCuda(cudaMemcpy(
+                          deviceLocalToGlobal,
+                          localToGlobal->data(),
+                          localToGlobal->size() * sizeof(uint32_t),
+                          cudaMemcpyHostToDevice),
+                      "cudaMemcpy localToGlobal");
+        }
 
         constexpr uint32_t threads = 256;
         const auto blocksFor = [](uint32_t n) {
@@ -723,6 +952,13 @@ MeshBlockSubdivisionResult catmullClarkSubdivideCudaRaw(const MeshBlock& block,
             faceCount,
             cellCount);
         checkCuda(cudaGetLastError(), "buildChildCellsKernel launch");
+        if (deviceLocalToGlobal != nullptr) {
+            localCellsToGlobalKernel<<<blocksFor(newCellCount), threads>>>(
+                deviceOutCells,
+                deviceLocalToGlobal,
+                newCellCount);
+            checkCuda(cudaGetLastError(), "localCellsToGlobalKernel launch");
+        }
         checkCuda(cudaStreamSynchronize(0), "CUDA subdivision topology sync");
         const auto topologyEnd = std::chrono::steady_clock::now();
         localTiming.childTopologyMs = elapsedMs(topologyBegin, topologyEnd);
@@ -756,6 +992,7 @@ MeshBlockSubdivisionResult catmullClarkSubdivideCudaRaw(const MeshBlock& block,
         }
 
         cudaFree(deviceFaceOnSurf);
+        cudaFree(deviceLocalToGlobal);
         cudaFree(deviceEdgeOnSurf);
         cudaFree(deviceVertOnSurf);
         cudaFree(deviceCellFaces);
@@ -782,6 +1019,7 @@ MeshBlockSubdivisionResult catmullClarkSubdivideCudaRaw(const MeshBlock& block,
         return result;
     } catch (...) {
         cudaFree(deviceFaceOnSurf);
+        cudaFree(deviceLocalToGlobal);
         cudaFree(deviceEdgeOnSurf);
         cudaFree(deviceVertOnSurf);
         cudaFree(deviceCellFaces);
@@ -807,6 +1045,18 @@ MeshBlockSubdivisionResult catmullClarkSubdivideCudaRaw(const MeshBlock& block,
         cudaFree(deviceVerts);
         throw;
     }
+}
+
+MeshBlockSubdivisionResult catmullClarkSubdivideCudaRaw(const MeshBlock& block,
+                                                        MeshBlockSubdivisionTiming* timing) {
+    return catmullClarkSubdivideCudaRawImpl(block, nullptr, timing);
+}
+
+MeshBlockSubdivisionResult catmullClarkSubdivideCudaRawWithGlobalCells(
+    const MeshBlock& block,
+    const std::vector<uint32_t>& localToGlobal,
+    MeshBlockSubdivisionTiming* timing) {
+    return catmullClarkSubdivideCudaRawImpl(block, &localToGlobal, timing);
 }
 
 MeshBlock catmullClarkSubdivideCuda(const MeshBlock& block, MeshBlockSubdivisionTiming* timing) {

@@ -14,6 +14,7 @@ struct MeshSubdivisionWithBoundary;
 
 struct MeshSubdivisionTiming {
     double totalMs = 0.0;
+    double buildGlobalIndexMs = 0.0;
     double buildBlocksMs = 0.0;
     MeshBlockSubdivisionTiming blocks;
     double mergeDedupMs = 0.0;

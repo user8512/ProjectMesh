@@ -4,6 +4,6 @@
 
 namespace meshblock {
 
-void buildConnectivityCuda(MeshBlock& block);
+void buildConnectivityCuda(MeshBlock& block, bool keepHostConnectivity = true);
 
 } // namespace meshblock
