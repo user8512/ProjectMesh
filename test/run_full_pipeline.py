@@ -509,7 +509,7 @@ def main():
     parser.add_argument(
         "--output-root",
         default=None,
-        help="Override output directory. Defaults to output/<input_stem>.",
+        help="Override output directory. Defaults to output/<input_stem> or output/<input_stem>_<k>blocks for explicit -k.",
     )
     parser.add_argument("--config", default="Release", help="CMake config for multi-config generators.")
     parser.add_argument("--skip-build", action="store_true", help="Skip CMake configure/build.")
@@ -530,7 +530,15 @@ def main():
     root = Path(__file__).resolve().parents[1]
     input_path = Path(args.mesh)
     input_stem = input_path.stem
-    output_root = Path(args.output_root) if args.output_root is not None else root / "output" / input_stem
+    output_stem = input_stem
+    if args.output_root is None:
+        try:
+            explicit_clusters = int(args.clusters)
+        except ValueError:
+            explicit_clusters = 0
+        if explicit_clusters > 0:
+            output_stem = f"{input_stem}_{explicit_clusters}blocks"
+    output_root = Path(args.output_root) if args.output_root is not None else root / "output" / output_stem
     if not output_root.is_absolute():
         output_root = root / output_root
     blocks_dir = output_root / "blocks"
