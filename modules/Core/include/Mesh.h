@@ -62,6 +62,8 @@ public:
 
     const std::vector<Vec3>& positions() const { return verts; }
     const std::vector<MeshBlock::Hex>& cells() const { return hexes; }
+    uint32_t precomputedEdgeCount() const;
+    uint32_t precomputedFaceCount() const;
 
 private:
     std::vector<Vec3> verts;

@@ -318,6 +318,8 @@ int main(int argc, char** argv) {
             meshblock::Mesh meshForCompute(std::move(verts), std::move(cells), params);
             const double globalIdsMs = meshForCompute.precomputeGlobalIds();
             std::cout << "  build global ids: " << globalIdsMs << " ms\n";
+            std::cout << "  source edges:    " << meshForCompute.precomputedEdgeCount() << '\n';
+            std::cout << "  source faces:    " << meshForCompute.precomputedFaceCount() << '\n';
 
             if (writeBlocks) {
                 const auto writeBlocksBegin = std::chrono::steady_clock::now();

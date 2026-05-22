@@ -359,6 +359,10 @@ def parse_mesh_sizes(output):
         stripped = line.strip()
         if stripped.startswith("source vertices:"):
             mesh_size["vertices"] = int(stripped.split(":", 1)[1].strip())
+        elif stripped.startswith("source edges:"):
+            mesh_size["edges"] = int(stripped.split(":", 1)[1].strip())
+        elif stripped.startswith("source faces:"):
+            mesh_size["faces"] = int(stripped.split(":", 1)[1].strip())
         elif stripped.startswith("source cells:"):
             mesh_size["cells"] = int(stripped.split(":", 1)[1].strip())
         elif stripped.startswith("subdivided vertices:"):
@@ -398,6 +402,10 @@ def print_concise_timing(mesh_size, subdivided_size, timings, wall_timings, deta
         print("Mesh")
         if "vertices" in mesh_size:
             print(f"  vertices: {mesh_size['vertices']}")
+        if "edges" in mesh_size:
+            print(f"  edges: {mesh_size['edges']}")
+        if "faces" in mesh_size:
+            print(f"  faces: {mesh_size['faces']}")
         if "cells" in mesh_size:
             print(f"  cells: {mesh_size['cells']}")
     if subdivided_size:

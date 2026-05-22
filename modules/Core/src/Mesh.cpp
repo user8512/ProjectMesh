@@ -801,6 +801,16 @@ double Mesh::precomputeGlobalIds() {
     return elapsedMs(begin, std::chrono::steady_clock::now());
 }
 
+uint32_t Mesh::precomputedEdgeCount() const {
+    const auto* index = static_cast<const GlobalSubdivisionIndex*>(globalSubdivisionIndex.get());
+    return index != nullptr ? index->edgeCount : 0;
+}
+
+uint32_t Mesh::precomputedFaceCount() const {
+    const auto* index = static_cast<const GlobalSubdivisionIndex*>(globalSubdivisionIndex.get());
+    return index != nullptr ? index->faceCount : 0;
+}
+
 void Mesh::saveMeshFile(const std::string& meshFileName) const {
     saveMeshFileRaw(meshFileName, verts, hexes);
 }
