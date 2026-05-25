@@ -1,6 +1,7 @@
 import argparse
 import ctypes
 import json
+import os
 import platform
 import shutil
 import subprocess
@@ -9,7 +10,7 @@ import time
 from pathlib import Path
 
 
-def run_command(cmd, cwd, capture=False, echo=True, print_captured=True):
+def run_command(cmd, cwd, capture=False, echo=True, print_captured=True, env=None):
     if echo:
         print("[run]", " ".join(str(x) for x in cmd))
     if capture:
@@ -20,16 +21,17 @@ def run_command(cmd, cwd, capture=False, echo=True, print_captured=True):
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
+            env=env,
         )
         if print_captured:
             print(result.stdout, end="")
         return result.stdout
 
-    subprocess.run(cmd, cwd=cwd, check=True)
+    subprocess.run(cmd, cwd=cwd, check=True, env=env)
     return ""
 
 
-def timed_run_command(cmd, cwd, capture=False, echo=True, print_captured=True):
+def timed_run_command(cmd, cwd, capture=False, echo=True, print_captured=True, env=None):
     begin = time.perf_counter()
     output = run_command(
         cmd,
@@ -37,6 +39,7 @@ def timed_run_command(cmd, cwd, capture=False, echo=True, print_captured=True):
         capture=capture,
         echo=echo,
         print_captured=print_captured,
+        env=env,
     )
     elapsed_ms = (time.perf_counter() - begin) * 1000.0
     return output, elapsed_ms
@@ -222,6 +225,7 @@ def timed_run_command_with_memory(
     echo=True,
     print_captured=True,
     sample_interval_s=0.5,
+    env=None,
 ):
     if echo:
         print("[run]", " ".join(str(x) for x in cmd))
@@ -236,6 +240,7 @@ def timed_run_command_with_memory(
         text=True,
         stdout=stdout_pipe,
         stderr=stderr_pipe,
+        env=env,
     )
 
     stop_event = threading.Event()
@@ -533,6 +538,11 @@ def main():
         default=0.5,
         help="Seconds between memory samples when --profile-memory is enabled.",
     )
+    parser.add_argument(
+        "--cuda-graph-subdiv",
+        action="store_true",
+        help="Enable the experimental CUDA Graph path for subdivision kernel launch testing.",
+    )
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parents[1]
@@ -626,6 +636,10 @@ def main():
             args.device,
         ]
 
+    command_env = os.environ.copy()
+    if args.cuda_graph_subdiv:
+        command_env["PROJECTMESH_CUDA_GRAPH_SUBDIV"] = "1"
+
     if args.profile_memory:
         output, executable_wall_ms, memory_metrics = timed_run_command_with_memory(
             cmd,
@@ -634,6 +648,7 @@ def main():
             echo=False,
             print_captured=False,
             sample_interval_s=args.memory_sample_interval,
+            env=command_env,
         )
     else:
         output, executable_wall_ms = timed_run_command(
@@ -642,6 +657,7 @@ def main():
             capture=True,
             echo=False,
             print_captured=False,
+            env=command_env,
         )
         memory_metrics = empty_memory_metrics(False, args.memory_sample_interval)
     log_path.write_text(output, encoding="utf-8")
@@ -666,6 +682,7 @@ def main():
         "input": str(input_path),
         "device": args.device,
         "note": "GPU mode enables existing CUDA kernels and uses CUDA MeshBlock subdivision when subdivision profiling/output is requested.",
+        "cuda_graph_subdiv": args.cuda_graph_subdiv,
         "clusters": args.clusters,
         "target_cells_per_block": args.target_cells_per_block,
         "single_block_max_cells": args.single_block_max_cells,

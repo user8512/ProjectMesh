@@ -4,7 +4,9 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -550,6 +552,556 @@ __global__ void localCellsToGlobalKernel(
     cells[cell] = hex;
 }
 
+bool cudaGraphSubdivisionEnabled() {
+    const char* value = std::getenv("PROJECTMESH_CUDA_GRAPH_SUBDIV");
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
+uint32_t cudaGraphMinCellCount() {
+    const char* value = std::getenv("PROJECTMESH_CUDA_GRAPH_MIN_CELLS");
+    if (value == nullptr || value[0] == '\0') {
+        return 100000u;
+    }
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(value, &end, 10);
+    if (end == value) {
+        return 100000u;
+    }
+    return static_cast<uint32_t>(std::min<unsigned long>(
+        parsed,
+        std::numeric_limits<uint32_t>::max()));
+}
+
+bool shouldUseCudaGraphSubdivision(uint32_t cellCount) {
+    return cudaGraphSubdivisionEnabled() && cellCount >= cudaGraphMinCellCount();
+}
+
+struct SubdivisionKernelArgs {
+    const CudaVec3* deviceVerts = nullptr;
+    const CudaVec3* deviceCellPoints = nullptr;
+    const CudaHex* deviceCells = nullptr;
+    const CudaEdge* deviceEdges = nullptr;
+    const uint32_t* deviceVertEdgesOffset = nullptr;
+    const uint32_t* deviceEdgeFacesOffset = nullptr;
+    const uint32_t* deviceFaceCellsOffset = nullptr;
+    const uint32_t* deviceFaceEdgesOffset = nullptr;
+    const uint32_t* deviceCellFacesOffset = nullptr;
+    const int32_t* deviceVertEdges = nullptr;
+    const int32_t* deviceEdgeFaces = nullptr;
+    const int32_t* deviceFaceCells = nullptr;
+    const int32_t* deviceFaceEdges = nullptr;
+    const int32_t* deviceCellFaces = nullptr;
+    const uint8_t* deviceVertOnSurf = nullptr;
+    const uint8_t* deviceEdgeOnSurf = nullptr;
+    const uint8_t* deviceFaceOnSurf = nullptr;
+    const uint32_t* deviceLocalToGlobal = nullptr;
+    CudaVec3* deviceEdgeCenters = nullptr;
+    CudaVec3* deviceFaceCenters = nullptr;
+    CudaVec3* deviceFacePoints = nullptr;
+    CudaVec3* deviceEdgePoints = nullptr;
+    CudaVec3* deviceVertexPoints = nullptr;
+    CudaVec3* deviceOutVerts = nullptr;
+    CudaHex* deviceOutCells = nullptr;
+    uint32_t vertexCount = 0;
+    uint32_t edgeCount = 0;
+    uint32_t faceCount = 0;
+    uint32_t cellCount = 0;
+    uint32_t newVertexCount = 0;
+    uint32_t newCellCount = 0;
+};
+
+void launchPointKernels(const SubdivisionKernelArgs& args, cudaStream_t stream) {
+    constexpr uint32_t threads = 256;
+    computeEdgeCentersKernel<<<blocksFor(args.edgeCount), threads, 0, stream>>>(
+        args.deviceVerts, args.deviceEdges, args.deviceEdgeCenters, args.edgeCount);
+
+    computeFacePointsKernel<<<blocksFor(args.faceCount), threads, 0, stream>>>(
+        args.deviceVerts,
+        args.deviceEdges,
+        args.deviceFaceEdgesOffset,
+        args.deviceFaceEdges,
+        args.deviceFaceCellsOffset,
+        args.deviceFaceCells,
+        args.deviceFaceOnSurf,
+        args.deviceCellPoints,
+        args.deviceFaceCenters,
+        args.deviceFacePoints,
+        args.faceCount);
+
+    computeEdgePointsKernel<<<blocksFor(args.edgeCount), threads, 0, stream>>>(
+        args.deviceEdgeFacesOffset,
+        args.deviceEdgeFaces,
+        args.deviceFaceCellsOffset,
+        args.deviceFaceCells,
+        args.deviceFaceOnSurf,
+        args.deviceEdgeOnSurf,
+        args.deviceEdgeCenters,
+        args.deviceFacePoints,
+        args.deviceCellPoints,
+        args.deviceEdgePoints,
+        args.edgeCount);
+
+    computeVertexPointsKernel<<<blocksFor(args.vertexCount), threads, 0, stream>>>(
+        args.deviceVerts,
+        args.deviceVertEdgesOffset,
+        args.deviceVertEdges,
+        args.deviceEdgeFacesOffset,
+        args.deviceEdgeFaces,
+        args.deviceFaceCellsOffset,
+        args.deviceFaceCells,
+        args.deviceVertOnSurf,
+        args.deviceEdgeOnSurf,
+        args.deviceFaceOnSurf,
+        args.deviceEdgeCenters,
+        args.deviceEdgePoints,
+        args.deviceFacePoints,
+        args.deviceCellPoints,
+        args.deviceVertexPoints,
+        args.vertexCount);
+
+    assembleVerticesKernel<<<blocksFor(args.newVertexCount), threads, 0, stream>>>(
+        args.deviceVertexPoints,
+        args.deviceEdgePoints,
+        args.deviceFacePoints,
+        args.deviceCellPoints,
+        args.deviceOutVerts,
+        args.vertexCount,
+        args.edgeCount,
+        args.faceCount,
+        args.cellCount);
+}
+
+template <std::size_t N>
+cudaGraphNode_t addKernelNode(cudaGraph_t graph,
+                              const std::vector<cudaGraphNode_t>& dependencies,
+                              const void* kernel,
+                              uint32_t itemCount,
+                              std::array<void*, N>& kernelArgs,
+                              const char* name) {
+    cudaKernelNodeParams params{};
+    params.func = const_cast<void*>(kernel);
+    params.gridDim = dim3(blocksFor(itemCount), 1, 1);
+    params.blockDim = dim3(256, 1, 1);
+    params.sharedMemBytes = 0;
+    params.kernelParams = kernelArgs.data();
+
+    cudaGraphNode_t node = nullptr;
+    checkCuda(cudaGraphAddKernelNode(
+                  &node,
+                  graph,
+                  dependencies.empty() ? nullptr : dependencies.data(),
+                  dependencies.size(),
+                  &params),
+              name);
+    return node;
+}
+
+template <std::size_t N>
+cudaKernelNodeParams makeKernelParams(const void* kernel,
+                                      uint32_t itemCount,
+                                      std::array<void*, N>& kernelArgs) {
+    cudaKernelNodeParams params{};
+    params.func = const_cast<void*>(kernel);
+    params.gridDim = dim3(blocksFor(itemCount), 1, 1);
+    params.blockDim = dim3(256, 1, 1);
+    params.sharedMemBytes = 0;
+    params.kernelParams = kernelArgs.data();
+    return params;
+}
+
+template <std::size_t N>
+cudaError_t setKernelNodeParams(cudaGraphExec_t exec,
+                                cudaGraphNode_t node,
+                                const void* kernel,
+                                uint32_t itemCount,
+                                std::array<void*, N>& kernelArgs) {
+    cudaKernelNodeParams params = makeKernelParams(kernel, itemCount, kernelArgs);
+    return cudaGraphExecKernelNodeSetParams(exec, node, &params);
+}
+
+struct PointGraphExecCache {
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    cudaGraphNode_t edgeCenterNode = nullptr;
+    cudaGraphNode_t facePointNode = nullptr;
+    cudaGraphNode_t edgePointNode = nullptr;
+    cudaGraphNode_t vertexPointNode = nullptr;
+    cudaGraphNode_t assembleNode = nullptr;
+
+    ~PointGraphExecCache() {
+        reset();
+    }
+
+    void reset() {
+        if (exec != nullptr) {
+            cudaGraphExecDestroy(exec);
+            exec = nullptr;
+        }
+        if (graph != nullptr) {
+            cudaGraphDestroy(graph);
+            graph = nullptr;
+        }
+        edgeCenterNode = nullptr;
+        facePointNode = nullptr;
+        edgePointNode = nullptr;
+        vertexPointNode = nullptr;
+        assembleNode = nullptr;
+    }
+
+    void instantiate(const SubdivisionKernelArgs& args) {
+        reset();
+        checkCuda(cudaGraphCreate(&graph, 0), "cudaGraphCreate subdivision point");
+        std::array<void*, 4> edgeCenterArgs{
+            const_cast<CudaVec3**>(&args.deviceVerts),
+            const_cast<CudaEdge**>(&args.deviceEdges),
+            const_cast<CudaVec3**>(&args.deviceEdgeCenters),
+            &const_cast<SubdivisionKernelArgs&>(args).edgeCount,
+        };
+        edgeCenterNode = addKernelNode(
+            graph, {}, reinterpret_cast<const void*>(computeEdgeCentersKernel),
+            args.edgeCount, edgeCenterArgs, "cudaGraph add computeEdgeCentersKernel");
+
+        std::array<void*, 11> facePointArgs{
+            const_cast<CudaVec3**>(&args.deviceVerts),
+            const_cast<CudaEdge**>(&args.deviceEdges),
+            const_cast<uint32_t**>(&args.deviceFaceEdgesOffset),
+            const_cast<int32_t**>(&args.deviceFaceEdges),
+            const_cast<uint32_t**>(&args.deviceFaceCellsOffset),
+            const_cast<int32_t**>(&args.deviceFaceCells),
+            const_cast<uint8_t**>(&args.deviceFaceOnSurf),
+            const_cast<CudaVec3**>(&args.deviceCellPoints),
+            const_cast<CudaVec3**>(&args.deviceFaceCenters),
+            const_cast<CudaVec3**>(&args.deviceFacePoints),
+            &const_cast<SubdivisionKernelArgs&>(args).faceCount,
+        };
+        facePointNode = addKernelNode(
+            graph, {}, reinterpret_cast<const void*>(computeFacePointsKernel),
+            args.faceCount, facePointArgs, "cudaGraph add computeFacePointsKernel");
+
+        std::array<void*, 11> edgePointArgs{
+            const_cast<uint32_t**>(&args.deviceEdgeFacesOffset),
+            const_cast<int32_t**>(&args.deviceEdgeFaces),
+            const_cast<uint32_t**>(&args.deviceFaceCellsOffset),
+            const_cast<int32_t**>(&args.deviceFaceCells),
+            const_cast<uint8_t**>(&args.deviceFaceOnSurf),
+            const_cast<uint8_t**>(&args.deviceEdgeOnSurf),
+            const_cast<CudaVec3**>(&args.deviceEdgeCenters),
+            const_cast<CudaVec3**>(&args.deviceFacePoints),
+            const_cast<CudaVec3**>(&args.deviceCellPoints),
+            const_cast<CudaVec3**>(&args.deviceEdgePoints),
+            &const_cast<SubdivisionKernelArgs&>(args).edgeCount,
+        };
+        edgePointNode = addKernelNode(
+            graph, {edgeCenterNode, facePointNode}, reinterpret_cast<const void*>(computeEdgePointsKernel),
+            args.edgeCount, edgePointArgs, "cudaGraph add computeEdgePointsKernel");
+
+        std::array<void*, 16> vertexPointArgs{
+            const_cast<CudaVec3**>(&args.deviceVerts),
+            const_cast<uint32_t**>(&args.deviceVertEdgesOffset),
+            const_cast<int32_t**>(&args.deviceVertEdges),
+            const_cast<uint32_t**>(&args.deviceEdgeFacesOffset),
+            const_cast<int32_t**>(&args.deviceEdgeFaces),
+            const_cast<uint32_t**>(&args.deviceFaceCellsOffset),
+            const_cast<int32_t**>(&args.deviceFaceCells),
+            const_cast<uint8_t**>(&args.deviceVertOnSurf),
+            const_cast<uint8_t**>(&args.deviceEdgeOnSurf),
+            const_cast<uint8_t**>(&args.deviceFaceOnSurf),
+            const_cast<CudaVec3**>(&args.deviceEdgeCenters),
+            const_cast<CudaVec3**>(&args.deviceEdgePoints),
+            const_cast<CudaVec3**>(&args.deviceFacePoints),
+            const_cast<CudaVec3**>(&args.deviceCellPoints),
+            const_cast<CudaVec3**>(&args.deviceVertexPoints),
+            &const_cast<SubdivisionKernelArgs&>(args).vertexCount,
+        };
+        vertexPointNode = addKernelNode(
+            graph, {edgeCenterNode, facePointNode, edgePointNode},
+            reinterpret_cast<const void*>(computeVertexPointsKernel),
+            args.vertexCount, vertexPointArgs, "cudaGraph add computeVertexPointsKernel");
+
+        std::array<void*, 9> assembleArgs{
+            const_cast<CudaVec3**>(&args.deviceVertexPoints),
+            const_cast<CudaVec3**>(&args.deviceEdgePoints),
+            const_cast<CudaVec3**>(&args.deviceFacePoints),
+            const_cast<CudaVec3**>(&args.deviceCellPoints),
+            const_cast<CudaVec3**>(&args.deviceOutVerts),
+            &const_cast<SubdivisionKernelArgs&>(args).vertexCount,
+            &const_cast<SubdivisionKernelArgs&>(args).edgeCount,
+            &const_cast<SubdivisionKernelArgs&>(args).faceCount,
+            &const_cast<SubdivisionKernelArgs&>(args).cellCount,
+        };
+        assembleNode = addKernelNode(
+            graph, {vertexPointNode}, reinterpret_cast<const void*>(assembleVerticesKernel),
+            args.newVertexCount, assembleArgs, "cudaGraph add assembleVerticesKernel");
+
+        checkCuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0),
+                  "cudaGraphInstantiate subdivision point");
+    }
+
+    cudaError_t update(const SubdivisionKernelArgs& args) {
+        std::array<void*, 4> edgeCenterArgs{
+            const_cast<CudaVec3**>(&args.deviceVerts),
+            const_cast<CudaEdge**>(&args.deviceEdges),
+            const_cast<CudaVec3**>(&args.deviceEdgeCenters),
+            &const_cast<SubdivisionKernelArgs&>(args).edgeCount,
+        };
+        cudaError_t error = setKernelNodeParams(
+            exec, edgeCenterNode, reinterpret_cast<const void*>(computeEdgeCentersKernel),
+            args.edgeCount, edgeCenterArgs);
+        if (error != cudaSuccess) return error;
+
+        std::array<void*, 11> facePointArgs{
+            const_cast<CudaVec3**>(&args.deviceVerts),
+            const_cast<CudaEdge**>(&args.deviceEdges),
+            const_cast<uint32_t**>(&args.deviceFaceEdgesOffset),
+            const_cast<int32_t**>(&args.deviceFaceEdges),
+            const_cast<uint32_t**>(&args.deviceFaceCellsOffset),
+            const_cast<int32_t**>(&args.deviceFaceCells),
+            const_cast<uint8_t**>(&args.deviceFaceOnSurf),
+            const_cast<CudaVec3**>(&args.deviceCellPoints),
+            const_cast<CudaVec3**>(&args.deviceFaceCenters),
+            const_cast<CudaVec3**>(&args.deviceFacePoints),
+            &const_cast<SubdivisionKernelArgs&>(args).faceCount,
+        };
+        error = setKernelNodeParams(
+            exec, facePointNode, reinterpret_cast<const void*>(computeFacePointsKernel),
+            args.faceCount, facePointArgs);
+        if (error != cudaSuccess) return error;
+
+        std::array<void*, 11> edgePointArgs{
+            const_cast<uint32_t**>(&args.deviceEdgeFacesOffset),
+            const_cast<int32_t**>(&args.deviceEdgeFaces),
+            const_cast<uint32_t**>(&args.deviceFaceCellsOffset),
+            const_cast<int32_t**>(&args.deviceFaceCells),
+            const_cast<uint8_t**>(&args.deviceFaceOnSurf),
+            const_cast<uint8_t**>(&args.deviceEdgeOnSurf),
+            const_cast<CudaVec3**>(&args.deviceEdgeCenters),
+            const_cast<CudaVec3**>(&args.deviceFacePoints),
+            const_cast<CudaVec3**>(&args.deviceCellPoints),
+            const_cast<CudaVec3**>(&args.deviceEdgePoints),
+            &const_cast<SubdivisionKernelArgs&>(args).edgeCount,
+        };
+        error = setKernelNodeParams(
+            exec, edgePointNode, reinterpret_cast<const void*>(computeEdgePointsKernel),
+            args.edgeCount, edgePointArgs);
+        if (error != cudaSuccess) return error;
+
+        std::array<void*, 16> vertexPointArgs{
+            const_cast<CudaVec3**>(&args.deviceVerts),
+            const_cast<uint32_t**>(&args.deviceVertEdgesOffset),
+            const_cast<int32_t**>(&args.deviceVertEdges),
+            const_cast<uint32_t**>(&args.deviceEdgeFacesOffset),
+            const_cast<int32_t**>(&args.deviceEdgeFaces),
+            const_cast<uint32_t**>(&args.deviceFaceCellsOffset),
+            const_cast<int32_t**>(&args.deviceFaceCells),
+            const_cast<uint8_t**>(&args.deviceVertOnSurf),
+            const_cast<uint8_t**>(&args.deviceEdgeOnSurf),
+            const_cast<uint8_t**>(&args.deviceFaceOnSurf),
+            const_cast<CudaVec3**>(&args.deviceEdgeCenters),
+            const_cast<CudaVec3**>(&args.deviceEdgePoints),
+            const_cast<CudaVec3**>(&args.deviceFacePoints),
+            const_cast<CudaVec3**>(&args.deviceCellPoints),
+            const_cast<CudaVec3**>(&args.deviceVertexPoints),
+            &const_cast<SubdivisionKernelArgs&>(args).vertexCount,
+        };
+        error = setKernelNodeParams(
+            exec, vertexPointNode, reinterpret_cast<const void*>(computeVertexPointsKernel),
+            args.vertexCount, vertexPointArgs);
+        if (error != cudaSuccess) return error;
+
+        std::array<void*, 9> assembleArgs{
+            const_cast<CudaVec3**>(&args.deviceVertexPoints),
+            const_cast<CudaVec3**>(&args.deviceEdgePoints),
+            const_cast<CudaVec3**>(&args.deviceFacePoints),
+            const_cast<CudaVec3**>(&args.deviceCellPoints),
+            const_cast<CudaVec3**>(&args.deviceOutVerts),
+            &const_cast<SubdivisionKernelArgs&>(args).vertexCount,
+            &const_cast<SubdivisionKernelArgs&>(args).edgeCount,
+            &const_cast<SubdivisionKernelArgs&>(args).faceCount,
+            &const_cast<SubdivisionKernelArgs&>(args).cellCount,
+        };
+        return setKernelNodeParams(
+            exec, assembleNode, reinterpret_cast<const void*>(assembleVerticesKernel),
+            args.newVertexCount, assembleArgs);
+    }
+
+    void launch(const SubdivisionKernelArgs& args) {
+        if (exec == nullptr) {
+            instantiate(args);
+        } else {
+            const cudaError_t updateError = update(args);
+            if (updateError != cudaSuccess) {
+                reset();
+                instantiate(args);
+            }
+        }
+        checkCuda(cudaGraphLaunch(exec, 0), "cudaGraphLaunch subdivision point");
+        checkCuda(cudaStreamSynchronize(0), "CUDA graph subdivision point");
+    }
+};
+
+struct TopologyGraphExecCache {
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    cudaGraphNode_t childCellNode = nullptr;
+    cudaGraphNode_t localToGlobalNode = nullptr;
+    bool hasLocalToGlobal = false;
+
+    ~TopologyGraphExecCache() {
+        reset();
+    }
+
+    void reset() {
+        if (exec != nullptr) {
+            cudaGraphExecDestroy(exec);
+            exec = nullptr;
+        }
+        if (graph != nullptr) {
+            cudaGraphDestroy(graph);
+            graph = nullptr;
+        }
+        childCellNode = nullptr;
+        localToGlobalNode = nullptr;
+        hasLocalToGlobal = false;
+    }
+
+    void instantiate(const SubdivisionKernelArgs& args) {
+        reset();
+        hasLocalToGlobal = args.deviceLocalToGlobal != nullptr;
+        checkCuda(cudaGraphCreate(&graph, 0), "cudaGraphCreate subdivision topology");
+        std::array<void*, 11> childCellArgs{
+            const_cast<CudaHex**>(&args.deviceCells),
+            const_cast<CudaEdge**>(&args.deviceEdges),
+            const_cast<uint32_t**>(&args.deviceCellFacesOffset),
+            const_cast<int32_t**>(&args.deviceCellFaces),
+            const_cast<uint32_t**>(&args.deviceFaceEdgesOffset),
+            const_cast<int32_t**>(&args.deviceFaceEdges),
+            const_cast<CudaHex**>(&args.deviceOutCells),
+            &const_cast<SubdivisionKernelArgs&>(args).vertexCount,
+            &const_cast<SubdivisionKernelArgs&>(args).edgeCount,
+            &const_cast<SubdivisionKernelArgs&>(args).faceCount,
+            &const_cast<SubdivisionKernelArgs&>(args).cellCount,
+        };
+        childCellNode = addKernelNode(
+            graph, {}, reinterpret_cast<const void*>(buildChildCellsKernel),
+            args.newCellCount, childCellArgs, "cudaGraph add buildChildCellsKernel");
+
+        if (args.deviceLocalToGlobal != nullptr) {
+            std::array<void*, 3> localToGlobalArgs{
+                const_cast<CudaHex**>(&args.deviceOutCells),
+                const_cast<uint32_t**>(&args.deviceLocalToGlobal),
+                &const_cast<SubdivisionKernelArgs&>(args).newCellCount,
+            };
+            localToGlobalNode = addKernelNode(
+                graph, {childCellNode}, reinterpret_cast<const void*>(localCellsToGlobalKernel),
+                args.newCellCount, localToGlobalArgs, "cudaGraph add localCellsToGlobalKernel");
+        }
+
+        checkCuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0),
+                  "cudaGraphInstantiate subdivision topology");
+    }
+
+    cudaError_t update(const SubdivisionKernelArgs& args) {
+        if (hasLocalToGlobal != (args.deviceLocalToGlobal != nullptr)) {
+            return cudaErrorGraphExecUpdateFailure;
+        }
+
+        std::array<void*, 11> childCellArgs{
+            const_cast<CudaHex**>(&args.deviceCells),
+            const_cast<CudaEdge**>(&args.deviceEdges),
+            const_cast<uint32_t**>(&args.deviceCellFacesOffset),
+            const_cast<int32_t**>(&args.deviceCellFaces),
+            const_cast<uint32_t**>(&args.deviceFaceEdgesOffset),
+            const_cast<int32_t**>(&args.deviceFaceEdges),
+            const_cast<CudaHex**>(&args.deviceOutCells),
+            &const_cast<SubdivisionKernelArgs&>(args).vertexCount,
+            &const_cast<SubdivisionKernelArgs&>(args).edgeCount,
+            &const_cast<SubdivisionKernelArgs&>(args).faceCount,
+            &const_cast<SubdivisionKernelArgs&>(args).cellCount,
+        };
+        cudaError_t error = setKernelNodeParams(
+            exec, childCellNode, reinterpret_cast<const void*>(buildChildCellsKernel),
+            args.newCellCount, childCellArgs);
+        if (error != cudaSuccess || !hasLocalToGlobal) {
+            return error;
+        }
+
+        std::array<void*, 3> localToGlobalArgs{
+            const_cast<CudaHex**>(&args.deviceOutCells),
+            const_cast<uint32_t**>(&args.deviceLocalToGlobal),
+            &const_cast<SubdivisionKernelArgs&>(args).newCellCount,
+        };
+        return setKernelNodeParams(
+            exec, localToGlobalNode, reinterpret_cast<const void*>(localCellsToGlobalKernel),
+            args.newCellCount, localToGlobalArgs);
+    }
+
+    void launch(const SubdivisionKernelArgs& args) {
+        if (exec == nullptr || hasLocalToGlobal != (args.deviceLocalToGlobal != nullptr)) {
+            instantiate(args);
+        } else {
+            const cudaError_t updateError = update(args);
+            if (updateError != cudaSuccess) {
+                reset();
+                instantiate(args);
+            }
+        }
+        checkCuda(cudaGraphLaunch(exec, 0), "cudaGraphLaunch subdivision topology");
+        checkCuda(cudaStreamSynchronize(0), "CUDA graph subdivision topology");
+    }
+};
+
+void launchPointGraph(const SubdivisionKernelArgs& args) {
+    thread_local PointGraphExecCache cache;
+    cache.launch(args);
+}
+
+void launchTopologyGraph(const SubdivisionKernelArgs& args) {
+    thread_local TopologyGraphExecCache cache;
+    cache.launch(args);
+}
+
+void launchTopologyKernels(const SubdivisionKernelArgs& args, cudaStream_t stream) {
+    constexpr uint32_t threads = 256;
+    buildChildCellsKernel<<<blocksFor(args.newCellCount), threads, 0, stream>>>(
+        args.deviceCells,
+        args.deviceEdges,
+        args.deviceCellFacesOffset,
+        args.deviceCellFaces,
+        args.deviceFaceEdgesOffset,
+        args.deviceFaceEdges,
+        args.deviceOutCells,
+        args.vertexCount,
+        args.edgeCount,
+        args.faceCount,
+        args.cellCount);
+    if (args.deviceLocalToGlobal != nullptr) {
+        localCellsToGlobalKernel<<<blocksFor(args.newCellCount), threads, 0, stream>>>(
+            args.deviceOutCells,
+            args.deviceLocalToGlobal,
+            args.newCellCount);
+    }
+}
+
+void runPointStage(const SubdivisionKernelArgs& args, bool useGraph) {
+    if (!useGraph) {
+        launchPointKernels(args, 0);
+        checkCuda(cudaGetLastError(), "CUDA subdivision point launch");
+        checkCuda(cudaStreamSynchronize(0), "CUDA subdivision point sync");
+        return;
+    }
+    launchPointGraph(args);
+}
+
+void runTopologyStage(const SubdivisionKernelArgs& args, bool useGraph) {
+    if (!useGraph) {
+        launchTopologyKernels(args, 0);
+        checkCuda(cudaGetLastError(), "CUDA subdivision topology launch");
+        checkCuda(cudaStreamSynchronize(0), "CUDA subdivision topology sync");
+        return;
+    }
+    launchTopologyGraph(args);
+}
+
 MeshBlockSubdivisionResult catmullClarkSubdivideCudaRawDeviceResident(
     const MeshBlock& block,
     const MeshBlockDeviceConnectivity& cache,
@@ -614,99 +1166,50 @@ MeshBlockSubdivisionResult catmullClarkSubdivideCudaRawDeviceResident(
                       "cudaMemcpy localToGlobal");
         }
 
-        constexpr uint32_t threads = 256;
+        const bool useCudaGraph = shouldUseCudaGraphSubdivision(cellCount);
+        SubdivisionKernelArgs kernelArgs;
+        kernelArgs.deviceVerts = deviceVerts;
+        kernelArgs.deviceCellPoints = deviceCellPoints;
+        kernelArgs.deviceCells = deviceCells;
+        kernelArgs.deviceEdges = deviceEdges;
+        kernelArgs.deviceVertEdgesOffset = deviceVertEdgesOffset;
+        kernelArgs.deviceEdgeFacesOffset = deviceEdgeFacesOffset;
+        kernelArgs.deviceFaceCellsOffset = deviceFaceCellsOffset;
+        kernelArgs.deviceFaceEdgesOffset = deviceFaceEdgesOffset;
+        kernelArgs.deviceCellFacesOffset = deviceCellFacesOffset;
+        kernelArgs.deviceVertEdges = deviceVertEdges;
+        kernelArgs.deviceEdgeFaces = deviceEdgeFaces;
+        kernelArgs.deviceFaceCells = deviceFaceCells;
+        kernelArgs.deviceFaceEdges = deviceFaceEdges;
+        kernelArgs.deviceCellFaces = deviceCellFaces;
+        kernelArgs.deviceVertOnSurf = deviceVertOnSurf;
+        kernelArgs.deviceEdgeOnSurf = deviceEdgeOnSurf;
+        kernelArgs.deviceFaceOnSurf = deviceFaceOnSurf;
+        kernelArgs.deviceLocalToGlobal = deviceLocalToGlobal;
+        kernelArgs.deviceEdgeCenters = deviceEdgeCenters;
+        kernelArgs.deviceFaceCenters = deviceFaceCenters;
+        kernelArgs.deviceFacePoints = deviceFacePoints;
+        kernelArgs.deviceEdgePoints = deviceEdgePoints;
+        kernelArgs.deviceVertexPoints = deviceVertexPoints;
+        kernelArgs.deviceOutVerts = deviceOutVerts;
+        kernelArgs.deviceOutCells = deviceOutCells;
+        kernelArgs.vertexCount = vertexCount;
+        kernelArgs.edgeCount = edgeCount;
+        kernelArgs.faceCount = faceCount;
+        kernelArgs.cellCount = cellCount;
+        kernelArgs.newVertexCount = newVertexCount;
+        kernelArgs.newCellCount = newCellCount;
+
         const auto pointBegin = std::chrono::steady_clock::now();
         localTiming.pointComputeBeginTime = pointBegin;
 
-        computeEdgeCentersKernel<<<blocksFor(edgeCount), threads>>>(
-            deviceVerts, deviceEdges, deviceEdgeCenters, edgeCount);
-        checkCuda(cudaGetLastError(), "computeEdgeCentersKernel launch");
-
-        computeFacePointsKernel<<<blocksFor(faceCount), threads>>>(
-            deviceVerts,
-            deviceEdges,
-            deviceFaceEdgesOffset,
-            deviceFaceEdges,
-            deviceFaceCellsOffset,
-            deviceFaceCells,
-            deviceFaceOnSurf,
-            deviceCellPoints,
-            deviceFaceCenters,
-            deviceFacePoints,
-            faceCount);
-        checkCuda(cudaGetLastError(), "computeFacePointsKernel launch");
-
-        computeEdgePointsKernel<<<blocksFor(edgeCount), threads>>>(
-            deviceEdgeFacesOffset,
-            deviceEdgeFaces,
-            deviceFaceCellsOffset,
-            deviceFaceCells,
-            deviceFaceOnSurf,
-            deviceEdgeOnSurf,
-            deviceEdgeCenters,
-            deviceFacePoints,
-            deviceCellPoints,
-            deviceEdgePoints,
-            edgeCount);
-        checkCuda(cudaGetLastError(), "computeEdgePointsKernel launch");
-
-        computeVertexPointsKernel<<<blocksFor(vertexCount), threads>>>(
-            deviceVerts,
-            deviceVertEdgesOffset,
-            deviceVertEdges,
-            deviceEdgeFacesOffset,
-            deviceEdgeFaces,
-            deviceFaceCellsOffset,
-            deviceFaceCells,
-            deviceVertOnSurf,
-            deviceEdgeOnSurf,
-            deviceFaceOnSurf,
-            deviceEdgeCenters,
-            deviceEdgePoints,
-            deviceFacePoints,
-            deviceCellPoints,
-            deviceVertexPoints,
-            vertexCount);
-        checkCuda(cudaGetLastError(), "computeVertexPointsKernel launch");
-
-        assembleVerticesKernel<<<blocksFor(newVertexCount), threads>>>(
-            deviceVertexPoints,
-            deviceEdgePoints,
-            deviceFacePoints,
-            deviceCellPoints,
-            deviceOutVerts,
-            vertexCount,
-            edgeCount,
-            faceCount,
-            cellCount);
-        checkCuda(cudaGetLastError(), "assembleVerticesKernel launch");
-        checkCuda(cudaStreamSynchronize(0), "CUDA subdivision point sync");
+        runPointStage(kernelArgs, useCudaGraph);
         const auto pointEnd = std::chrono::steady_clock::now();
         localTiming.pointComputeEndTime = pointEnd;
         localTiming.pointComputeMs = elapsedMs(pointBegin, pointEnd);
 
         const auto topologyBegin = std::chrono::steady_clock::now();
-        buildChildCellsKernel<<<blocksFor(newCellCount), threads>>>(
-            deviceCells,
-            deviceEdges,
-            deviceCellFacesOffset,
-            deviceCellFaces,
-            deviceFaceEdgesOffset,
-            deviceFaceEdges,
-            deviceOutCells,
-            vertexCount,
-            edgeCount,
-            faceCount,
-            cellCount);
-        checkCuda(cudaGetLastError(), "buildChildCellsKernel launch");
-        if (deviceLocalToGlobal != nullptr) {
-            localCellsToGlobalKernel<<<blocksFor(newCellCount), threads>>>(
-                deviceOutCells,
-                deviceLocalToGlobal,
-                newCellCount);
-            checkCuda(cudaGetLastError(), "localCellsToGlobalKernel launch");
-        }
-        checkCuda(cudaStreamSynchronize(0), "CUDA subdivision topology sync");
+        runTopologyStage(kernelArgs, useCudaGraph);
         const auto topologyEnd = std::chrono::steady_clock::now();
         localTiming.childTopologyMs = elapsedMs(topologyBegin, topologyEnd);
 
@@ -867,103 +1370,50 @@ MeshBlockSubdivisionResult catmullClarkSubdivideCudaRawImpl(
                       "cudaMemcpy localToGlobal");
         }
 
-        constexpr uint32_t threads = 256;
-        const auto blocksFor = [](uint32_t n) {
-            return static_cast<uint32_t>((n + 255u) / 256u);
-        };
+        const bool useCudaGraph = shouldUseCudaGraphSubdivision(cellCount);
+        SubdivisionKernelArgs kernelArgs;
+        kernelArgs.deviceVerts = deviceVerts;
+        kernelArgs.deviceCellPoints = deviceCellPoints;
+        kernelArgs.deviceCells = deviceCells;
+        kernelArgs.deviceEdges = deviceEdges;
+        kernelArgs.deviceVertEdgesOffset = deviceVertEdgesOffset;
+        kernelArgs.deviceEdgeFacesOffset = deviceEdgeFacesOffset;
+        kernelArgs.deviceFaceCellsOffset = deviceFaceCellsOffset;
+        kernelArgs.deviceFaceEdgesOffset = deviceFaceEdgesOffset;
+        kernelArgs.deviceCellFacesOffset = deviceCellFacesOffset;
+        kernelArgs.deviceVertEdges = deviceVertEdges;
+        kernelArgs.deviceEdgeFaces = deviceEdgeFaces;
+        kernelArgs.deviceFaceCells = deviceFaceCells;
+        kernelArgs.deviceFaceEdges = deviceFaceEdges;
+        kernelArgs.deviceCellFaces = deviceCellFaces;
+        kernelArgs.deviceVertOnSurf = deviceVertOnSurf;
+        kernelArgs.deviceEdgeOnSurf = deviceEdgeOnSurf;
+        kernelArgs.deviceFaceOnSurf = deviceFaceOnSurf;
+        kernelArgs.deviceLocalToGlobal = deviceLocalToGlobal;
+        kernelArgs.deviceEdgeCenters = deviceEdgeCenters;
+        kernelArgs.deviceFaceCenters = deviceFaceCenters;
+        kernelArgs.deviceFacePoints = deviceFacePoints;
+        kernelArgs.deviceEdgePoints = deviceEdgePoints;
+        kernelArgs.deviceVertexPoints = deviceVertexPoints;
+        kernelArgs.deviceOutVerts = deviceOutVerts;
+        kernelArgs.deviceOutCells = deviceOutCells;
+        kernelArgs.vertexCount = vertexCount;
+        kernelArgs.edgeCount = edgeCount;
+        kernelArgs.faceCount = faceCount;
+        kernelArgs.cellCount = cellCount;
+        kernelArgs.newVertexCount = newVertexCount;
+        kernelArgs.newCellCount = newCellCount;
 
         const auto pointBegin = std::chrono::steady_clock::now();
         localTiming.pointComputeBeginTime = pointBegin;
 
-        computeEdgeCentersKernel<<<blocksFor(edgeCount), threads>>>(
-            deviceVerts, deviceEdges, deviceEdgeCenters, edgeCount);
-        checkCuda(cudaGetLastError(), "computeEdgeCentersKernel launch");
-
-        computeFacePointsKernel<<<blocksFor(faceCount), threads>>>(
-            deviceVerts,
-            deviceEdges,
-            deviceFaceEdgesOffset,
-            deviceFaceEdges,
-            deviceFaceCellsOffset,
-            deviceFaceCells,
-            deviceFaceOnSurf,
-            deviceCellPoints,
-            deviceFaceCenters,
-            deviceFacePoints,
-            faceCount);
-        checkCuda(cudaGetLastError(), "computeFacePointsKernel launch");
-
-        computeEdgePointsKernel<<<blocksFor(edgeCount), threads>>>(
-            deviceEdgeFacesOffset,
-            deviceEdgeFaces,
-            deviceFaceCellsOffset,
-            deviceFaceCells,
-            deviceFaceOnSurf,
-            deviceEdgeOnSurf,
-            deviceEdgeCenters,
-            deviceFacePoints,
-            deviceCellPoints,
-            deviceEdgePoints,
-            edgeCount);
-        checkCuda(cudaGetLastError(), "computeEdgePointsKernel launch");
-
-        computeVertexPointsKernel<<<blocksFor(vertexCount), threads>>>(
-            deviceVerts,
-            deviceVertEdgesOffset,
-            deviceVertEdges,
-            deviceEdgeFacesOffset,
-            deviceEdgeFaces,
-            deviceFaceCellsOffset,
-            deviceFaceCells,
-            deviceVertOnSurf,
-            deviceEdgeOnSurf,
-            deviceFaceOnSurf,
-            deviceEdgeCenters,
-            deviceEdgePoints,
-            deviceFacePoints,
-            deviceCellPoints,
-            deviceVertexPoints,
-            vertexCount);
-        checkCuda(cudaGetLastError(), "computeVertexPointsKernel launch");
-
-        assembleVerticesKernel<<<blocksFor(newVertexCount), threads>>>(
-            deviceVertexPoints,
-            deviceEdgePoints,
-            deviceFacePoints,
-            deviceCellPoints,
-            deviceOutVerts,
-            vertexCount,
-            edgeCount,
-            faceCount,
-            cellCount);
-        checkCuda(cudaGetLastError(), "assembleVerticesKernel launch");
-        checkCuda(cudaStreamSynchronize(0), "CUDA subdivision point sync");
+        runPointStage(kernelArgs, useCudaGraph);
         const auto pointEnd = std::chrono::steady_clock::now();
         localTiming.pointComputeEndTime = pointEnd;
         localTiming.pointComputeMs = elapsedMs(pointBegin, pointEnd);
 
         const auto topologyBegin = std::chrono::steady_clock::now();
-        buildChildCellsKernel<<<blocksFor(newCellCount), threads>>>(
-            deviceCells,
-            deviceEdges,
-            deviceCellFacesOffset,
-            deviceCellFaces,
-            deviceFaceEdgesOffset,
-            deviceFaceEdges,
-            deviceOutCells,
-            vertexCount,
-            edgeCount,
-            faceCount,
-            cellCount);
-        checkCuda(cudaGetLastError(), "buildChildCellsKernel launch");
-        if (deviceLocalToGlobal != nullptr) {
-            localCellsToGlobalKernel<<<blocksFor(newCellCount), threads>>>(
-                deviceOutCells,
-                deviceLocalToGlobal,
-                newCellCount);
-            checkCuda(cudaGetLastError(), "localCellsToGlobalKernel launch");
-        }
-        checkCuda(cudaStreamSynchronize(0), "CUDA subdivision topology sync");
+        runTopologyStage(kernelArgs, useCudaGraph);
         const auto topologyEnd = std::chrono::steady_clock::now();
         localTiming.childTopologyMs = elapsedMs(topologyBegin, topologyEnd);
 

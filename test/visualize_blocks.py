@@ -119,6 +119,41 @@ def build_global_core_grid(mesh_files):
     return grid
 
 
+def distinct_block_colors(count):
+    palette64 = [
+        "#e6194b", "#3cb44b", "#4363d8", "#f58231",
+        "#911eb4", "#46f0f0", "#f032e6", "#bcf60c",
+        "#fabebe", "#008080", "#e6beff", "#9a6324",
+        "#fffac8", "#800000", "#aaffc3", "#808000",
+        "#ffd8b1", "#000075", "#808080", "#ffe119",
+        "#a6cee3", "#1f78b4", "#b2df8a", "#33a02c",
+        "#fb9a99", "#e31a1c", "#fdbf6f", "#ff7f00",
+        "#cab2d6", "#6a3d9a", "#ffff99", "#b15928",
+        "#8dd3c7", "#ffffb3", "#bebada", "#fb8072",
+        "#80b1d3", "#fdb462", "#b3de69", "#fccde5",
+        "#d9d9d9", "#bc80bd", "#ccebc5", "#ffed6f",
+        "#1b9e77", "#d95f02", "#7570b3", "#e7298a",
+        "#66a61e", "#e6ab02", "#a6761d", "#666666",
+        "#7fc97f", "#beaed4", "#fdc086", "#ffff33",
+        "#386cb0", "#f0027f", "#bf5b17", "#006d2c",
+        "#08519c", "#a50f15", "#54278f", "#f16913",
+    ]
+    if count <= 0:
+        return ["#4e79a7"]
+    if count <= len(palette64):
+        return palette64[:count]
+
+    colors = []
+    colors.extend(palette64)
+    # Deterministic fallback for cases above 64 blocks. The first 64 entries remain fixed.
+    for i in range(len(palette64), count):
+        r = (73 * i + 47) % 256
+        g = (151 * i + 101) % 256
+        b = (199 * i + 173) % 256
+        colors.append(f"#{r:02x}{g:02x}{b:02x}")
+    return colors
+
+
 def add_block(plotter, grid, title, show_edges):
     labels = grid.cell_data["block_label"]
     core_ids = np.flatnonzero(labels == 1)
@@ -147,12 +182,13 @@ def add_global_partition(plotter, grid, title, show_edges):
     unique_block_ids = np.unique(block_ids)
     max_block_id = int(unique_block_ids.max()) if len(unique_block_ids) else 0
     color_count = max(1, len(unique_block_ids))
+    block_colors = distinct_block_colors(color_count)
     plotter.add_mesh(
         grid,
         scalars="block_id",
         preference="cell",
         show_edges=show_edges,
-        cmap="tab20",
+        cmap=block_colors,
         clim=[0, max_block_id],
         categories=True,
         n_colors=color_count,
