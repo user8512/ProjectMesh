@@ -154,24 +154,28 @@ def distinct_block_colors(count):
     return colors
 
 
-def add_block(plotter, grid, title, show_edges):
+def add_block(plotter, grid, title, show_edges, core_color):
     labels = grid.cell_data["block_label"]
     core_ids = np.flatnonzero(labels == 1)
     ribbon_ids = np.flatnonzero(labels == 0)
+    colors = np.empty(len(labels), dtype=np.int32)
+    colors[labels == 0] = 0
+    colors[labels == 1] = 1
+    grid.cell_data["display_label"] = colors
 
     plotter.add_mesh(
         grid,
-        scalars="block_label",
+        scalars="display_label",
         preference="cell",
         show_edges=show_edges,
-        cmap=["#f28e2b", "#4e79a7"],
+        cmap=["#ffffff", core_color],
         clim=[0, 1],
         smooth_shading=True,
         show_scalar_bar=False,
     )
 
     plotter.add_text(
-        f"{title}\ncore: {len(core_ids)}    ribbon: {len(ribbon_ids)}\nblue=core    orange=ribbon",
+        f"{title}\ncore: {len(core_ids)}    ribbon: {len(ribbon_ids)}\nribbon=white",
         font_size=10,
     )
     plotter.add_axes()
@@ -204,12 +208,12 @@ def add_global_partition(plotter, grid, title, show_edges):
     plotter.add_axes()
 
 
-def render_one_block(mesh_path, save_path=None, show_edges=True):
+def render_one_block(mesh_path, block_color, save_path=None, show_edges=True):
     label_path = mesh_path.with_name(mesh_path.stem + "_labels.txt")
     grid = build_grid(mesh_path, label_path)
 
     plotter = pv.Plotter(off_screen=save_path is not None)
-    add_block(plotter, grid, mesh_path.stem, show_edges=show_edges)
+    add_block(plotter, grid, mesh_path.stem, show_edges=show_edges, core_color=block_color)
     plotter.camera_position = "iso"
 
     if save_path:
@@ -285,18 +289,19 @@ def main():
     mesh_files = block_mesh_files(blocks_dir, args.prefix, args.block)
     if not mesh_files:
         raise SystemExit(f"No block mesh files found in {blocks_dir}")
+    block_colors = distinct_block_colors(len(mesh_files))
 
     if args.save:
         save_path = Path(args.save)
         if args.show_blocks and len(mesh_files) == 1 and save_path.suffix:
-            render_one_block(mesh_files[0], save_path, show_edges=args.show_edges)
+            render_one_block(mesh_files[0], block_colors[0], save_path, show_edges=args.show_edges)
         else:
             save_dir = save_path if not save_path.suffix else save_path.parent
             save_dir.mkdir(parents=True, exist_ok=True)
             if args.show_blocks:
-                for mesh_path in mesh_files:
+                for block_id, mesh_path in enumerate(mesh_files):
                     out_path = save_dir / f"{mesh_path.stem}.png"
-                    render_one_block(mesh_path, out_path, show_edges=args.show_edges)
+                    render_one_block(mesh_path, block_colors[block_id], out_path, show_edges=args.show_edges)
             if not args.no_global:
                 render_global_partition(
                     mesh_files,
@@ -305,8 +310,8 @@ def main():
                 )
     else:
         if args.show_blocks:
-            for mesh_path in mesh_files:
-                render_one_block(mesh_path, show_edges=args.show_edges)
+            for block_id, mesh_path in enumerate(mesh_files):
+                render_one_block(mesh_path, block_colors[block_id], show_edges=args.show_edges)
         if not args.no_global:
             render_global_partition(mesh_files, show_edges=args.show_edges)
 

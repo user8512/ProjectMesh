@@ -10,6 +10,12 @@
 
 namespace meshblock {
 
+enum class ClusteringMethod {
+    Aabb,
+    KMeans,
+    Graph,
+};
+
 struct ClusteringParams {
     // clusterCount > 0 时使用显式块数；clusterCount == 0 时使用自动策略。
     uint32_t clusterCount = CONFIG_DEFAULT_CLUSTER_COUNT;
@@ -25,6 +31,9 @@ struct ClusteringParams {
     bool enforceConnected = CONFIG_DEFAULT_ENFORCE_CONNECTED_CLUSTERS;
     uint32_t boundaryRefinementIterations = CONFIG_DEFAULT_BOUNDARY_REFINEMENT_ITERATIONS;
     double boundaryRefinementBalanceTolerance = CONFIG_DEFAULT_BOUNDARY_REFINEMENT_BALANCE_TOLERANCE;
+
+    ClusteringMethod method = ClusteringMethod::Aabb;
+    uint32_t kmeansIterations = 10;
 };
 
 // Raw block produced by clustering. It keeps only local geometry/topology and

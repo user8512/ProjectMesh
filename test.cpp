@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -111,6 +112,19 @@ std::string optionValue(int argc,
     return defaultValue;
 }
 
+meshblock::ClusteringMethod parseClusteringMethod(const std::string& value) {
+    if (value == "aabb") {
+        return meshblock::ClusteringMethod::Aabb;
+    }
+    if (value == "kmeans" || value == "k-means") {
+        return meshblock::ClusteringMethod::KMeans;
+    }
+    if (value == "metis" || value == "graph") {
+        return meshblock::ClusteringMethod::Graph;
+    }
+    throw std::runtime_error("Unknown clustering method: " + value);
+}
+
 bool isFlagArgument(const char* arg) {
     return arg != nullptr && arg[0] == '-';
 }
@@ -183,18 +197,31 @@ void printRawBlockSummary(const std::vector<meshblock::RawMeshBlock>& blocks) {
     std::size_t totalRibbonCells = 0;
     std::size_t totalBlockCells = 0;
     std::size_t totalLocalVertices = 0;
+    double ribbonRatioSum = 0.0;
+    std::size_t ribbonRatioBlockCount = 0;
 
     for (const meshblock::RawMeshBlock& block : blocks) {
+        const std::size_t blockCellCount = block.cells.size();
+        const std::size_t ribbonCellCount = blockCellCount - block.coreCellCount;
         totalCoreCells += block.coreCellCount;
-        totalBlockCells += block.cells.size();
-        totalRibbonCells += block.cells.size() - block.coreCellCount;
+        totalBlockCells += blockCellCount;
+        totalRibbonCells += ribbonCellCount;
         totalLocalVertices += block.verts.size();
+        if (blockCellCount > 0) {
+            ribbonRatioSum += static_cast<double>(ribbonCellCount) /
+                              static_cast<double>(blockCellCount);
+            ++ribbonRatioBlockCount;
+        }
     }
+    const double meanRibbonRatio = ribbonRatioBlockCount > 0
+        ? ribbonRatioSum / static_cast<double>(ribbonRatioBlockCount)
+        : 0.0;
 
     std::cout << "  raw blocks:         " << blocks.size() << '\n';
     std::cout << "  total core cells:   " << totalCoreCells << '\n';
     std::cout << "  total ribbon cells: " << totalRibbonCells << '\n';
     std::cout << "  total block cells:  " << totalBlockCells << '\n';
+    std::cout << "  mean block ribbon ratio: " << meanRibbonRatio << '\n';
     std::cout << "  total local verts:  " << totalLocalVertices << '\n';
 }
 
@@ -218,6 +245,222 @@ void printSubdivisionTiming(const meshblock::MeshSubdivisionTiming& timing) {
     std::cout << "    total measured:          " << timing.totalMs << " ms\n";
 }
 
+std::size_t alignUp(std::size_t value, std::size_t alignment) {
+    return (value + alignment - 1) & ~(alignment - 1);
+}
+
+std::size_t sharedPointStageBytes(const meshblock::MeshBlock& block) {
+    const std::size_t vertexCount = block.vertsPos.size();
+    const std::size_t edgeCount = block.edgeVerts.size();
+    const std::size_t faceCount =
+        block.faceEdgesOffset.empty() ? 0 : block.faceEdgesOffset.size() - 1;
+    const std::size_t cellCount = block.cellVerts.size();
+
+    std::size_t offset = 0;
+    auto add = [&](std::size_t alignment, std::size_t bytes) {
+        offset = alignUp(offset, alignment);
+        offset += bytes;
+    };
+
+    add(alignof(float), sizeof(float) * 3 * vertexCount);
+    add(alignof(float), sizeof(float) * 3 * cellCount);
+    add(alignof(uint32_t), sizeof(uint32_t) * 2 * edgeCount);
+    add(alignof(uint32_t), sizeof(uint32_t) * block.vertEdgesOffset.size());
+    add(alignof(uint32_t), sizeof(uint32_t) * block.edgeFacesOffset.size());
+    add(alignof(uint32_t), sizeof(uint32_t) * block.faceCellsOffset.size());
+    add(alignof(uint32_t), sizeof(uint32_t) * block.faceEdgesOffset.size());
+    add(alignof(int32_t), sizeof(int32_t) * block.vertEdges.size());
+    add(alignof(int32_t), sizeof(int32_t) * block.edgeFaces.size());
+    add(alignof(int32_t), sizeof(int32_t) * block.faceCells.size());
+    add(alignof(int32_t), sizeof(int32_t) * block.faceEdges.size());
+    add(alignof(uint8_t), sizeof(uint8_t) * vertexCount);
+    add(alignof(uint8_t), sizeof(uint8_t) * edgeCount);
+    add(alignof(uint8_t), sizeof(uint8_t) * faceCount);
+    add(alignof(float), sizeof(float) * 3 * edgeCount);
+    add(alignof(float), sizeof(float) * 3 * faceCount);
+    add(alignof(float), sizeof(float) * 3 * faceCount);
+    add(alignof(float), sizeof(float) * 3 * edgeCount);
+    add(alignof(float), sizeof(float) * 3 * vertexCount);
+    return offset;
+}
+
+std::size_t sharedPointStageBytesExtremeCompressed(const meshblock::MeshBlock& block) {
+    const std::size_t vertexCount = block.vertsPos.size();
+    const std::size_t edgeCount = block.edgeVerts.size();
+    const std::size_t faceCount =
+        block.faceEdgesOffset.empty() ? 0 : block.faceEdgesOffset.size() - 1;
+    const std::size_t cellCount = block.cellVerts.size();
+
+    std::size_t offset = 0;
+    auto add = [&](std::size_t alignment, std::size_t bytes) {
+        offset = alignUp(offset, alignment);
+        offset += bytes;
+    };
+    auto bitsetBytes = [](std::size_t count) {
+        return (count + 7) / 8;
+    };
+
+    // Extreme packed model:
+    // - vec3 arrays stored as half3 in shared memory, computed in float registers.
+    // - all local ids, signed ids, and CSR offsets use 16-bit storage.
+    // - surface flags are bit-packed.
+    // This is a capacity probe, not the current CUDA kernel layout.
+    constexpr std::size_t half3Bytes = 3 * sizeof(uint16_t);
+    add(alignof(uint16_t), half3Bytes * vertexCount);                // verts
+    add(alignof(uint16_t), half3Bytes * cellCount);                  // cell points
+    add(alignof(uint16_t), sizeof(uint16_t) * 2 * edgeCount);        // edges
+    add(alignof(uint16_t), sizeof(uint16_t) * block.vertEdgesOffset.size());
+    add(alignof(uint16_t), sizeof(uint16_t) * block.edgeFacesOffset.size());
+    add(alignof(uint16_t), sizeof(uint16_t) * block.faceCellsOffset.size());
+    add(alignof(uint16_t), sizeof(uint16_t) * block.faceEdgesOffset.size());
+    add(alignof(uint16_t), sizeof(uint16_t) * block.vertEdges.size());
+    add(alignof(uint16_t), sizeof(uint16_t) * block.edgeFaces.size());
+    add(alignof(uint16_t), sizeof(uint16_t) * block.faceCells.size());
+    add(alignof(uint16_t), sizeof(uint16_t) * block.faceEdges.size());
+    add(alignof(uint8_t), bitsetBytes(vertexCount));
+    add(alignof(uint8_t), bitsetBytes(edgeCount));
+    add(alignof(uint8_t), bitsetBytes(faceCount));
+    add(alignof(uint16_t), half3Bytes * edgeCount);                  // edge centers
+    add(alignof(uint16_t), half3Bytes * faceCount);                  // face centers
+    add(alignof(uint16_t), half3Bytes * faceCount);                  // face points
+    add(alignof(uint16_t), half3Bytes * edgeCount);                  // edge points
+    add(alignof(uint16_t), half3Bytes * vertexCount);                // vertex points
+    return offset;
+}
+
+void printSharedFitProbe(const std::vector<meshblock::MeshBlock>& blocks,
+                         std::size_t sharedLimitBytes) {
+    std::size_t nonEmpty = 0;
+    std::size_t fit = 0;
+    std::size_t compressedFit = 0;
+    std::size_t maxBytes = 0;
+    std::size_t maxCompressedBytes = 0;
+    std::size_t totalBytes = 0;
+    std::size_t totalCompressedBytes = 0;
+    std::size_t maxCells = 0;
+    std::size_t maxCoreCells = 0;
+    std::size_t maxVerts = 0;
+    std::size_t maxEdges = 0;
+    std::size_t maxFaces = 0;
+    for (const meshblock::MeshBlock& block : blocks) {
+        if (block.cellVerts.empty()) {
+            continue;
+        }
+        ++nonEmpty;
+        const std::size_t bytes = sharedPointStageBytes(block);
+        const std::size_t compressedBytes = sharedPointStageBytesExtremeCompressed(block);
+        totalBytes += bytes;
+        totalCompressedBytes += compressedBytes;
+        maxBytes = std::max(maxBytes, bytes);
+        maxCompressedBytes = std::max(maxCompressedBytes, compressedBytes);
+        maxCells = std::max<std::size_t>(maxCells, block.cellVerts.size());
+        maxCoreCells = std::max<std::size_t>(maxCoreCells, block.coreCellCount);
+        maxVerts = std::max<std::size_t>(maxVerts, block.vertsPos.size());
+        maxEdges = std::max<std::size_t>(maxEdges, block.edgeVerts.size());
+        maxFaces = std::max<std::size_t>(
+            maxFaces,
+            block.faceEdgesOffset.empty() ? 0 : block.faceEdgesOffset.size() - 1);
+        if (bytes <= sharedLimitBytes) {
+            ++fit;
+        }
+        if (compressedBytes <= sharedLimitBytes) {
+            ++compressedFit;
+        }
+    }
+    const double avgBytes = nonEmpty == 0 ? 0.0 : double(totalBytes) / double(nonEmpty);
+    const double avgCompressedBytes =
+        nonEmpty == 0 ? 0.0 : double(totalCompressedBytes) / double(nonEmpty);
+    std::cout << "Shared Fit Probe\n";
+    std::cout << "  shared limit bytes: " << sharedLimitBytes << '\n';
+    std::cout << "  non-empty blocks:   " << nonEmpty << '\n';
+    std::cout << "  fit blocks:         " << fit << '\n';
+    std::cout << "  fallback blocks:    " << (nonEmpty - fit) << '\n';
+    std::cout << "  fit ratio:          "
+              << (nonEmpty == 0 ? 0.0 : double(fit) / double(nonEmpty)) << '\n';
+    std::cout << "  max shared bytes:   " << maxBytes << '\n';
+    std::cout << "  avg shared bytes:   " << avgBytes << '\n';
+    std::cout << "  compressed fit blocks:      " << compressedFit << '\n';
+    std::cout << "  compressed fallback blocks: " << (nonEmpty - compressedFit) << '\n';
+    std::cout << "  compressed fit ratio:       "
+              << (nonEmpty == 0 ? 0.0 : double(compressedFit) / double(nonEmpty)) << '\n';
+    std::cout << "  compressed max bytes:       " << maxCompressedBytes << '\n';
+    std::cout << "  compressed avg bytes:       " << avgCompressedBytes << '\n';
+    std::cout << "  max block cells:    " << maxCells << '\n';
+    std::cout << "  max core cells:     " << maxCoreCells << '\n';
+    std::cout << "  max block verts:    " << maxVerts << '\n';
+    std::cout << "  max block edges:    " << maxEdges << '\n';
+    std::cout << "  max block faces:    " << maxFaces << '\n';
+}
+
+struct SharedFitProbeStats {
+    std::mutex mutex;
+    std::size_t nonEmpty = 0;
+    std::size_t fit = 0;
+    std::size_t compressedFit = 0;
+    std::size_t maxBytes = 0;
+    std::size_t maxCompressedBytes = 0;
+    std::size_t totalBytes = 0;
+    std::size_t totalCompressedBytes = 0;
+    std::size_t maxCells = 0;
+    std::size_t maxCoreCells = 0;
+    std::size_t maxVerts = 0;
+    std::size_t maxEdges = 0;
+    std::size_t maxFaces = 0;
+
+    void add(const meshblock::MeshBlock& block, std::size_t sharedLimitBytes) {
+        if (block.cellVerts.empty()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        ++nonEmpty;
+        const std::size_t bytes = sharedPointStageBytes(block);
+        const std::size_t compressedBytes = sharedPointStageBytesExtremeCompressed(block);
+        totalBytes += bytes;
+        totalCompressedBytes += compressedBytes;
+        maxBytes = std::max(maxBytes, bytes);
+        maxCompressedBytes = std::max(maxCompressedBytes, compressedBytes);
+        maxCells = std::max<std::size_t>(maxCells, block.cellVerts.size());
+        maxCoreCells = std::max<std::size_t>(maxCoreCells, block.coreCellCount);
+        maxVerts = std::max<std::size_t>(maxVerts, block.vertsPos.size());
+        maxEdges = std::max<std::size_t>(maxEdges, block.edgeVerts.size());
+        maxFaces = std::max<std::size_t>(
+            maxFaces,
+            block.faceEdgesOffset.empty() ? 0 : block.faceEdgesOffset.size() - 1);
+        if (bytes <= sharedLimitBytes) {
+            ++fit;
+        }
+        if (compressedBytes <= sharedLimitBytes) {
+            ++compressedFit;
+        }
+    }
+
+    void print(std::size_t sharedLimitBytes) const {
+        const double avgBytes = nonEmpty == 0 ? 0.0 : double(totalBytes) / double(nonEmpty);
+        const double avgCompressedBytes =
+            nonEmpty == 0 ? 0.0 : double(totalCompressedBytes) / double(nonEmpty);
+        std::cout << "Shared Fit Probe\n";
+        std::cout << "  shared limit bytes: " << sharedLimitBytes << '\n';
+        std::cout << "  non-empty blocks:   " << nonEmpty << '\n';
+        std::cout << "  fit blocks:         " << fit << '\n';
+        std::cout << "  fallback blocks:    " << (nonEmpty - fit) << '\n';
+        std::cout << "  fit ratio:          "
+                  << (nonEmpty == 0 ? 0.0 : double(fit) / double(nonEmpty)) << '\n';
+        std::cout << "  max shared bytes:   " << maxBytes << '\n';
+        std::cout << "  avg shared bytes:   " << avgBytes << '\n';
+        std::cout << "  compressed fit blocks:      " << compressedFit << '\n';
+        std::cout << "  compressed fallback blocks: " << (nonEmpty - compressedFit) << '\n';
+        std::cout << "  compressed fit ratio:       "
+                  << (nonEmpty == 0 ? 0.0 : double(compressedFit) / double(nonEmpty)) << '\n';
+        std::cout << "  compressed max bytes:       " << maxCompressedBytes << '\n';
+        std::cout << "  compressed avg bytes:       " << avgCompressedBytes << '\n';
+        std::cout << "  max block cells:    " << maxCells << '\n';
+        std::cout << "  max core cells:     " << maxCoreCells << '\n';
+        std::cout << "  max block verts:    " << maxVerts << '\n';
+        std::cout << "  max block edges:    " << maxEdges << '\n';
+        std::cout << "  max block faces:    " << maxFaces << '\n';
+    }
+};
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -232,6 +475,10 @@ int main(int argc, char** argv) {
             optionValue(argc, argv, "--target-cells-per-block", "200000")));
         params.singleBlockFastPathMaxCells = static_cast<uint32_t>(std::stoul(
             optionValue(argc, argv, "--single-block-max-cells", "2000000")));
+        params.method = parseClusteringMethod(
+            optionValue(argc, argv, "--clustering-method", "aabb"));
+        params.kmeansIterations = static_cast<uint32_t>(std::stoul(
+            optionValue(argc, argv, "--kmeans-iterations", "10")));
         if (hasFlag(argc, argv, "--disable-boundary-refinement")) {
             params.enableBoundaryRefinement = false;
         }
@@ -253,6 +500,9 @@ int main(int argc, char** argv) {
         const bool writeSourceMesh = hasFlag(argc, argv, "--write-source");
         const bool writeBlocks = hasFlag(argc, argv, "--write-blocks");
         const bool clusterOnly = hasFlag(argc, argv, "--cluster-only");
+        const bool probeSharedFit = hasFlag(argc, argv, "--probe-shared-fit");
+        const std::size_t sharedLimitBytes = static_cast<std::size_t>(std::stoull(
+            optionValue(argc, argv, "--shared-memory-bytes", "98304")));
         const std::string subdividedMeshPath =
             optionValue(argc, argv, "--subdivide-output", "after_subdiv.mesh");
         const std::string subdivideDevice =
@@ -311,6 +561,32 @@ int main(int argc, char** argv) {
             const auto clusterEnd = std::chrono::steady_clock::now();
             printRawBlockSummary(rawBlocks);
             std::cout << "  cluster only:     " << elapsedMs(clusterBegin, clusterEnd) << " ms\n";
+            return ok ? 0 : 2;
+        }
+
+        if (probeSharedFit) {
+            const auto probeBegin = std::chrono::steady_clock::now();
+            SharedFitProbeStats probeStats;
+            const meshblock::ClusteredMeshBlockBuildTiming probeTiming =
+                meshblock::buildClusteredMeshBlocksStreaming(
+                    verts,
+                    cells,
+                    params,
+                    [&](meshblock::MeshBlock&& block) {
+                        probeStats.add(block, sharedLimitBytes);
+                    });
+            const auto probeEnd = std::chrono::steady_clock::now();
+            probeStats.print(sharedLimitBytes);
+            std::cout << "  compute cell centroids: "
+                      << probeTiming.computeCellCentroidsMs << " ms\n";
+            std::cout << "  AABB clustering:        "
+                      << probeTiming.aabbClusteringMs << " ms\n";
+            std::cout << "  build block structures: "
+                      << probeTiming.buildBlockStructuresMs << " ms\n";
+            std::cout << "  block build TCSR/TCSC:  "
+                      << probeTiming.buildMeshBlocksMs << " ms\n";
+            std::cout << "  shared fit probe:       "
+                      << elapsedMs(probeBegin, probeEnd) << " ms\n";
             return ok ? 0 : 2;
         }
 

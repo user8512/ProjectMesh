@@ -420,7 +420,7 @@ def print_concise_timing(mesh_size, subdivided_size, timings, wall_timings, deta
         if "cells" in subdivided_size:
             print(f"  cells: {subdivided_size['cells']}")
     print("Timing")
-    for key in ("read mesh", "clustering", "subdivide mesh"):
+    for key in ("read mesh", "clustering", "cluster only", "subdivide mesh"):
         value = timings.get(key)
         if value is not None:
             print(f"  {key}: {value} ms")
@@ -476,6 +476,18 @@ def main():
         type=int,
         default=2000000,
         help="Use one block in auto mode up to this cell count. Use 0 to always partition by target.",
+    )
+    parser.add_argument(
+        "--clustering-method",
+        choices=["aabb", "kmeans", "metis", "graph"],
+        default="aabb",
+        help="Initial clustering strategy. 'metis' uses the built-in METIS-like dual-graph partitioner.",
+    )
+    parser.add_argument(
+        "--kmeans-iterations",
+        type=int,
+        default=10,
+        help="Number of Lloyd iterations used by --clustering-method=kmeans.",
     )
     parser.add_argument(
         "--device",
@@ -542,6 +554,27 @@ def main():
         "--cuda-graph-subdiv",
         action="store_true",
         help="Enable the experimental CUDA Graph path for subdivision kernel launch testing.",
+    )
+    parser.add_argument(
+        "--shared-memory-subdiv",
+        action="store_true",
+        help="Enable the experimental shared-memory point stage for blocks that fit in shared memory.",
+    )
+    parser.add_argument(
+        "--compressed-shared-memory-subdiv",
+        action="store_true",
+        help="Enable the RxMesh-style compressed shared-memory point stage when blocks fit.",
+    )
+    parser.add_argument(
+        "--strict-compressed-shared-memory-subdiv",
+        action="store_true",
+        help="Fail if any block cannot use the compressed shared-memory point stage.",
+    )
+    parser.add_argument(
+        "--shared-memory-bytes",
+        type=int,
+        default=None,
+        help="Optional shared-memory byte budget passed to PROJECTMESH_SHARED_MEMORY_BYTES.",
     )
     args = parser.parse_args()
 
@@ -614,6 +647,10 @@ def main():
         str(args.target_cells_per_block),
         "--single-block-max-cells",
         str(args.single_block_max_cells),
+        "--clustering-method",
+        args.clustering_method,
+        "--kmeans-iterations",
+        str(args.kmeans_iterations),
     ]
     if args.write_source:
         cmd += ["--write-source"]
@@ -639,6 +676,15 @@ def main():
     command_env = os.environ.copy()
     if args.cuda_graph_subdiv:
         command_env["PROJECTMESH_CUDA_GRAPH_SUBDIV"] = "1"
+    if args.shared_memory_subdiv:
+        command_env["PROJECTMESH_SHARED_MEMORY_SUBDIV"] = "1"
+    if args.compressed_shared_memory_subdiv:
+        command_env["PROJECTMESH_COMPRESSED_SHARED_MEMORY_SUBDIV"] = "1"
+    if args.strict_compressed_shared_memory_subdiv:
+        command_env["PROJECTMESH_COMPRESSED_SHARED_MEMORY_SUBDIV"] = "1"
+        command_env["PROJECTMESH_STRICT_COMPRESSED_SHARED_MEMORY_SUBDIV"] = "1"
+    if args.shared_memory_bytes is not None:
+        command_env["PROJECTMESH_SHARED_MEMORY_BYTES"] = str(args.shared_memory_bytes)
 
     if args.profile_memory:
         output, executable_wall_ms, memory_metrics = timed_run_command_with_memory(
@@ -683,7 +729,13 @@ def main():
         "device": args.device,
         "note": "GPU mode enables existing CUDA kernels and uses CUDA MeshBlock subdivision when subdivision profiling/output is requested.",
         "cuda_graph_subdiv": args.cuda_graph_subdiv,
+        "shared_memory_subdiv": args.shared_memory_subdiv,
+        "compressed_shared_memory_subdiv": args.compressed_shared_memory_subdiv,
+        "strict_compressed_shared_memory_subdiv": args.strict_compressed_shared_memory_subdiv,
+        "shared_memory_bytes": args.shared_memory_bytes,
         "clusters": args.clusters,
+        "clustering_method": args.clustering_method,
+        "kmeans_iterations": args.kmeans_iterations,
         "target_cells_per_block": args.target_cells_per_block,
         "single_block_max_cells": args.single_block_max_cells,
         "output_mesh": str(output_mesh) if args.write_source else None,

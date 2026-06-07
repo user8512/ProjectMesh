@@ -5,6 +5,7 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <deque>
 #ifdef _MSC_VER
@@ -614,6 +615,11 @@ uint32_t subdivisionPipelineDepth(bool useGpu, std::size_t blockCount) {
     return static_cast<uint32_t>(std::min<std::size_t>(cpuDepth, blockCount));
 }
 
+bool streamingWorkerPoolEnabled() {
+    const char* value = std::getenv("PROJECTMESH_STREAMING_WORKER_POOL");
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
 ProcessedSubdivisionBlock processSubdivisionBlock(MeshBlock parent,
                                                   bool useGpu,
                                                   const GlobalSubdivisionIndex* globalIndex) {
@@ -853,8 +859,160 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
         std::vector<Vec3> mergedVerts(globalIndex.totalVertexCount, Vec3::Zero());
         std::vector<MeshBlock::Hex> mergedCells(std::size_t(hexes.size()) * 8);
 
+        if (streamingWorkerPoolEnabled()) {
+            const uint32_t workerCount =
+                std::max<uint32_t>(1, subdivisionPipelineDepth(useGpu, activeClusterCount));
+            const std::size_t maxQueuedBlocks = std::max<std::size_t>(16, workerCount * 4u);
+            std::deque<MeshBlock> workQueue;
+            std::vector<ProcessedSubdivisionBlock> processedBlocks;
+            std::mutex workMutex;
+            std::mutex resultsMutex;
+            std::condition_variable workCv;
+            std::condition_variable spaceCv;
+            bool buildDone = false;
+            bool stopWorkers = false;
+            std::exception_ptr workerException;
+
+            const auto blockPipelineBegin = std::chrono::steady_clock::now();
+            std::vector<std::thread> workers;
+            workers.reserve(workerCount);
+            for (uint32_t worker = 0; worker < workerCount; ++worker) {
+                workers.emplace_back([&]() {
+                    while (true) {
+                        MeshBlock block;
+                        {
+                            std::unique_lock<std::mutex> lock(workMutex);
+                            workCv.wait(lock, [&]() {
+                                return stopWorkers || buildDone || !workQueue.empty();
+                            });
+                            if ((stopWorkers || buildDone) && workQueue.empty()) {
+                                return;
+                            }
+                            block = std::move(workQueue.front());
+                            workQueue.pop_front();
+                            spaceCv.notify_one();
+                        }
+
+                        try {
+                            ProcessedSubdivisionBlock processed =
+                                processSubdivisionBlock(std::move(block), useGpu, &globalIndex);
+                            std::lock_guard<std::mutex> lock(resultsMutex);
+                            processedBlocks.push_back(std::move(processed));
+                        } catch (...) {
+                            {
+                                std::lock_guard<std::mutex> lock(workMutex);
+                                if (workerException == nullptr) {
+                                    workerException = std::current_exception();
+                                }
+                                stopWorkers = true;
+                            }
+                            workCv.notify_all();
+                            spaceCv.notify_all();
+                            return;
+                        }
+                    }
+                });
+            }
+
+            ClusteredMeshBlockBuildTiming blockBuildTiming =
+                buildClusteredMeshBlocksStreaming(
+                    verts,
+                    hexes,
+                    clusteringParams,
+                    [&](MeshBlock&& block) {
+                        if (block.cellVerts.empty()) {
+                            return;
+                        }
+                        std::unique_lock<std::mutex> lock(workMutex);
+                        spaceCv.wait(lock, [&]() {
+                            return stopWorkers || workQueue.size() < maxQueuedBlocks;
+                        });
+                        if (stopWorkers) {
+                            return;
+                        }
+                        workQueue.push_back(std::move(block));
+                        workCv.notify_one();
+                    });
+
+            {
+                std::lock_guard<std::mutex> lock(workMutex);
+                buildDone = true;
+            }
+            workCv.notify_all();
+            for (std::thread& worker : workers) {
+                worker.join();
+            }
+            if (workerException != nullptr) {
+                std::rethrow_exception(workerException);
+            }
+
+            localTiming.computeCellCentroidsMs = blockBuildTiming.computeCellCentroidsMs;
+            localTiming.aabbClusteringMs = blockBuildTiming.aabbClusteringMs;
+            localTiming.buildBlocksMs = blockBuildTiming.buildBlockStructuresMs;
+            localTiming.blocks.buildTcsrTcscMs = blockBuildTiming.buildMeshBlocksMs;
+            localTiming.pipelineDepth = workerCount;
+
+            const auto afterBlockBuildBegin = std::chrono::steady_clock::now();
+            double localGlobalRemapWallMs = 0.0;
+            std::chrono::steady_clock::time_point pointWallBegin{};
+            std::chrono::steady_clock::time_point pointWallEnd{};
+            for (ProcessedSubdivisionBlock& processed : processedBlocks) {
+                localGlobalRemapWallMs = std::max(
+                    localGlobalRemapWallMs,
+                    processed.timing.localGlobalRemapMs);
+                expandTimingRange(
+                    processed.timing.pointComputeBeginTime,
+                    processed.timing.pointComputeEndTime,
+                    pointWallBegin,
+                    pointWallEnd);
+                localTiming.blocks.add(processed.timing);
+                ++localTiming.processedBlocks;
+
+                const auto mergeBegin = std::chrono::steady_clock::now();
+                for (std::size_t i = 0; i < processed.vertexIds.size(); ++i) {
+                    mergedVerts[processed.vertexIds[i]] = processed.vertexPositions[i];
+                }
+                for (std::size_t i = 0; i < processed.cellIds.size(); ++i) {
+                    mergedCells[processed.cellIds[i]] = processed.cells[i];
+                }
+                if (boundaryFaces != nullptr) {
+                    boundaryFaces->insert(
+                        boundaryFaces->end(),
+                        processed.boundaryFaces.begin(),
+                        processed.boundaryFaces.end());
+                }
+                const auto mergeEnd = std::chrono::steady_clock::now();
+                localTiming.mergeDedupMs += elapsedMs(mergeBegin, mergeEnd);
+            }
+            localTiming.blocks.localGlobalRemapMs = localGlobalRemapWallMs;
+            if (pointWallBegin != std::chrono::steady_clock::time_point{} &&
+                pointWallEnd != std::chrono::steady_clock::time_point{}) {
+                localTiming.blocks.pointComputeMs = elapsedMs(pointWallBegin, pointWallEnd);
+            }
+            localTiming.blocks.totalMs = elapsedMs(blockPipelineBegin, std::chrono::steady_clock::now());
+
+            Mesh result;
+            const auto finalBuildBegin = std::chrono::steady_clock::now();
+            result.verts = std::move(mergedVerts);
+            result.hexes = std::move(mergedCells);
+            result.clusteringParams = clusteringParams;
+            const auto finalBuildEnd = std::chrono::steady_clock::now();
+            localTiming.finalRawAssemblyMs = elapsedMs(finalBuildBegin, finalBuildEnd);
+            localTiming.totalMs = elapsedMs(totalBegin, std::chrono::steady_clock::now());
+            localTiming.afterBlockBuildToFinishMs =
+                elapsedMs(afterBlockBuildBegin, std::chrono::steady_clock::now());
+            if (timing != nullptr) {
+                *timing = localTiming;
+            }
+            return result;
+        }
+
         std::vector<std::future<ProcessedSubdivisionBlock>> pendingBlocks;
         std::mutex pendingMutex;
+        std::mutex inFlightMutex;
+        std::condition_variable inFlightCv;
+        std::size_t inFlightTasks = 0;
+        const uint32_t maxInFlightTasks = subdivisionPipelineDepth(useGpu, activeClusterCount);
         const auto blockPipelineBegin = std::chrono::steady_clock::now();
 
         ClusteredMeshBlockBuildTiming blockBuildTiming =
@@ -866,12 +1024,34 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
                     if (block.cellVerts.empty()) {
                         return;
                     }
+                    {
+                        std::unique_lock<std::mutex> lock(inFlightMutex);
+                        inFlightCv.wait(lock, [&]() {
+                            return inFlightTasks < maxInFlightTasks;
+                        });
+                        ++inFlightTasks;
+                    }
                     std::future<ProcessedSubdivisionBlock> task = std::async(
                         std::launch::async,
-                        processSubdivisionBlock,
-                        std::move(block),
-                        useGpu,
-                        &globalIndex);
+                        [parent = std::move(block), useGpu, &globalIndex, &inFlightMutex, &inFlightCv, &inFlightTasks]() mutable {
+                            try {
+                                ProcessedSubdivisionBlock result =
+                                    processSubdivisionBlock(std::move(parent), useGpu, &globalIndex);
+                                {
+                                    std::lock_guard<std::mutex> lock(inFlightMutex);
+                                    --inFlightTasks;
+                                }
+                                inFlightCv.notify_one();
+                                return result;
+                            } catch (...) {
+                                {
+                                    std::lock_guard<std::mutex> lock(inFlightMutex);
+                                    --inFlightTasks;
+                                }
+                                inFlightCv.notify_one();
+                                throw;
+                            }
+                        });
                     std::lock_guard<std::mutex> lock(pendingMutex);
                     pendingBlocks.push_back(std::move(task));
                 });
@@ -886,7 +1066,7 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
             std::lock_guard<std::mutex> lock(pendingMutex);
             tasks = std::move(pendingBlocks);
         }
-        localTiming.pipelineDepth = static_cast<uint32_t>(tasks.size());
+        localTiming.pipelineDepth = maxInFlightTasks;
 
         const auto afterBlockBuildBegin = std::chrono::steady_clock::now();
         double localGlobalRemapWallMs = 0.0;

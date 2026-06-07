@@ -1,12 +1,15 @@
 #include "MeshBlockSubdivisionCuda.cuh"
 #include "MeshBlockDeviceConnectivityCuda.cuh"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -30,6 +33,10 @@ void checkCuda(cudaError_t result, const char* operation) {
 
 uint32_t blocksFor(uint32_t n) {
     return static_cast<uint32_t>((n + 255u) / 256u);
+}
+
+std::size_t alignUp(std::size_t value, std::size_t alignment) {
+    return (value + alignment - 1) & ~(alignment - 1);
 }
 
 template <typename T>
@@ -109,6 +116,37 @@ __device__ CudaVec3 add(CudaVec3 a, CudaVec3 b) {
 
 __device__ CudaVec3 scale(CudaVec3 a, float s) {
     return CudaVec3{a.x * s, a.y * s, a.z * s};
+}
+
+__device__ void storePackedHalf3(uint16_t* dst, uint32_t index, CudaVec3 value) {
+    const uint32_t base = index * 3u;
+    dst[base + 0u] = __half_as_ushort(__float2half(value.x));
+    dst[base + 1u] = __half_as_ushort(__float2half(value.y));
+    dst[base + 2u] = __half_as_ushort(__float2half(value.z));
+}
+
+__device__ CudaVec3 loadPackedHalf3(const uint16_t* src, uint32_t index) {
+    const uint32_t base = index * 3u;
+    return CudaVec3{
+        __half2float(__ushort_as_half(src[base + 0u])),
+        __half2float(__ushort_as_half(src[base + 1u])),
+        __half2float(__ushort_as_half(src[base + 2u]))};
+}
+
+__device__ uint16_t packEncodedIndex(int32_t encoded) {
+    return static_cast<uint16_t>((decodeIndex(encoded) << 1u) | (encoded < 0 ? 1u : 0u));
+}
+
+__device__ uint32_t decodePackedIndex(uint16_t packed) {
+    return static_cast<uint32_t>(packed >> 1u);
+}
+
+__device__ int packedSign(uint16_t packed) {
+    return (packed & 1u) == 0u ? 1 : -1;
+}
+
+__device__ bool bitIsSet(const uint8_t* bits, uint32_t index) {
+    return (bits[index >> 3u] & (uint8_t(1u) << (index & 7u))) != 0;
 }
 
 __device__ bool sameUndirectedEdge(const CudaEdge& edge, uint32_t a, uint32_t b) {
@@ -552,6 +590,25 @@ __global__ void localCellsToGlobalKernel(
     cells[cell] = hex;
 }
 
+__device__ std::size_t alignSharedOffset(std::size_t value, std::size_t alignment) {
+    return (value + alignment - 1) & ~(alignment - 1);
+}
+
+template <typename T>
+__device__ T* carveShared(unsigned char* base, std::size_t& offset, uint32_t count) {
+    offset = alignSharedOffset(offset, alignof(T));
+    T* ptr = reinterpret_cast<T*>(base + offset);
+    offset += sizeof(T) * static_cast<std::size_t>(count);
+    return ptr;
+}
+
+template <typename T>
+__device__ void copyToShared(T* dst, const T* src, uint32_t count) {
+    for (uint32_t i = threadIdx.x; i < count; i += blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
 bool cudaGraphSubdivisionEnabled() {
     const char* value = std::getenv("PROJECTMESH_CUDA_GRAPH_SUBDIV");
     return value != nullptr && value[0] != '\0' && value[0] != '0';
@@ -608,7 +665,775 @@ struct SubdivisionKernelArgs {
     uint32_t cellCount = 0;
     uint32_t newVertexCount = 0;
     uint32_t newCellCount = 0;
+    uint32_t vertEdgesCount = 0;
+    uint32_t edgeFacesCount = 0;
+    uint32_t faceCellsCount = 0;
+    uint32_t faceEdgesCount = 0;
+    uint32_t vertEdgesOffsetCount = 0;
+    uint32_t edgeFacesOffsetCount = 0;
+    uint32_t faceCellsOffsetCount = 0;
+    uint32_t faceEdgesOffsetCount = 0;
 };
+
+__global__ void computeSharedPointStageKernel(SubdivisionKernelArgs args);
+__global__ void computeCompressedSharedPointStageKernel(SubdivisionKernelArgs args);
+
+std::size_t sharedPointStageBytes(const SubdivisionKernelArgs& args) {
+    std::size_t offset = 0;
+    auto add = [&](std::size_t alignment, std::size_t bytes) {
+        offset = alignUp(offset, alignment);
+        offset += bytes;
+    };
+
+    add(alignof(CudaVec3), sizeof(CudaVec3) * std::size_t(args.vertexCount));     // verts
+    add(alignof(CudaVec3), sizeof(CudaVec3) * std::size_t(args.cellCount));       // cell points
+    add(alignof(CudaEdge), sizeof(CudaEdge) * std::size_t(args.edgeCount));       // edges
+    add(alignof(uint32_t), sizeof(uint32_t) * std::size_t(args.vertEdgesOffsetCount));
+    add(alignof(uint32_t), sizeof(uint32_t) * std::size_t(args.edgeFacesOffsetCount));
+    add(alignof(uint32_t), sizeof(uint32_t) * std::size_t(args.faceCellsOffsetCount));
+    add(alignof(uint32_t), sizeof(uint32_t) * std::size_t(args.faceEdgesOffsetCount));
+    add(alignof(int32_t), sizeof(int32_t) * std::size_t(args.vertEdgesCount));
+    add(alignof(int32_t), sizeof(int32_t) * std::size_t(args.edgeFacesCount));
+    add(alignof(int32_t), sizeof(int32_t) * std::size_t(args.faceCellsCount));
+    add(alignof(int32_t), sizeof(int32_t) * std::size_t(args.faceEdgesCount));
+    add(alignof(uint8_t), sizeof(uint8_t) * std::size_t(args.vertexCount));
+    add(alignof(uint8_t), sizeof(uint8_t) * std::size_t(args.edgeCount));
+    add(alignof(uint8_t), sizeof(uint8_t) * std::size_t(args.faceCount));
+    add(alignof(CudaVec3), sizeof(CudaVec3) * std::size_t(args.edgeCount));       // edge centers
+    add(alignof(CudaVec3), sizeof(CudaVec3) * std::size_t(args.faceCount));       // face centers
+    add(alignof(CudaVec3), sizeof(CudaVec3) * std::size_t(args.faceCount));       // face points
+    add(alignof(CudaVec3), sizeof(CudaVec3) * std::size_t(args.edgeCount));       // edge points
+    add(alignof(CudaVec3), sizeof(CudaVec3) * std::size_t(args.vertexCount));     // vertex points
+    return offset;
+}
+
+std::size_t compressedSharedPointStageBytes(const SubdivisionKernelArgs& args) {
+    std::size_t offset = 0;
+    auto add = [&](std::size_t alignment, std::size_t bytes) {
+        offset = alignUp(offset, alignment);
+        offset += bytes;
+    };
+    auto bitsetBytes = [](std::size_t count) {
+        return (count + 7u) / 8u;
+    };
+
+    add(alignof(uint16_t), sizeof(uint16_t) * 3u * std::size_t(args.vertexCount));
+    add(alignof(uint16_t), sizeof(uint16_t) * 3u * std::size_t(args.cellCount));
+    add(alignof(uint16_t), sizeof(uint16_t) * 2u * std::size_t(args.edgeCount));
+    add(alignof(uint16_t), sizeof(uint16_t) * std::size_t(args.vertEdgesOffsetCount));
+    add(alignof(uint16_t), sizeof(uint16_t) * std::size_t(args.edgeFacesOffsetCount));
+    add(alignof(uint16_t), sizeof(uint16_t) * std::size_t(args.faceCellsOffsetCount));
+    add(alignof(uint16_t), sizeof(uint16_t) * std::size_t(args.faceEdgesOffsetCount));
+    add(alignof(uint16_t), sizeof(uint16_t) * std::size_t(args.vertEdgesCount));
+    add(alignof(uint16_t), sizeof(uint16_t) * std::size_t(args.edgeFacesCount));
+    add(alignof(uint16_t), sizeof(uint16_t) * std::size_t(args.faceCellsCount));
+    add(alignof(uint16_t), sizeof(uint16_t) * std::size_t(args.faceEdgesCount));
+    add(alignof(uint8_t), bitsetBytes(args.vertexCount));
+    add(alignof(uint8_t), bitsetBytes(args.edgeCount));
+    add(alignof(uint8_t), bitsetBytes(args.faceCount));
+    add(alignof(uint16_t), sizeof(uint16_t) * 3u * std::size_t(args.edgeCount));
+    add(alignof(uint16_t), sizeof(uint16_t) * 3u * std::size_t(args.faceCount));
+    add(alignof(uint16_t), sizeof(uint16_t) * 3u * std::size_t(args.faceCount));
+    add(alignof(uint16_t), sizeof(uint16_t) * 3u * std::size_t(args.edgeCount));
+    add(alignof(uint16_t), sizeof(uint16_t) * 3u * std::size_t(args.vertexCount));
+    return offset;
+}
+
+bool sharedMemorySubdivisionEnabled() {
+    const char* value = std::getenv("PROJECTMESH_SHARED_MEMORY_SUBDIV");
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
+bool compressedSharedMemorySubdivisionEnabled() {
+    const char* value = std::getenv("PROJECTMESH_COMPRESSED_SHARED_MEMORY_SUBDIV");
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
+bool strictCompressedSharedMemorySubdivisionEnabled() {
+    const char* value = std::getenv("PROJECTMESH_STRICT_COMPRESSED_SHARED_MEMORY_SUBDIV");
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
+bool traceSharedMemorySubdivision() {
+    const char* value = std::getenv("PROJECTMESH_TRACE_SHARED_MEMORY_SUBDIV");
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
+struct SharedPointStageStats {
+    std::atomic<uint64_t> eligibleCalls{0};
+    std::atomic<uint64_t> sharedCalls{0};
+    std::atomic<uint64_t> fallbackCalls{0};
+    std::atomic<uint64_t> maxRequestedBytes{0};
+    std::atomic<uint64_t> maxLimitBytes{0};
+    std::atomic<uint64_t> compressedEligibleCalls{0};
+    std::atomic<uint64_t> compressedSharedCalls{0};
+    std::atomic<uint64_t> compressedFallbackCalls{0};
+    std::atomic<uint64_t> compressedMaxRequestedBytes{0};
+
+    ~SharedPointStageStats() {
+        if (!traceSharedMemorySubdivision()) {
+            return;
+        }
+        std::cout << "  shared point eligible calls: " << eligibleCalls.load() << '\n';
+        std::cout << "  shared point used calls:     " << sharedCalls.load() << '\n';
+        std::cout << "  shared point fallback calls: " << fallbackCalls.load() << '\n';
+        std::cout << "  shared point max bytes:      " << maxRequestedBytes.load() << '\n';
+        std::cout << "  shared point limit bytes:    " << maxLimitBytes.load() << '\n';
+        std::cout << "  compressed shared point eligible calls: "
+                  << compressedEligibleCalls.load() << '\n';
+        std::cout << "  compressed shared point used calls:     "
+                  << compressedSharedCalls.load() << '\n';
+        std::cout << "  compressed shared point fallback calls: "
+                  << compressedFallbackCalls.load() << '\n';
+        std::cout << "  compressed shared point max bytes:      "
+                  << compressedMaxRequestedBytes.load() << '\n';
+    }
+};
+
+SharedPointStageStats& sharedPointStageStats() {
+    static SharedPointStageStats stats;
+    return stats;
+}
+
+void updateAtomicMax(std::atomic<uint64_t>& value, uint64_t candidate) {
+    uint64_t current = value.load(std::memory_order_relaxed);
+    while (current < candidate &&
+           !value.compare_exchange_weak(
+               current,
+               candidate,
+               std::memory_order_relaxed,
+               std::memory_order_relaxed)) {
+    }
+}
+
+std::size_t sharedPointStageLimitBytes() {
+    int device = 0;
+    checkCuda(cudaGetDevice(&device), "cudaGetDevice");
+    int maxOptin = 0;
+    cudaError_t attrResult =
+        cudaDeviceGetAttribute(&maxOptin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+    if (attrResult != cudaSuccess || maxOptin <= 0) {
+        checkCuda(cudaGetLastError(), "cudaDeviceGetAttribute max opt-in shared memory");
+        checkCuda(
+            cudaDeviceGetAttribute(&maxOptin, cudaDevAttrMaxSharedMemoryPerBlock, device),
+            "cudaDeviceGetAttribute max shared memory");
+    }
+    const char* overrideValue = std::getenv("PROJECTMESH_SHARED_MEMORY_BYTES");
+    if (overrideValue != nullptr && overrideValue[0] != '\0') {
+        char* end = nullptr;
+        const unsigned long parsed = std::strtoul(overrideValue, &end, 10);
+        if (end != overrideValue && parsed > 0) {
+            return std::min<std::size_t>(parsed, static_cast<std::size_t>(maxOptin));
+        }
+    }
+    return static_cast<std::size_t>(maxOptin);
+}
+
+bool canUseSharedPointStage(const SubdivisionKernelArgs& args, std::size_t& sharedBytes) {
+    if (!sharedMemorySubdivisionEnabled()) {
+        return false;
+    }
+    if (args.cellCount == 0 || args.vertexCount == 0) {
+        return false;
+    }
+    sharedBytes = sharedPointStageBytes(args);
+    const std::size_t limitBytes = sharedPointStageLimitBytes();
+    SharedPointStageStats& stats = sharedPointStageStats();
+    ++stats.eligibleCalls;
+    updateAtomicMax(stats.maxRequestedBytes, static_cast<uint64_t>(sharedBytes));
+    updateAtomicMax(stats.maxLimitBytes, static_cast<uint64_t>(limitBytes));
+    if (sharedBytes <= limitBytes) {
+        ++stats.sharedCalls;
+        return true;
+    }
+    ++stats.fallbackCalls;
+    return false;
+}
+
+bool canUseCompressedSharedPointStage(const SubdivisionKernelArgs& args, std::size_t& sharedBytes) {
+    if (!compressedSharedMemorySubdivisionEnabled()) {
+        return false;
+    }
+    if (args.cellCount == 0 || args.vertexCount == 0) {
+        return false;
+    }
+    const bool fitsUint16 =
+        args.vertexCount <= 32767u &&
+        args.edgeCount <= 32767u &&
+        args.faceCount <= 32767u &&
+        args.cellCount <= 32767u &&
+        args.vertEdgesCount <= 65535u &&
+        args.edgeFacesCount <= 65535u &&
+        args.faceCellsCount <= 65535u &&
+        args.faceEdgesCount <= 65535u &&
+        args.vertEdgesOffsetCount <= 65535u &&
+        args.edgeFacesOffsetCount <= 65535u &&
+        args.faceCellsOffsetCount <= 65535u &&
+        args.faceEdgesOffsetCount <= 65535u;
+
+    sharedBytes = compressedSharedPointStageBytes(args);
+    const std::size_t limitBytes = sharedPointStageLimitBytes();
+    SharedPointStageStats& stats = sharedPointStageStats();
+    ++stats.compressedEligibleCalls;
+    updateAtomicMax(stats.compressedMaxRequestedBytes, static_cast<uint64_t>(sharedBytes));
+    updateAtomicMax(stats.maxLimitBytes, static_cast<uint64_t>(limitBytes));
+    if (fitsUint16 && sharedBytes <= limitBytes) {
+        ++stats.compressedSharedCalls;
+        return true;
+    }
+    ++stats.compressedFallbackCalls;
+    if (strictCompressedSharedMemorySubdivisionEnabled()) {
+        throw std::runtime_error(
+            "strict compressed shared-memory subdivision fallback: block does not fit");
+    }
+    return false;
+}
+
+void setSharedPointKernelAttribute(std::size_t sharedBytes) {
+    int device = 0;
+    checkCuda(cudaGetDevice(&device), "cudaGetDevice");
+    int maxOptin = 0;
+    if (cudaDeviceGetAttribute(&maxOptin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) == cudaSuccess &&
+        maxOptin > 0 &&
+        sharedBytes > 48u * 1024u) {
+        checkCuda(
+            cudaFuncSetAttribute(
+                computeSharedPointStageKernel,
+                cudaFuncAttributeMaxDynamicSharedMemorySize,
+                maxOptin),
+            "cudaFuncSetAttribute shared point stage");
+    }
+}
+
+void setCompressedSharedPointKernelAttribute(std::size_t sharedBytes) {
+    int device = 0;
+    checkCuda(cudaGetDevice(&device), "cudaGetDevice");
+    int maxOptin = 0;
+    if (cudaDeviceGetAttribute(&maxOptin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) == cudaSuccess &&
+        maxOptin > 0 &&
+        sharedBytes > 48u * 1024u) {
+        checkCuda(
+            cudaFuncSetAttribute(
+                computeCompressedSharedPointStageKernel,
+                cudaFuncAttributeMaxDynamicSharedMemorySize,
+                maxOptin),
+            "cudaFuncSetAttribute compressed shared point stage");
+    }
+}
+
+__global__ void computeSharedPointStageKernel(SubdivisionKernelArgs args) {
+    extern __shared__ unsigned char shared[];
+    std::size_t offset = 0;
+
+    CudaVec3* verts = carveShared<CudaVec3>(shared, offset, args.vertexCount);
+    CudaVec3* cellPoints = carveShared<CudaVec3>(shared, offset, args.cellCount);
+    CudaEdge* edges = carveShared<CudaEdge>(shared, offset, args.edgeCount);
+    uint32_t* vertEdgesOffset = carveShared<uint32_t>(shared, offset, args.vertEdgesOffsetCount);
+    uint32_t* edgeFacesOffset = carveShared<uint32_t>(shared, offset, args.edgeFacesOffsetCount);
+    uint32_t* faceCellsOffset = carveShared<uint32_t>(shared, offset, args.faceCellsOffsetCount);
+    uint32_t* faceEdgesOffset = carveShared<uint32_t>(shared, offset, args.faceEdgesOffsetCount);
+    int32_t* vertEdges = carveShared<int32_t>(shared, offset, args.vertEdgesCount);
+    int32_t* edgeFaces = carveShared<int32_t>(shared, offset, args.edgeFacesCount);
+    int32_t* faceCells = carveShared<int32_t>(shared, offset, args.faceCellsCount);
+    int32_t* faceEdges = carveShared<int32_t>(shared, offset, args.faceEdgesCount);
+    uint8_t* vertOnSurf = carveShared<uint8_t>(shared, offset, args.vertexCount);
+    uint8_t* edgeOnSurf = carveShared<uint8_t>(shared, offset, args.edgeCount);
+    uint8_t* faceOnSurf = carveShared<uint8_t>(shared, offset, args.faceCount);
+    CudaVec3* edgeCenters = carveShared<CudaVec3>(shared, offset, args.edgeCount);
+    CudaVec3* faceCenters = carveShared<CudaVec3>(shared, offset, args.faceCount);
+    CudaVec3* facePoints = carveShared<CudaVec3>(shared, offset, args.faceCount);
+    CudaVec3* edgePoints = carveShared<CudaVec3>(shared, offset, args.edgeCount);
+    CudaVec3* vertexPoints = carveShared<CudaVec3>(shared, offset, args.vertexCount);
+
+    copyToShared(verts, args.deviceVerts, args.vertexCount);
+    copyToShared(cellPoints, args.deviceCellPoints, args.cellCount);
+    copyToShared(edges, args.deviceEdges, args.edgeCount);
+    copyToShared(vertEdgesOffset, args.deviceVertEdgesOffset, args.vertEdgesOffsetCount);
+    copyToShared(edgeFacesOffset, args.deviceEdgeFacesOffset, args.edgeFacesOffsetCount);
+    copyToShared(faceCellsOffset, args.deviceFaceCellsOffset, args.faceCellsOffsetCount);
+    copyToShared(faceEdgesOffset, args.deviceFaceEdgesOffset, args.faceEdgesOffsetCount);
+    copyToShared(vertEdges, args.deviceVertEdges, args.vertEdgesCount);
+    copyToShared(edgeFaces, args.deviceEdgeFaces, args.edgeFacesCount);
+    copyToShared(faceCells, args.deviceFaceCells, args.faceCellsCount);
+    copyToShared(faceEdges, args.deviceFaceEdges, args.faceEdgesCount);
+    copyToShared(vertOnSurf, args.deviceVertOnSurf, args.vertexCount);
+    copyToShared(edgeOnSurf, args.deviceEdgeOnSurf, args.edgeCount);
+    copyToShared(faceOnSurf, args.deviceFaceOnSurf, args.faceCount);
+    __syncthreads();
+
+    for (uint32_t e = threadIdx.x; e < args.edgeCount; e += blockDim.x) {
+        edgeCenters[e] = scale(add(verts[edges[e].v[0]], verts[edges[e].v[1]]), 0.5f);
+    }
+    __syncthreads();
+
+    for (uint32_t f = threadIdx.x; f < args.faceCount; f += blockDim.x) {
+        CudaVec3 sum{0.0f, 0.0f, 0.0f};
+        for (uint32_t p = faceEdgesOffset[f]; p < faceEdgesOffset[f + 1]; ++p) {
+            const int32_t encoded = faceEdges[p];
+            const CudaEdge edge = edges[decodeIndex(encoded)];
+            const uint32_t v = encoded >= 0 ? edge.v[0] : edge.v[1];
+            sum = add(sum, verts[v]);
+        }
+        const CudaVec3 center = scale(sum, 0.25f);
+        faceCenters[f] = center;
+
+        if (faceOnSurf[f] != 0 || faceCellsOffset[f] == faceCellsOffset[f + 1]) {
+            facePoints[f] = center;
+        } else {
+            facePoints[f] = scale(add(center, averageCellsForFace(f, faceCellsOffset, faceCells, cellPoints)), 0.5f);
+        }
+    }
+    __syncthreads();
+
+    for (uint32_t e = threadIdx.x; e < args.edgeCount; e += blockDim.x) {
+        CudaVec3 faceSum{0.0f, 0.0f, 0.0f};
+        CudaVec3 boundaryFaceSum{0.0f, 0.0f, 0.0f};
+        CudaVec3 cellSum{0.0f, 0.0f, 0.0f};
+        uint32_t faceCount = 0;
+        uint32_t boundaryFaceCount = 0;
+        uint32_t cellCount = 0;
+
+        for (uint32_t p = edgeFacesOffset[e]; p < edgeFacesOffset[e + 1]; ++p) {
+            const uint32_t f = decodeIndex(edgeFaces[p]);
+            faceSum = add(faceSum, facePoints[f]);
+            ++faceCount;
+            if (faceOnSurf[f] != 0) {
+                boundaryFaceSum = add(boundaryFaceSum, facePoints[f]);
+                ++boundaryFaceCount;
+            }
+            for (uint32_t q = faceCellsOffset[f]; q < faceCellsOffset[f + 1]; ++q) {
+                const uint32_t c = decodeIndex(faceCells[q]);
+                if (!cellSeenForEdge(e, p, q, c, edgeFacesOffset, edgeFaces, faceCellsOffset, faceCells)) {
+                    cellSum = add(cellSum, cellPoints[c]);
+                    ++cellCount;
+                }
+            }
+        }
+
+        if (edgeOnSurf[e] != 0 && boundaryFaceCount > 0) {
+            edgePoints[e] = scale(add(edgeCenters[e], scale(boundaryFaceSum, 1.0f / boundaryFaceCount)), 0.5f);
+        } else {
+            CudaVec3 sum = edgeCenters[e];
+            float weight = 1.0f;
+            if (faceCount > 0) {
+                sum = add(sum, scale(faceSum, 1.0f / faceCount));
+                weight += 1.0f;
+            }
+            if (cellCount > 0) {
+                sum = add(sum, scale(cellSum, 1.0f / cellCount));
+                weight += 1.0f;
+            }
+            edgePoints[e] = scale(sum, 1.0f / weight);
+        }
+    }
+    __syncthreads();
+
+    for (uint32_t v = threadIdx.x; v < args.vertexCount; v += blockDim.x) {
+        CudaVec3 edgePointSum{0.0f, 0.0f, 0.0f};
+        CudaVec3 boundaryEdgeCenterSum{0.0f, 0.0f, 0.0f};
+        CudaVec3 faceSum{0.0f, 0.0f, 0.0f};
+        CudaVec3 boundaryFaceSum{0.0f, 0.0f, 0.0f};
+        CudaVec3 cellSum{0.0f, 0.0f, 0.0f};
+        uint32_t edgeCount = 0;
+        uint32_t boundaryEdgeCount = 0;
+        uint32_t faceCount = 0;
+        uint32_t boundaryFaceCount = 0;
+        uint32_t cellCount = 0;
+
+        for (uint32_t p = vertEdgesOffset[v]; p < vertEdgesOffset[v + 1]; ++p) {
+            const uint32_t e = decodeIndex(vertEdges[p]);
+            edgePointSum = add(edgePointSum, edgePoints[e]);
+            ++edgeCount;
+            if (edgeOnSurf[e] != 0) {
+                boundaryEdgeCenterSum = add(boundaryEdgeCenterSum, edgeCenters[e]);
+                ++boundaryEdgeCount;
+            }
+            for (uint32_t q = edgeFacesOffset[e]; q < edgeFacesOffset[e + 1]; ++q) {
+                const uint32_t f = decodeIndex(edgeFaces[q]);
+                if (!faceSeenForVertex(v, p, q, f, vertEdgesOffset, vertEdges, edgeFacesOffset, edgeFaces)) {
+                    faceSum = add(faceSum, facePoints[f]);
+                    ++faceCount;
+                    if (faceOnSurf[f] != 0) {
+                        boundaryFaceSum = add(boundaryFaceSum, facePoints[f]);
+                        ++boundaryFaceCount;
+                    }
+                }
+                for (uint32_t r = faceCellsOffset[f]; r < faceCellsOffset[f + 1]; ++r) {
+                    const uint32_t c = decodeIndex(faceCells[r]);
+                    if (!cellSeenForVertex(
+                            v, p, q, r, c,
+                            vertEdgesOffset, vertEdges,
+                            edgeFacesOffset, edgeFaces,
+                            faceCellsOffset, faceCells)) {
+                        cellSum = add(cellSum, cellPoints[c]);
+                        ++cellCount;
+                    }
+                }
+            }
+        }
+
+        if (vertOnSurf[v] != 0 && boundaryFaceCount > 0 && boundaryEdgeCount > 0) {
+            const float n = static_cast<float>(boundaryFaceCount);
+            const CudaVec3 faceAverage = scale(boundaryFaceSum, 1.0f / boundaryFaceCount);
+            const CudaVec3 edgeAverage = scale(boundaryEdgeCenterSum, 1.0f / boundaryEdgeCount);
+            vertexPoints[v] = scale(
+                add(add(faceAverage, scale(edgeAverage, 2.0f)), scale(verts[v], n - 3.0f)),
+                1.0f / n);
+        } else {
+            CudaVec3 sum = verts[v];
+            float weight = 1.0f;
+            if (edgeCount > 0) {
+                sum = add(sum, scale(edgePointSum, 1.0f / edgeCount));
+                weight += 1.0f;
+            }
+            if (faceCount > 0) {
+                sum = add(sum, scale(faceSum, 1.0f / faceCount));
+                weight += 1.0f;
+            }
+            if (cellCount > 0) {
+                sum = add(sum, scale(cellSum, 1.0f / cellCount));
+                weight += 1.0f;
+            }
+            vertexPoints[v] = scale(sum, 1.0f / weight);
+        }
+    }
+    __syncthreads();
+
+    for (uint32_t i = threadIdx.x; i < args.newVertexCount; i += blockDim.x) {
+        if (i < args.vertexCount) {
+            args.deviceOutVerts[i] = vertexPoints[i];
+        } else if (i < args.vertexCount + args.edgeCount) {
+            args.deviceOutVerts[i] = edgePoints[i - args.vertexCount];
+        } else if (i < args.vertexCount + args.edgeCount + args.faceCount) {
+            args.deviceOutVerts[i] = facePoints[i - args.vertexCount - args.edgeCount];
+        } else {
+            args.deviceOutVerts[i] = cellPoints[i - args.vertexCount - args.edgeCount - args.faceCount];
+        }
+    }
+}
+
+__device__ bool packedCellSeenForEdge(
+    uint32_t edge,
+    uint32_t currentFacePos,
+    uint32_t currentCellPos,
+    uint32_t cell,
+    const uint16_t* edgeFacesOffset,
+    const uint16_t* edgeFaces,
+    const uint16_t* faceCellsOffset,
+    const uint16_t* faceCells) {
+    for (uint32_t p = edgeFacesOffset[edge]; p <= currentFacePos; ++p) {
+        const uint32_t f = decodePackedIndex(edgeFaces[p]);
+        const uint32_t end = p == currentFacePos ? currentCellPos : faceCellsOffset[f + 1];
+        for (uint32_t q = faceCellsOffset[f]; q < end; ++q) {
+            if (decodePackedIndex(faceCells[q]) == cell) return true;
+        }
+    }
+    return false;
+}
+
+__device__ bool packedFaceSeenForVertex(
+    uint32_t vertex,
+    uint32_t currentEdgePos,
+    uint32_t currentFacePos,
+    uint32_t face,
+    const uint16_t* vertEdgesOffset,
+    const uint16_t* vertEdges,
+    const uint16_t* edgeFacesOffset,
+    const uint16_t* edgeFaces) {
+    for (uint32_t p = vertEdgesOffset[vertex]; p <= currentEdgePos; ++p) {
+        const uint32_t e = decodePackedIndex(vertEdges[p]);
+        const uint32_t end = p == currentEdgePos ? currentFacePos : edgeFacesOffset[e + 1];
+        for (uint32_t q = edgeFacesOffset[e]; q < end; ++q) {
+            if (decodePackedIndex(edgeFaces[q]) == face) return true;
+        }
+    }
+    return false;
+}
+
+__device__ bool packedCellSeenForVertex(
+    uint32_t vertex,
+    uint32_t currentEdgePos,
+    uint32_t currentFacePos,
+    uint32_t currentCellPos,
+    uint32_t cell,
+    const uint16_t* vertEdgesOffset,
+    const uint16_t* vertEdges,
+    const uint16_t* edgeFacesOffset,
+    const uint16_t* edgeFaces,
+    const uint16_t* faceCellsOffset,
+    const uint16_t* faceCells) {
+    for (uint32_t p = vertEdgesOffset[vertex]; p <= currentEdgePos; ++p) {
+        const uint32_t e = decodePackedIndex(vertEdges[p]);
+        const uint32_t faceEnd = p == currentEdgePos ? currentFacePos + 1 : edgeFacesOffset[e + 1];
+        for (uint32_t q = edgeFacesOffset[e]; q < faceEnd; ++q) {
+            const uint32_t f = decodePackedIndex(edgeFaces[q]);
+            const uint32_t cellEnd = (p == currentEdgePos && q == currentFacePos)
+                ? currentCellPos
+                : faceCellsOffset[f + 1];
+            for (uint32_t r = faceCellsOffset[f]; r < cellEnd; ++r) {
+                if (decodePackedIndex(faceCells[r]) == cell) return true;
+            }
+        }
+    }
+    return false;
+}
+
+__device__ CudaVec3 averagePackedCellsForFace(
+    uint32_t f,
+    const uint16_t* faceCellsOffset,
+    const uint16_t* faceCells,
+    const uint16_t* cellPoints) {
+    CudaVec3 sum{0.0f, 0.0f, 0.0f};
+    uint32_t count = 0;
+    for (uint32_t p = faceCellsOffset[f]; p < faceCellsOffset[f + 1]; ++p) {
+        sum = add(sum, loadPackedHalf3(cellPoints, decodePackedIndex(faceCells[p])));
+        ++count;
+    }
+    return count == 0 ? sum : scale(sum, 1.0f / static_cast<float>(count));
+}
+
+__global__ void computeCompressedSharedPointStageKernel(SubdivisionKernelArgs args) {
+    extern __shared__ unsigned char shared[];
+    std::size_t offset = 0;
+
+    uint16_t* verts = carveShared<uint16_t>(shared, offset, args.vertexCount * 3u);
+    uint16_t* cellPoints = carveShared<uint16_t>(shared, offset, args.cellCount * 3u);
+    uint16_t* edges = carveShared<uint16_t>(shared, offset, args.edgeCount * 2u);
+    uint16_t* vertEdgesOffset = carveShared<uint16_t>(shared, offset, args.vertEdgesOffsetCount);
+    uint16_t* edgeFacesOffset = carveShared<uint16_t>(shared, offset, args.edgeFacesOffsetCount);
+    uint16_t* faceCellsOffset = carveShared<uint16_t>(shared, offset, args.faceCellsOffsetCount);
+    uint16_t* faceEdgesOffset = carveShared<uint16_t>(shared, offset, args.faceEdgesOffsetCount);
+    uint16_t* vertEdges = carveShared<uint16_t>(shared, offset, args.vertEdgesCount);
+    uint16_t* edgeFaces = carveShared<uint16_t>(shared, offset, args.edgeFacesCount);
+    uint16_t* faceCells = carveShared<uint16_t>(shared, offset, args.faceCellsCount);
+    uint16_t* faceEdges = carveShared<uint16_t>(shared, offset, args.faceEdgesCount);
+    const uint32_t vertFlagBytes = (args.vertexCount + 7u) / 8u;
+    const uint32_t edgeFlagBytes = (args.edgeCount + 7u) / 8u;
+    const uint32_t faceFlagBytes = (args.faceCount + 7u) / 8u;
+    uint8_t* vertOnSurf = carveShared<uint8_t>(shared, offset, vertFlagBytes);
+    uint8_t* edgeOnSurf = carveShared<uint8_t>(shared, offset, edgeFlagBytes);
+    uint8_t* faceOnSurf = carveShared<uint8_t>(shared, offset, faceFlagBytes);
+    uint16_t* edgeCenters = carveShared<uint16_t>(shared, offset, args.edgeCount * 3u);
+    uint16_t* faceCenters = carveShared<uint16_t>(shared, offset, args.faceCount * 3u);
+    uint16_t* facePoints = carveShared<uint16_t>(shared, offset, args.faceCount * 3u);
+    uint16_t* edgePoints = carveShared<uint16_t>(shared, offset, args.edgeCount * 3u);
+    uint16_t* vertexPoints = carveShared<uint16_t>(shared, offset, args.vertexCount * 3u);
+
+    for (uint32_t i = threadIdx.x; i < args.vertexCount; i += blockDim.x) {
+        storePackedHalf3(verts, i, args.deviceVerts[i]);
+    }
+    for (uint32_t i = threadIdx.x; i < args.cellCount; i += blockDim.x) {
+        storePackedHalf3(cellPoints, i, args.deviceCellPoints[i]);
+    }
+    for (uint32_t i = threadIdx.x; i < args.edgeCount; i += blockDim.x) {
+        edges[i * 2u + 0u] = static_cast<uint16_t>(args.deviceEdges[i].v[0]);
+        edges[i * 2u + 1u] = static_cast<uint16_t>(args.deviceEdges[i].v[1]);
+    }
+    for (uint32_t i = threadIdx.x; i < args.vertEdgesOffsetCount; i += blockDim.x) {
+        vertEdgesOffset[i] = static_cast<uint16_t>(args.deviceVertEdgesOffset[i]);
+    }
+    for (uint32_t i = threadIdx.x; i < args.edgeFacesOffsetCount; i += blockDim.x) {
+        edgeFacesOffset[i] = static_cast<uint16_t>(args.deviceEdgeFacesOffset[i]);
+    }
+    for (uint32_t i = threadIdx.x; i < args.faceCellsOffsetCount; i += blockDim.x) {
+        faceCellsOffset[i] = static_cast<uint16_t>(args.deviceFaceCellsOffset[i]);
+    }
+    for (uint32_t i = threadIdx.x; i < args.faceEdgesOffsetCount; i += blockDim.x) {
+        faceEdgesOffset[i] = static_cast<uint16_t>(args.deviceFaceEdgesOffset[i]);
+    }
+    for (uint32_t i = threadIdx.x; i < args.vertEdgesCount; i += blockDim.x) {
+        vertEdges[i] = packEncodedIndex(args.deviceVertEdges[i]);
+    }
+    for (uint32_t i = threadIdx.x; i < args.edgeFacesCount; i += blockDim.x) {
+        edgeFaces[i] = packEncodedIndex(args.deviceEdgeFaces[i]);
+    }
+    for (uint32_t i = threadIdx.x; i < args.faceCellsCount; i += blockDim.x) {
+        faceCells[i] = packEncodedIndex(args.deviceFaceCells[i]);
+    }
+    for (uint32_t i = threadIdx.x; i < args.faceEdgesCount; i += blockDim.x) {
+        faceEdges[i] = packEncodedIndex(args.deviceFaceEdges[i]);
+    }
+    for (uint32_t i = threadIdx.x; i < vertFlagBytes; i += blockDim.x) {
+        uint8_t bits = 0;
+        for (uint32_t b = 0; b < 8; ++b) {
+            const uint32_t item = i * 8u + b;
+            if (item < args.vertexCount && args.deviceVertOnSurf[item] != 0) {
+                bits |= uint8_t(1u << b);
+            }
+        }
+        vertOnSurf[i] = bits;
+    }
+    for (uint32_t i = threadIdx.x; i < edgeFlagBytes; i += blockDim.x) {
+        uint8_t bits = 0;
+        for (uint32_t b = 0; b < 8; ++b) {
+            const uint32_t item = i * 8u + b;
+            if (item < args.edgeCount && args.deviceEdgeOnSurf[item] != 0) {
+                bits |= uint8_t(1u << b);
+            }
+        }
+        edgeOnSurf[i] = bits;
+    }
+    for (uint32_t i = threadIdx.x; i < faceFlagBytes; i += blockDim.x) {
+        uint8_t bits = 0;
+        for (uint32_t b = 0; b < 8; ++b) {
+            const uint32_t item = i * 8u + b;
+            if (item < args.faceCount && args.deviceFaceOnSurf[item] != 0) {
+                bits |= uint8_t(1u << b);
+            }
+        }
+        faceOnSurf[i] = bits;
+    }
+    __syncthreads();
+
+    for (uint32_t e = threadIdx.x; e < args.edgeCount; e += blockDim.x) {
+        const uint32_t a = edges[e * 2u + 0u];
+        const uint32_t b = edges[e * 2u + 1u];
+        storePackedHalf3(edgeCenters, e, scale(add(loadPackedHalf3(verts, a), loadPackedHalf3(verts, b)), 0.5f));
+    }
+    __syncthreads();
+
+    for (uint32_t f = threadIdx.x; f < args.faceCount; f += blockDim.x) {
+        CudaVec3 sum{0.0f, 0.0f, 0.0f};
+        for (uint32_t p = faceEdgesOffset[f]; p < faceEdgesOffset[f + 1]; ++p) {
+            const uint16_t encoded = faceEdges[p];
+            const uint32_t e = decodePackedIndex(encoded);
+            const uint32_t v = packedSign(encoded) >= 0 ? edges[e * 2u + 0u] : edges[e * 2u + 1u];
+            sum = add(sum, loadPackedHalf3(verts, v));
+        }
+        const CudaVec3 center = scale(sum, 0.25f);
+        storePackedHalf3(faceCenters, f, center);
+        if (bitIsSet(faceOnSurf, f) || faceCellsOffset[f] == faceCellsOffset[f + 1]) {
+            storePackedHalf3(facePoints, f, center);
+        } else {
+            storePackedHalf3(facePoints, f, scale(add(center, averagePackedCellsForFace(f, faceCellsOffset, faceCells, cellPoints)), 0.5f));
+        }
+    }
+    __syncthreads();
+
+    for (uint32_t e = threadIdx.x; e < args.edgeCount; e += blockDim.x) {
+        CudaVec3 faceSum{0.0f, 0.0f, 0.0f};
+        CudaVec3 boundaryFaceSum{0.0f, 0.0f, 0.0f};
+        CudaVec3 cellSum{0.0f, 0.0f, 0.0f};
+        uint32_t faceCount = 0;
+        uint32_t boundaryFaceCount = 0;
+        uint32_t cellCount = 0;
+        for (uint32_t p = edgeFacesOffset[e]; p < edgeFacesOffset[e + 1]; ++p) {
+            const uint32_t f = decodePackedIndex(edgeFaces[p]);
+            const CudaVec3 fp = loadPackedHalf3(facePoints, f);
+            faceSum = add(faceSum, fp);
+            ++faceCount;
+            if (bitIsSet(faceOnSurf, f)) {
+                boundaryFaceSum = add(boundaryFaceSum, fp);
+                ++boundaryFaceCount;
+            }
+            for (uint32_t q = faceCellsOffset[f]; q < faceCellsOffset[f + 1]; ++q) {
+                const uint32_t c = decodePackedIndex(faceCells[q]);
+                if (!packedCellSeenForEdge(e, p, q, c, edgeFacesOffset, edgeFaces, faceCellsOffset, faceCells)) {
+                    cellSum = add(cellSum, loadPackedHalf3(cellPoints, c));
+                    ++cellCount;
+                }
+            }
+        }
+        if (bitIsSet(edgeOnSurf, e) && boundaryFaceCount > 0) {
+            storePackedHalf3(edgePoints, e, scale(add(loadPackedHalf3(edgeCenters, e), scale(boundaryFaceSum, 1.0f / boundaryFaceCount)), 0.5f));
+        } else {
+            CudaVec3 sum = loadPackedHalf3(edgeCenters, e);
+            float weight = 1.0f;
+            if (faceCount > 0) {
+                sum = add(sum, scale(faceSum, 1.0f / faceCount));
+                weight += 1.0f;
+            }
+            if (cellCount > 0) {
+                sum = add(sum, scale(cellSum, 1.0f / cellCount));
+                weight += 1.0f;
+            }
+            storePackedHalf3(edgePoints, e, scale(sum, 1.0f / weight));
+        }
+    }
+    __syncthreads();
+
+    for (uint32_t v = threadIdx.x; v < args.vertexCount; v += blockDim.x) {
+        CudaVec3 edgePointSum{0.0f, 0.0f, 0.0f};
+        CudaVec3 boundaryEdgeCenterSum{0.0f, 0.0f, 0.0f};
+        CudaVec3 faceSum{0.0f, 0.0f, 0.0f};
+        CudaVec3 boundaryFaceSum{0.0f, 0.0f, 0.0f};
+        CudaVec3 cellSum{0.0f, 0.0f, 0.0f};
+        uint32_t edgeCount = 0;
+        uint32_t boundaryEdgeCount = 0;
+        uint32_t faceCount = 0;
+        uint32_t boundaryFaceCount = 0;
+        uint32_t cellCount = 0;
+        for (uint32_t p = vertEdgesOffset[v]; p < vertEdgesOffset[v + 1]; ++p) {
+            const uint32_t e = decodePackedIndex(vertEdges[p]);
+            edgePointSum = add(edgePointSum, loadPackedHalf3(edgePoints, e));
+            ++edgeCount;
+            if (bitIsSet(edgeOnSurf, e)) {
+                boundaryEdgeCenterSum = add(boundaryEdgeCenterSum, loadPackedHalf3(edgeCenters, e));
+                ++boundaryEdgeCount;
+            }
+            for (uint32_t q = edgeFacesOffset[e]; q < edgeFacesOffset[e + 1]; ++q) {
+                const uint32_t f = decodePackedIndex(edgeFaces[q]);
+                if (!packedFaceSeenForVertex(v, p, q, f, vertEdgesOffset, vertEdges, edgeFacesOffset, edgeFaces)) {
+                    const CudaVec3 fp = loadPackedHalf3(facePoints, f);
+                    faceSum = add(faceSum, fp);
+                    ++faceCount;
+                    if (bitIsSet(faceOnSurf, f)) {
+                        boundaryFaceSum = add(boundaryFaceSum, fp);
+                        ++boundaryFaceCount;
+                    }
+                }
+                for (uint32_t r = faceCellsOffset[f]; r < faceCellsOffset[f + 1]; ++r) {
+                    const uint32_t c = decodePackedIndex(faceCells[r]);
+                    if (!packedCellSeenForVertex(
+                            v, p, q, r, c,
+                            vertEdgesOffset, vertEdges,
+                            edgeFacesOffset, edgeFaces,
+                            faceCellsOffset, faceCells)) {
+                        cellSum = add(cellSum, loadPackedHalf3(cellPoints, c));
+                        ++cellCount;
+                    }
+                }
+            }
+        }
+        if (bitIsSet(vertOnSurf, v) && boundaryFaceCount > 0 && boundaryEdgeCount > 0) {
+            const float n = static_cast<float>(boundaryFaceCount);
+            const CudaVec3 faceAverage = scale(boundaryFaceSum, 1.0f / boundaryFaceCount);
+            const CudaVec3 edgeAverage = scale(boundaryEdgeCenterSum, 1.0f / boundaryEdgeCount);
+            storePackedHalf3(vertexPoints, v, scale(
+                add(add(faceAverage, scale(edgeAverage, 2.0f)), scale(loadPackedHalf3(verts, v), n - 3.0f)),
+                1.0f / n));
+        } else {
+            CudaVec3 sum = loadPackedHalf3(verts, v);
+            float weight = 1.0f;
+            if (edgeCount > 0) {
+                sum = add(sum, scale(edgePointSum, 1.0f / edgeCount));
+                weight += 1.0f;
+            }
+            if (faceCount > 0) {
+                sum = add(sum, scale(faceSum, 1.0f / faceCount));
+                weight += 1.0f;
+            }
+            if (cellCount > 0) {
+                sum = add(sum, scale(cellSum, 1.0f / cellCount));
+                weight += 1.0f;
+            }
+            storePackedHalf3(vertexPoints, v, scale(sum, 1.0f / weight));
+        }
+    }
+    __syncthreads();
+
+    for (uint32_t i = threadIdx.x; i < args.newVertexCount; i += blockDim.x) {
+        if (i < args.vertexCount) {
+            args.deviceOutVerts[i] = loadPackedHalf3(vertexPoints, i);
+        } else if (i < args.vertexCount + args.edgeCount) {
+            args.deviceOutVerts[i] = loadPackedHalf3(edgePoints, i - args.vertexCount);
+        } else if (i < args.vertexCount + args.edgeCount + args.faceCount) {
+            args.deviceOutVerts[i] = loadPackedHalf3(facePoints, i - args.vertexCount - args.edgeCount);
+        } else {
+            args.deviceOutVerts[i] = loadPackedHalf3(cellPoints, i - args.vertexCount - args.edgeCount - args.faceCount);
+        }
+    }
+}
 
 void launchPointKernels(const SubdivisionKernelArgs& args, cudaStream_t stream) {
     constexpr uint32_t threads = 256;
@@ -1083,6 +1908,22 @@ void launchTopologyKernels(const SubdivisionKernelArgs& args, cudaStream_t strea
 }
 
 void runPointStage(const SubdivisionKernelArgs& args, bool useGraph) {
+    std::size_t compressedSharedBytes = 0;
+    if (canUseCompressedSharedPointStage(args, compressedSharedBytes)) {
+        setCompressedSharedPointKernelAttribute(compressedSharedBytes);
+        computeCompressedSharedPointStageKernel<<<1, 256, compressedSharedBytes, 0>>>(args);
+        checkCuda(cudaGetLastError(), "CUDA compressed shared-memory subdivision point launch");
+        checkCuda(cudaStreamSynchronize(0), "CUDA compressed shared-memory subdivision point sync");
+        return;
+    }
+    std::size_t sharedBytes = 0;
+    if (canUseSharedPointStage(args, sharedBytes)) {
+        setSharedPointKernelAttribute(sharedBytes);
+        computeSharedPointStageKernel<<<1, 256, sharedBytes, 0>>>(args);
+        checkCuda(cudaGetLastError(), "CUDA shared-memory subdivision point launch");
+        checkCuda(cudaStreamSynchronize(0), "CUDA shared-memory subdivision point sync");
+        return;
+    }
     if (!useGraph) {
         launchPointKernels(args, 0);
         checkCuda(cudaGetLastError(), "CUDA subdivision point launch");
@@ -1199,6 +2040,14 @@ MeshBlockSubdivisionResult catmullClarkSubdivideCudaRawDeviceResident(
         kernelArgs.cellCount = cellCount;
         kernelArgs.newVertexCount = newVertexCount;
         kernelArgs.newCellCount = newCellCount;
+        kernelArgs.vertEdgesCount = static_cast<uint32_t>(cache.vertEdges.size());
+        kernelArgs.edgeFacesCount = static_cast<uint32_t>(cache.edgeFaces.size());
+        kernelArgs.faceCellsCount = static_cast<uint32_t>(cache.faceCells.size());
+        kernelArgs.faceEdgesCount = static_cast<uint32_t>(cache.faceEdges.size());
+        kernelArgs.vertEdgesOffsetCount = static_cast<uint32_t>(cache.vertEdgesOffset.size());
+        kernelArgs.edgeFacesOffsetCount = static_cast<uint32_t>(cache.edgeFacesOffset.size());
+        kernelArgs.faceCellsOffsetCount = static_cast<uint32_t>(cache.faceCellsOffset.size());
+        kernelArgs.faceEdgesOffsetCount = static_cast<uint32_t>(cache.faceEdgesOffset.size());
 
         const auto pointBegin = std::chrono::steady_clock::now();
         localTiming.pointComputeBeginTime = pointBegin;
@@ -1403,6 +2252,14 @@ MeshBlockSubdivisionResult catmullClarkSubdivideCudaRawImpl(
         kernelArgs.cellCount = cellCount;
         kernelArgs.newVertexCount = newVertexCount;
         kernelArgs.newCellCount = newCellCount;
+        kernelArgs.vertEdgesCount = static_cast<uint32_t>(block.vertEdges.size());
+        kernelArgs.edgeFacesCount = static_cast<uint32_t>(block.edgeFaces.size());
+        kernelArgs.faceCellsCount = static_cast<uint32_t>(block.faceCells.size());
+        kernelArgs.faceEdgesCount = static_cast<uint32_t>(block.faceEdges.size());
+        kernelArgs.vertEdgesOffsetCount = static_cast<uint32_t>(block.vertEdgesOffset.size());
+        kernelArgs.edgeFacesOffsetCount = static_cast<uint32_t>(block.edgeFacesOffset.size());
+        kernelArgs.faceCellsOffsetCount = static_cast<uint32_t>(block.faceCellsOffset.size());
+        kernelArgs.faceEdgesOffsetCount = static_cast<uint32_t>(block.faceEdgesOffset.size());
 
         const auto pointBegin = std::chrono::steady_clock::now();
         localTiming.pointComputeBeginTime = pointBegin;

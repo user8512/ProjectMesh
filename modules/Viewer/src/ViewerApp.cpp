@@ -129,6 +129,7 @@ struct ClipWarmupResult {
 enum class ViewResetMode {
     Reset,
     Retarget,
+    Preserve,
 };
 
 double elapsedMs(std::chrono::steady_clock::time_point begin,
@@ -353,7 +354,7 @@ void rebuildViewerCaches(const meshblock::Mesh& mesh,
 
     if (viewReset == ViewResetMode::Reset) {
         resetCameraToBounds(state, source.bounds);
-    } else {
+    } else if (viewReset == ViewResetMode::Retarget) {
         retargetCameraToBounds(state, source.bounds);
     }
 
@@ -1048,7 +1049,7 @@ int main(int argc, char** argv) {
                     rebuildViewerCaches(
                         document.mesh(),
                         state,
-                        ViewResetMode::Retarget,
+                        ViewResetMode::Preserve,
                         renderSource,
                         render,
                         visibleCells,
@@ -1067,7 +1068,7 @@ int main(int argc, char** argv) {
                             rebuildViewerCaches(
                                 document.mesh(),
                                 state,
-                                ViewResetMode::Retarget,
+                                ViewResetMode::Preserve,
                                 renderSource,
                                 render,
                                 visibleCells,
@@ -1304,7 +1305,7 @@ int main(int argc, char** argv) {
                                 rebuildViewerCaches(
                                     document.mesh(),
                                     state,
-                                    ViewResetMode::Retarget,
+                                    ViewResetMode::Preserve,
                                     renderSource,
                                     render,
                                     visibleCells,

@@ -12,6 +12,7 @@
 #include <iostream>
 #include <limits>
 #include <mutex>
+#include <queue>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -678,6 +679,231 @@ std::vector<uint32_t> aabbTreePartitionCentroids(const std::vector<Vec3>& centro
     return labels;
 }
 
+double distanceSquaredToClosestCenter(const Vec3& point,
+                                      const std::vector<Vec3>& centers) {
+    double best = std::numeric_limits<double>::max();
+    for (const Vec3& center : centers) {
+        best = std::min(best, static_cast<double>((point - center).squaredNorm()));
+    }
+    return best;
+}
+
+std::vector<Vec3> initializePartitionCenters(const std::vector<Vec3>& centroids,
+                                             uint32_t clusterCount) {
+    const uint32_t k = std::max<uint32_t>(
+        1,
+        std::min<uint32_t>(clusterCount, static_cast<uint32_t>(centroids.size())));
+
+    std::vector<Vec3> centers;
+    centers.reserve(k);
+    centers.push_back(centroids[0]);
+
+    while (centers.size() < k) {
+        uint32_t bestCell = 0;
+        double bestDistance = -1.0;
+        for (uint32_t c = 0; c < centroids.size(); ++c) {
+            const double distance = distanceSquaredToClosestCenter(centroids[c], centers);
+            if (distance > bestDistance) {
+                bestDistance = distance;
+                bestCell = c;
+            }
+        }
+        centers.push_back(centroids[bestCell]);
+    }
+    return centers;
+}
+
+std::vector<uint32_t> kmeansPartitionCentroids(const std::vector<Vec3>& centroids,
+                                               uint32_t clusterCount,
+                                               uint32_t iterations) {
+    if (centroids.empty()) {
+        return {};
+    }
+
+    const uint32_t k = std::max<uint32_t>(
+        1,
+        std::min<uint32_t>(clusterCount, static_cast<uint32_t>(centroids.size())));
+    std::vector<Vec3> centers = initializePartitionCenters(centroids, k);
+    std::vector<uint32_t> labels(centroids.size(), 0);
+
+    for (uint32_t iter = 0; iter < std::max<uint32_t>(1, iterations); ++iter) {
+        bool changed = false;
+        for (uint32_t c = 0; c < centroids.size(); ++c) {
+            uint32_t bestLabel = 0;
+            double bestDistance = std::numeric_limits<double>::max();
+            for (uint32_t label = 0; label < k; ++label) {
+                const double distance = (centroids[c] - centers[label]).squaredNorm();
+                if (distance < bestDistance) {
+                    bestDistance = distance;
+                    bestLabel = label;
+                }
+            }
+            if (labels[c] != bestLabel) {
+                labels[c] = bestLabel;
+                changed = true;
+            }
+        }
+
+        std::vector<Vec3> sums(k, Vec3::Zero());
+        std::vector<uint32_t> counts(k, 0);
+        for (uint32_t c = 0; c < centroids.size(); ++c) {
+            sums[labels[c]] += centroids[c];
+            ++counts[labels[c]];
+        }
+
+        for (uint32_t label = 0; label < k; ++label) {
+            if (counts[label] > 0) {
+                centers[label] = sums[label] / static_cast<double>(counts[label]);
+            } else {
+                uint32_t replacement = 0;
+                double bestDistance = -1.0;
+                for (uint32_t c = 0; c < centroids.size(); ++c) {
+                    const double distance = distanceSquaredToClosestCenter(centroids[c], centers);
+                    if (distance > bestDistance) {
+                        bestDistance = distance;
+                        replacement = c;
+                    }
+                }
+                centers[label] = centroids[replacement];
+            }
+        }
+
+        if (!changed) {
+            break;
+        }
+    }
+
+    return labels;
+}
+
+struct GraphCandidate {
+    double priority = 0.0;
+    uint32_t label = 0;
+    uint32_t cell = 0;
+
+    bool operator<(const GraphCandidate& other) const {
+        if (priority != other.priority) {
+            return priority > other.priority;
+        }
+        if (label != other.label) {
+            return label > other.label;
+        }
+        return cell > other.cell;
+    }
+};
+
+std::vector<uint32_t> graphPartitionLabels(const std::vector<Vec3>& centroids,
+                                           const std::vector<std::vector<uint32_t>>& adjacency,
+                                           uint32_t clusterCount) {
+    if (centroids.empty()) {
+        return {};
+    }
+
+    const uint32_t k = std::max<uint32_t>(
+        1,
+        std::min<uint32_t>(clusterCount, static_cast<uint32_t>(centroids.size())));
+    if (k == 1) {
+        return std::vector<uint32_t>(centroids.size(), 0);
+    }
+
+    const std::vector<Vec3> centers = initializePartitionCenters(centroids, k);
+    std::vector<uint32_t> seedCells(k, 0);
+    std::vector<uint8_t> usedSeed(centroids.size(), 0);
+    for (uint32_t label = 0; label < k; ++label) {
+        uint32_t bestCell = 0;
+        double bestDistance = std::numeric_limits<double>::max();
+        for (uint32_t c = 0; c < centroids.size(); ++c) {
+            if (usedSeed[c]) {
+                continue;
+            }
+            const double distance = (centroids[c] - centers[label]).squaredNorm();
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                bestCell = c;
+            }
+        }
+        seedCells[label] = bestCell;
+        usedSeed[bestCell] = 1;
+    }
+
+    const uint32_t maxClusterSize = static_cast<uint32_t>(
+        (static_cast<uint64_t>(centroids.size()) + k - 1) / k);
+    const uint32_t unassigned = std::numeric_limits<uint32_t>::max();
+    std::vector<uint32_t> labels(centroids.size(), unassigned);
+    std::vector<uint32_t> counts(k, 0);
+    std::priority_queue<GraphCandidate> queue;
+
+    for (uint32_t label = 0; label < k; ++label) {
+        const uint32_t seed = seedCells[label];
+        labels[seed] = label;
+        counts[label] = 1;
+        for (uint32_t nb : adjacency[seed]) {
+            queue.push(GraphCandidate{(centroids[nb] - centers[label]).squaredNorm(), label, nb});
+        }
+    }
+
+    while (!queue.empty()) {
+        const GraphCandidate candidate = queue.top();
+        queue.pop();
+        if (labels[candidate.cell] != unassigned || counts[candidate.label] >= maxClusterSize) {
+            continue;
+        }
+
+        labels[candidate.cell] = candidate.label;
+        ++counts[candidate.label];
+        for (uint32_t nb : adjacency[candidate.cell]) {
+            if (labels[nb] == unassigned) {
+                queue.push(GraphCandidate{
+                    (centroids[nb] - centers[candidate.label]).squaredNorm(),
+                    candidate.label,
+                    nb});
+            }
+        }
+    }
+
+    for (uint32_t c = 0; c < centroids.size(); ++c) {
+        if (labels[c] != unassigned) {
+            continue;
+        }
+
+        uint32_t bestLabel = 0;
+        double bestDistance = std::numeric_limits<double>::max();
+        for (uint32_t label = 0; label < k; ++label) {
+            if (counts[label] >= maxClusterSize && c + 1 < centroids.size()) {
+                continue;
+            }
+            const double distance = (centroids[c] - centers[label]).squaredNorm();
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                bestLabel = label;
+            }
+        }
+        labels[c] = bestLabel;
+        ++counts[bestLabel];
+    }
+
+    return labels;
+}
+
+std::vector<uint32_t> partitionLabels(const std::vector<Vec3>& centroids,
+                                      const std::vector<MeshBlock::Hex>& cells,
+                                      const std::vector<std::vector<uint32_t>>& adjacency,
+                                      uint32_t clusterCount,
+                                      const ClusteringParams& params) {
+    switch (params.method) {
+    case ClusteringMethod::Aabb:
+        return aabbTreePartitionCentroids(centroids, clusterCount);
+    case ClusteringMethod::KMeans:
+        return kmeansPartitionCentroids(centroids, clusterCount, params.kmeansIterations);
+    case ClusteringMethod::Graph:
+        if (adjacency.empty() && !cells.empty()) {
+            return graphPartitionLabels(centroids, buildCellFaceAdjacency(cells), clusterCount);
+        }
+        return graphPartitionLabels(centroids, adjacency, clusterCount);
+    }
+    return aabbTreePartitionCentroids(centroids, clusterCount);
+}
+
 RawMeshBlock buildRawBlockForCluster(
     uint32_t cluster,
     const std::vector<std::vector<uint32_t>>& coreCells,
@@ -801,8 +1027,9 @@ std::vector<uint32_t> aabbTreePartitionHexes(
         return std::vector<uint32_t>(cells.size(), 0);
     }
     const std::vector<Vec3> centroids = computeCellCentroids(verts, cells);
-    std::vector<uint32_t> labels = aabbTreePartitionCentroids(centroids, clusterCount);
     const std::vector<std::vector<uint32_t>> adjacency = buildCellFaceAdjacency(cells);
+    std::vector<uint32_t> labels =
+        partitionLabels(centroids, cells, adjacency, clusterCount, params);
     labels = enforceConnectedLabels(std::move(labels), adjacency, clusterCount);
     labels = refineBoundaryLabels(std::move(labels), adjacency, clusterCount, params);
     return enforceConnectedLabels(std::move(labels), adjacency, clusterCount);
@@ -842,16 +1069,19 @@ std::vector<RawMeshBlock> buildClusteredRawMeshBlocks(
     const std::vector<Vec3> centroids = computeCellCentroids(verts, cells);
     const auto centroidsEnd = std::chrono::steady_clock::now();
 
-    const auto partitionBegin = std::chrono::steady_clock::now();
-    std::vector<uint32_t> labels = aabbTreePartitionCentroids(centroids, activeClusterCount);
-    const auto partitionEnd = std::chrono::steady_clock::now();
-
     const auto adjacencyBegin = std::chrono::steady_clock::now();
     std::vector<std::vector<uint32_t>> adjacency;
-    if (params.enforceConnected || params.enableBoundaryRefinement) {
+    if (params.method == ClusteringMethod::Graph ||
+        params.enforceConnected ||
+        params.enableBoundaryRefinement) {
         adjacency = buildCellFaceAdjacency(cells);
     }
     const auto adjacencyEnd = std::chrono::steady_clock::now();
+
+    const auto partitionBegin = std::chrono::steady_clock::now();
+    std::vector<uint32_t> labels =
+        partitionLabels(centroids, cells, adjacency, activeClusterCount, params);
+    const auto partitionEnd = std::chrono::steady_clock::now();
 
     const auto connected1Begin = std::chrono::steady_clock::now();
     if (params.enforceConnected) {
@@ -1003,17 +1233,20 @@ ClusteredMeshBlockBuildResult buildClusteredMeshBlocksWithTiming(
     const auto centroidsEnd = std::chrono::steady_clock::now();
     result.timing.computeCellCentroidsMs = elapsedMs(centroidsBegin, centroidsEnd);
 
-    const auto partitionBegin = std::chrono::steady_clock::now();
-    std::vector<uint32_t> labels = aabbTreePartitionCentroids(centroids, activeClusterCount);
-    const auto partitionEnd = std::chrono::steady_clock::now();
-    result.timing.aabbClusteringMs = elapsedMs(partitionBegin, partitionEnd);
-
     const auto adjacencyBegin = std::chrono::steady_clock::now();
     std::vector<std::vector<uint32_t>> adjacency;
-    if (params.enforceConnected || params.enableBoundaryRefinement) {
+    if (params.method == ClusteringMethod::Graph ||
+        params.enforceConnected ||
+        params.enableBoundaryRefinement) {
         adjacency = buildCellFaceAdjacency(cells);
     }
     const auto adjacencyEnd = std::chrono::steady_clock::now();
+
+    const auto partitionBegin = std::chrono::steady_clock::now();
+    std::vector<uint32_t> labels =
+        partitionLabels(centroids, cells, adjacency, activeClusterCount, params);
+    const auto partitionEnd = std::chrono::steady_clock::now();
+    result.timing.aabbClusteringMs = elapsedMs(partitionBegin, partitionEnd);
 
     const auto connected1Begin = std::chrono::steady_clock::now();
     if (params.enforceConnected) {
@@ -1162,17 +1395,20 @@ ClusteredMeshBlockBuildTiming buildClusteredMeshBlocksStreaming(
     const auto centroidsEnd = std::chrono::steady_clock::now();
     timing.computeCellCentroidsMs = elapsedMs(centroidsBegin, centroidsEnd);
 
-    const auto partitionBegin = std::chrono::steady_clock::now();
-    std::vector<uint32_t> labels = aabbTreePartitionCentroids(centroids, activeClusterCount);
-    const auto partitionEnd = std::chrono::steady_clock::now();
-    timing.aabbClusteringMs = elapsedMs(partitionBegin, partitionEnd);
-
     const auto adjacencyBegin = std::chrono::steady_clock::now();
     std::vector<std::vector<uint32_t>> adjacency;
-    if (params.enforceConnected || params.enableBoundaryRefinement) {
+    if (params.method == ClusteringMethod::Graph ||
+        params.enforceConnected ||
+        params.enableBoundaryRefinement) {
         adjacency = buildCellFaceAdjacency(cells);
     }
     const auto adjacencyEnd = std::chrono::steady_clock::now();
+
+    const auto partitionBegin = std::chrono::steady_clock::now();
+    std::vector<uint32_t> labels =
+        partitionLabels(centroids, cells, adjacency, activeClusterCount, params);
+    const auto partitionEnd = std::chrono::steady_clock::now();
+    timing.aabbClusteringMs = elapsedMs(partitionBegin, partitionEnd);
 
     const auto connected1Begin = std::chrono::steady_clock::now();
     if (params.enforceConnected) {
