@@ -465,6 +465,133 @@ Memory
 
 同样的数据会写入 `summary.json` 的 `memory` 字段。
 
+## 论文实验脚本
+
+为了支持论文中的额外对比实验，`test/` 目录下增加了若干测试和绘图路径。这些脚本主要用于复现实验表格、隔离不同分块策略、测试 shared-memory-style 极小块 baseline，以及生成论文图。除非特别说明，性能实验建议先完成 Release CUDA 构建，然后使用 `--skip-build` 避免每次重复 CMake 构建。
+
+### 单次 pipeline 测试
+
+`test/run_full_pipeline.py` 是基础入口，用于运行一次读网格、分块、可选细分、可选内存采样，并生成：
+
+```text
+output/<case>/pipeline.log
+output/<case>/timing_detail.txt
+output/<case>/summary.json
+```
+
+常用示例：
+
+```powershell
+python test\run_full_pipeline.py input\bunny_subdiv_2.mesh --device gpu --clusters auto --target-cells-per-block 200000 --no-subdiv-output --skip-build
+```
+
+只比较分块时可以跳过 subdivision：
+
+```powershell
+python test\run_full_pipeline.py input\bunny_subdiv_2.mesh --cluster-only --clusters 16 --clustering-method aabb --skip-build
+```
+
+`--cluster-only` 只构建 raw blocks 并输出 core/ribbon 统计，不会执行 Catmull-Clark subdivision，也不会写出 subdivided mesh。
+
+### AABB 和 KMeans 分块对比
+
+`test/compare_clustering_methods.py` 用于论文中比较 AABB 和 KMeans 两种分块方法。脚本固定使用 `--cluster-only` 和 `--no-profile-subdiv`，因此只测分块，不跑 subdivision。输出包含：
+
+- `cluster_ms`：构建 raw blocks 的 wall time。
+- `mean_block_ribbon_ratio`：先对每个 block 计算 `ribbon cells / (core cells + ribbon cells)`，再对所有非空 block 取平均。
+
+默认测试 `8, 16, 32, 64` 个 blocks：
+
+```powershell
+python test\compare_clustering_methods.py bunny_subdiv_2 --device gpu --skip-build
+```
+
+只测试单个 block count：
+
+```powershell
+python test\compare_clustering_methods.py bunny_subdiv_2 -k 16 --device gpu --skip-build
+```
+
+KMeans 迭代次数可调：
+
+```powershell
+python test\compare_clustering_methods.py bunny_subdiv_2 -k 32 --kmeans-iterations 20 --device gpu --skip-build
+```
+
+### Shared-Memory-Style 极小块 baseline
+
+`test/run_optimal_shared_memory_style.py` 用于论文中测试 RxMesh-style shared-memory-resident tiny blocks。它只需要传入 mesh 文件名或路径，脚本会固定使用当前最优的 tiny-block 配置：
+
+```text
+target cells per block = 120
+compressed shared-memory point stage = on
+worker pool = on
+pipeline depth = 8
+shared memory budget = 101376 bytes
+strict fallback = off
+CUDA graph = off
+```
+
+示例：
+
+```powershell
+python test\run_optimal_shared_memory_style.py bunny_subdiv_2.mesh --skip-build
+```
+
+默认输出目录为：
+
+```text
+output/shared_memory_style_opt/<mesh_stem>_t120/
+```
+
+脚本会打印并写出 `shared_memory_style_result.json`，其中包含 `subdivide mesh`、`user compute wall`、processed blocks、compressed shared-memory used/fallback 次数和 hit rate。论文中与正常 pipeline 公平对比时，通常使用 `subdivide mesh`，它不包含 read mesh。
+
+### Shared-memory 小块对比实验
+
+`test/run_shared_memory_comparison.py` 用于早期 shared-memory 小块实验，对比正常 target size 的 baseline 和估算可放入 shared memory 的小块配置。它会根据 shared-memory 预算和安全系数估算目标 cell 数，也可以用 `--shared-target-cells` 手动指定。
+
+示例：
+
+```powershell
+python test\run_shared_memory_comparison.py input\bunny_subdiv_2.mesh --skip-build --shared-memory-bytes 101376 --shared-target-cells 120
+```
+
+该脚本适合探索 shared-memory 容量、目标块大小和块数量之间的关系；最终论文 tiny-block baseline 建议使用 `run_optimal_shared_memory_style.py`。
+
+### 论文绘图脚本
+
+`test/plot_blocked_vs_global_time.py` 根据论文表格中的固定数据绘制 blocked 与 non-blocked subdivision 的总时间和 speedup 图：
+
+```powershell
+python test\plot_blocked_vs_global_time.py
+```
+
+输出默认写入：
+
+```text
+output/plots/
+```
+
+`test/plot_async_block_streaming.py` 用于绘制 block streaming / asynchronous pipeline 相关实验图。该脚本读取已有实验数据，主要用于论文中说明 streaming overlap 或调度策略影响。
+
+```powershell
+python test\plot_async_block_streaming.py
+```
+
+### 多级 subdivision 实验
+
+`test/run_multilevel_subdivision.py` 用于一次进程内连续执行多级 subdivision。每一级结束后的结果会作为下一级输入，并重新应用当前的自动分块策略。
+
+```powershell
+python test\run_multilevel_subdivision.py input\cow.mesh --subdivision-levels 5 --skip-build
+```
+
+如需记录 CPU/GPU 峰值内存：
+
+```powershell
+python test\run_multilevel_subdivision.py input\cow.mesh --subdivision-levels 5 --profile-memory --skip-build
+```
+
 ## C++ 用法
 
 ```cpp
