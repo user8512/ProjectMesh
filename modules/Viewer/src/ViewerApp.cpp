@@ -64,6 +64,11 @@ enum class QualityMetric {
     Skewness,
 };
 
+enum class SubdivisionMode {
+    BlockParallel,
+    Global,
+};
+
 struct Camera {
     glm::vec3 target = glm::vec3(0.0f);
     float distance = 1.0f;
@@ -119,6 +124,8 @@ struct SubdivisionJobResult {
     std::size_t sourceVertexCount = 0;
     std::size_t sourceCellCount = 0;
     double subdivideWallMs = 0.0;
+    SubdivisionMode mode = SubdivisionMode::BlockParallel;
+    std::string label;
 };
 
 struct ClipWarmupResult {
@@ -446,8 +453,19 @@ std::string timestampForFileName() {
     return out.str();
 }
 
+const char* subdivisionModeName(SubdivisionMode mode) {
+    switch (mode) {
+    case SubdivisionMode::BlockParallel:
+        return "Block-Parallel";
+    case SubdivisionMode::Global:
+        return "Global-Subdiv";
+    }
+    return "Subdiv";
+}
+
 std::string writeSubdivisionTimingLog(const std::filesystem::path& startupDirectory,
                                       const std::string& meshPath,
+                                      SubdivisionMode mode,
                                       std::size_t sourceVertexCount,
                                       std::size_t sourceCellCount,
                                       std::size_t subdividedVertexCount,
@@ -468,6 +486,7 @@ std::string writeSubdivisionTimingLog(const std::filesystem::path& startupDirect
     const meshblock::MeshBlockSubdivisionTiming& blocks = timing.blocks;
     out << "Mesh summary\n";
     out << "  file: " << meshPath << '\n';
+    out << "  mode: " << subdivisionModeName(mode) << '\n';
     out << "  source vertices: " << sourceVertexCount << '\n';
     out << "  source cells:    " << sourceCellCount << '\n';
     out << "Timing\n";
@@ -717,6 +736,34 @@ ImU32 legendColor(float value) {
     return ImGui::ColorConvertFloat4ToU32(ImVec4(color.r, color.g, color.b, 1.0f));
 }
 
+std::string qualityLegendLabel(QualityMetric metric, float colorValue) {
+    char label[16];
+    switch (metric) {
+    case QualityMetric::ScaledJacobian:
+        std::snprintf(label, sizeof(label), "%.1f", colorValue);
+        return label;
+    case QualityMetric::Skewness:
+        std::snprintf(label, sizeof(label), "%.1f", 1.0f - colorValue);
+        return label;
+    case QualityMetric::AspectRatio:
+        if (colorValue <= 1.0e-4f) {
+            return "inf";
+        }
+        {
+            const float ratio = 1.0f / colorValue;
+            if (ratio < 10.0f) {
+                std::snprintf(label, sizeof(label), "%.1f", ratio);
+            } else {
+                std::snprintf(label, sizeof(label), "%.0f", ratio);
+            }
+            return label;
+        }
+    case QualityMetric::None:
+        break;
+    }
+    return "";
+}
+
 void drawQualityLegend(QualityMetric metric, int width, int height) {
     if (metric == QualityMetric::None) {
         return;
@@ -746,22 +793,25 @@ void drawQualityLegend(QualityMetric metric, int width, int height) {
     }
     drawList->AddRect(ImVec2(x, y), ImVec2(x + barWidth, y + barHeight), IM_COL32(245, 245, 245, 180));
     for (int tick = 0; tick <= 10; ++tick) {
-        const float value = static_cast<float>(tick) * 0.1f;
-        const float tickY = y + (1.0f - value) * barHeight;
+        const float colorValue = 1.0f - static_cast<float>(tick) * 0.1f;
+        const float tickY = y + static_cast<float>(tick) * 0.1f * barHeight;
         drawList->AddLine(ImVec2(x + barWidth + 2.0f, tickY),
                           ImVec2(x + barWidth + 7.0f, tickY),
                           IM_COL32(235, 235, 235, 190),
                           1.0f);
-        char label[8];
-        std::snprintf(label, sizeof(label), "%.1f", value);
+        const std::string label = qualityLegendLabel(metric, colorValue);
         drawList->AddText(ImVec2(x + 12.0f + barWidth, tickY - 7.0f),
                           IM_COL32(235, 235, 235, 255),
-                          label);
+                          label.c_str());
     }
-    drawList->AddRectFilled(ImVec2(x, y + barHeight + 8.0f),
-                            ImVec2(x + barWidth, y + barHeight + 20.0f),
-                            legendColor(-1.0f));
-    drawList->AddText(ImVec2(x + 24.0f, y + barHeight + 4.0f), IM_COL32(235, 235, 235, 255), "<0");
+    if (metric == QualityMetric::ScaledJacobian) {
+        drawList->AddRectFilled(ImVec2(x, y + barHeight + 8.0f),
+                                ImVec2(x + barWidth, y + barHeight + 20.0f),
+                                legendColor(-1.0f));
+        drawList->AddText(ImVec2(x + 24.0f, y + barHeight + 4.0f),
+                          IM_COL32(235, 235, 235, 255),
+                          "<0");
+    }
 }
 
 const char* kVertexShader = R"GLSL(
@@ -960,8 +1010,39 @@ int main(int argc, char** argv) {
         bool subdivisionInProgress = false;
         std::future<ClipWarmupResult> clipWarmupJob;
         bool clipWarmupInProgress = false;
-        meshblock::quality::ScaledJacobianResult scaledJacobian;
+        meshblock::quality::HexQualityResult scaledJacobian;
+        meshblock::quality::HexQualityResult skewness;
+        meshblock::quality::HexQualityResult aspectRatio;
         bool hasScaledJacobian = false;
+        bool hasSkewness = false;
+        bool hasAspectRatio = false;
+
+        const auto clearQualityCaches = [&]() {
+            scaledJacobian = {};
+            skewness = {};
+            aspectRatio = {};
+            hasScaledJacobian = false;
+            hasSkewness = false;
+            hasAspectRatio = false;
+            state.qualityEnabled = false;
+            state.activeQualityMetric = QualityMetric::None;
+        };
+
+        const auto activeQualityResult = [&]() -> const meshblock::quality::HexQualityResult* {
+            if (!state.qualityEnabled) {
+                return nullptr;
+            }
+            if (state.activeQualityMetric == QualityMetric::ScaledJacobian && hasScaledJacobian) {
+                return &scaledJacobian;
+            }
+            if (state.activeQualityMetric == QualityMetric::Skewness && hasSkewness) {
+                return &skewness;
+            }
+            if (state.activeQualityMetric == QualityMetric::AspectRatio && hasAspectRatio) {
+                return &aspectRatio;
+            }
+            return nullptr;
+        };
 
         if (clipComputeSmoke) {
             state.enableClip = true;
@@ -1026,6 +1107,7 @@ int main(int argc, char** argv) {
                     const std::string logPath = writeSubdivisionTimingLog(
                         startupDirectory,
                         document.path(),
+                        jobResult.mode,
                         jobResult.sourceVertexCount,
                         jobResult.sourceCellCount,
                         jobResult.subdivided.mesh.positions().size(),
@@ -1040,11 +1122,8 @@ int main(int argc, char** argv) {
                             std::move(jobResult.subdivided.mesh),
                             document.path(),
                             document.subdivisionLevel() + 1},
-                        "Subdiv");
-                    hasScaledJacobian = false;
-                    scaledJacobian = {};
-                    state.qualityEnabled = false;
-                    state.activeQualityMetric = QualityMetric::None;
+                        jobResult.label.empty() ? subdivisionModeName(jobResult.mode) : jobResult.label);
+                    clearQualityCaches();
                     ViewerRebuildTiming viewerTiming;
                     rebuildViewerCaches(
                         document.mesh(),
@@ -1061,7 +1140,8 @@ int main(int argc, char** argv) {
                         &boundaryFaces);
                     appendViewerRebuildTimingLog(logPath, viewerTiming);
                     state.operationStatus =
-                        "Subdivision complete: " + std::to_string(jobResult.timing.totalMs) + " ms";
+                        std::string(subdivisionModeName(jobResult.mode)) +
+                        " complete: " + std::to_string(jobResult.timing.totalMs) + " ms";
                 } catch (const std::exception& e) {
                     if (gpu.vao == 0) {
                         try {
@@ -1163,10 +1243,7 @@ int main(int argc, char** argv) {
                             document.replaceCurrent(
                                 meshblock::workbench::MeshDocumentState{std::move(imported), path, 0},
                                 "Import");
-                            hasScaledJacobian = false;
-                            scaledJacobian = {};
-                            state.qualityEnabled = false;
-                            state.activeQualityMetric = QualityMetric::None;
+                            clearQualityCaches();
                             renderSource = std::move(newSource);
                             render = std::move(newRender);
                             visibleCells = std::move(newVisibleCells);
@@ -1214,10 +1291,7 @@ int main(int argc, char** argv) {
                     try {
                         const std::string undoLabel = document.undoLabel();
                         if (document.undo()) {
-                            hasScaledJacobian = false;
-                            scaledJacobian = {};
-                            state.qualityEnabled = false;
-                            state.activeQualityMetric = QualityMetric::None;
+                            clearQualityCaches();
                             releaseRenderCaches(
                                 renderSource,
                                 clipSource,
@@ -1256,49 +1330,81 @@ int main(int argc, char** argv) {
                 }
                 ImGui::Separator();
                 const bool subdivDisabled = !hasMesh || operationBusy;
+                auto startSubdivision = [&](SubdivisionMode mode) {
+                    const std::size_t sourceVertexCount = document.mesh().positions().size();
+                    const std::size_t sourceCellCount = document.mesh().cells().size();
+                    if (state.enableClip && !renderSource.positions.empty()) {
+                        rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
+                        updateGpuMesh(gpu, render);
+                    }
+                    state.enableClip = false;
+                    state.lockClipPlane = false;
+                    clearQualityCaches();
+                    lastClipKey = makeClipCacheKey(ClipPlane{});
+                    releaseSubdivisionCpuCaches(
+                        renderSource,
+                        clipSource,
+                        visibleCells,
+                        gpuClipper,
+                        gpuClipperAvailable);
+                    if (mode == SubdivisionMode::BlockParallel) {
+                        document.mesh().setClusteringParams(viewerClusteringParams());
+                    }
+                    const meshblock::Mesh* sourceMesh = &document.mesh();
+                    subdivisionJob = std::async(
+                        std::launch::async,
+                        [sourceMesh, sourceVertexCount, sourceCellCount, mode]() {
+                            SubdivisionJobResult result;
+                            result.sourceVertexCount = sourceVertexCount;
+                            result.sourceCellCount = sourceCellCount;
+                            result.mode = mode;
+                            result.label = subdivisionModeName(mode);
+                            const auto subdivideBegin = std::chrono::steady_clock::now();
+                            result.subdivided = mode == SubdivisionMode::Global
+                                ? sourceMesh->catmullClarkSubdivideGpuGlobalWithBoundary(&result.timing)
+                                : sourceMesh->catmullClarkSubdivideGpuWithBoundary(&result.timing);
+                            const auto subdivideEnd = std::chrono::steady_clock::now();
+                            result.subdivideWallMs =
+                                std::chrono::duration<double, std::milli>(
+                                    subdivideEnd - subdivideBegin).count();
+                            return result;
+                        });
+                    subdivisionInProgress = true;
+                    state.operationStatus =
+                        std::string(subdivisionModeName(mode)) + " running...";
+                };
                 if (subdivDisabled) {
                     ImGui::BeginDisabled();
                 }
-                if (ImGui::Button("CC_Subdiv")) {
+                if (ImGui::Button("Block-Parallel")) {
                     try {
-                        const std::size_t sourceVertexCount = document.mesh().positions().size();
-                        const std::size_t sourceCellCount = document.mesh().cells().size();
-                        if (state.enableClip && !renderSource.positions.empty()) {
-                            rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
-                            updateGpuMesh(gpu, render);
+                        startSubdivision(SubdivisionMode::BlockParallel);
+                    } catch (const std::exception& e) {
+                        if (gpu.vao == 0) {
+                            try {
+                                rebuildViewerCaches(
+                                    document.mesh(),
+                                    state,
+                                    ViewResetMode::Preserve,
+                                    renderSource,
+                                    render,
+                                    visibleCells,
+                                    gpu,
+                                    gpuClipper,
+                                    gpuClipperAvailable,
+                                    lastClipKey);
+                            } catch (const std::exception& rebuildError) {
+                                std::cerr << "Failed to restore render caches: " << rebuildError.what() << '\n';
+                            }
                         }
-                        state.enableClip = false;
-                        state.lockClipPlane = false;
-                        hasScaledJacobian = false;
-                        scaledJacobian = {};
-                        state.qualityEnabled = false;
-                        state.activeQualityMetric = QualityMetric::None;
-                        lastClipKey = makeClipCacheKey(ClipPlane{});
-                        releaseSubdivisionCpuCaches(
-                            renderSource,
-                            clipSource,
-                            visibleCells,
-                            gpuClipper,
-                            gpuClipperAvailable);
-                        document.mesh().setClusteringParams(viewerClusteringParams());
-                        const meshblock::Mesh* sourceMesh = &document.mesh();
-                        subdivisionJob = std::async(
-                            std::launch::async,
-                            [sourceMesh, sourceVertexCount, sourceCellCount]() {
-                                SubdivisionJobResult result;
-                                result.sourceVertexCount = sourceVertexCount;
-                                result.sourceCellCount = sourceCellCount;
-                                const auto subdivideBegin = std::chrono::steady_clock::now();
-                                result.subdivided =
-                                    sourceMesh->catmullClarkSubdivideGpuWithBoundary(&result.timing);
-                                const auto subdivideEnd = std::chrono::steady_clock::now();
-                                result.subdivideWallMs =
-                                    std::chrono::duration<double, std::milli>(
-                                        subdivideEnd - subdivideBegin).count();
-                                return result;
-                            });
-                        subdivisionInProgress = true;
-                        state.operationStatus = "Subdividing...";
+                        state.operationStatus = std::string("Subdivision failed: ") + e.what();
+                        std::cerr << state.operationStatus << '\n';
+                    }
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Global-Subdiv")) {
+                    try {
+                        startSubdivision(SubdivisionMode::Global);
                     } catch (const std::exception& e) {
                         if (gpu.vao == 0) {
                             try {
@@ -1355,120 +1461,127 @@ int main(int argc, char** argv) {
                         state.activeQualityMetric == QualityMetric::Skewness ? "Skewness" :
                         state.activeQualityMetric == QualityMetric::AspectRatio ? "Aspect Ratio" :
                         "Select metric";
+                    const auto applyQualityMetric = [&](QualityMetric metric,
+                                                        const char* label,
+                                                        meshblock::quality::HexQualityResult& result,
+                                                        bool& hasResult,
+                                                        const auto& compute) {
+                        try {
+                            double computeMs = 0.0;
+                            if (!hasResult) {
+                                const auto qualityBegin = std::chrono::steady_clock::now();
+                                result = compute(document.mesh().positions(), document.mesh().cells());
+                                const auto qualityEnd = std::chrono::steady_clock::now();
+                                computeMs = elapsedMs(qualityBegin, qualityEnd);
+                                hasResult = true;
+                            }
+
+                            state.activeQualityMetric = metric;
+                            state.surfaceColor = glm::vec3(1.0f);
+                            const std::vector<float>* colors = &result.colorValues;
+                            if (state.enableClip) {
+                                const ClipPlane qualityClip = makeActiveClipPlane(state, renderSource.bounds);
+                                if (shouldUseLargeClipPath(document.mesh())) {
+                                    if (gpuClipperAvailable) {
+                                        destroyGpuClipper(gpuClipper);
+                                        gpuClipperAvailable = false;
+                                    }
+                                    clipSource = {};
+                                    rebuildLargeClipRenderMesh(
+                                        renderSource,
+                                        document.mesh().positions(),
+                                        document.mesh().cells(),
+                                        qualityClip,
+                                        render,
+                                        colors);
+                                } else {
+                                    ensureClipResources(document.mesh(), clipSource, gpuClipper, gpuClipperAvailable);
+                                    if (gpuClipperAvailable) {
+                                        updateGpuMeshWithClipCompute(
+                                            gpuClipper,
+                                            gpu,
+                                            render,
+                                            qualityClip,
+                                            colors);
+                                    } else {
+                                        rebuildRenderMesh(
+                                            clipSource,
+                                            qualityClip,
+                                            render,
+                                            visibleCells,
+                                            colors);
+                                        updateGpuMesh(gpu, render);
+                                    }
+                                }
+                            } else {
+                                renderSource = buildRenderSource(
+                                    document.mesh().positions(),
+                                    document.mesh().cells(),
+                                    RenderSourceMode::SurfaceOnly);
+                                rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells, colors);
+                                updateGpuMesh(gpu, render);
+                            }
+
+                            std::ostringstream status;
+                            status << label << ' ' << (computeMs > 0.0 ? "computed" : "cached")
+                                   << ": min " << result.minValue
+                                   << ", mean " << result.meanValue;
+                            if (computeMs > 0.0) {
+                                status << ", " << computeMs << " ms";
+                            }
+                            if (!state.enableClip &&
+                                !shouldUseLargeClipPath(document.mesh()) &&
+                                !gpuClipperAvailable &&
+                                !clipWarmupInProgress) {
+                                const meshblock::Mesh* sourceMesh = &document.mesh();
+                                clipWarmupJob = std::async(std::launch::async, [sourceMesh]() {
+                                    ClipWarmupResult result;
+                                    const auto begin = std::chrono::steady_clock::now();
+                                    result.source = buildRenderSource(
+                                        sourceMesh->positions(),
+                                        sourceMesh->cells(),
+                                        RenderSourceMode::FullClipping);
+                                    const auto end = std::chrono::steady_clock::now();
+                                    result.buildSourceMs = elapsedMs(begin, end);
+                                    return result;
+                                });
+                                clipWarmupInProgress = true;
+                                status << "; preparing clip cache";
+                            }
+                            state.operationStatus = status.str();
+                        } catch (const std::exception& e) {
+                            state.activeQualityMetric = QualityMetric::None;
+                            state.operationStatus = std::string(label) + " failed: " + e.what();
+                            std::cerr << state.operationStatus << '\n';
+                        }
+                    };
                     ImGui::SetNextItemWidth(250.0f);
                     if (ImGui::BeginCombo("##QualityMetric", preview)) {
                         if (ImGui::Selectable("Scaled Jacobian",
                                               state.activeQualityMetric == QualityMetric::ScaledJacobian)) {
-                            try {
-                                double computeMs = 0.0;
-                                if (!hasScaledJacobian) {
-                                    const auto qualityBegin = std::chrono::steady_clock::now();
-                                    scaledJacobian = meshblock::quality::computeScaledJacobianGpu(
-                                        document.mesh().positions(),
-                                        document.mesh().cells());
-                                    const auto qualityEnd = std::chrono::steady_clock::now();
-                                    computeMs = elapsedMs(qualityBegin, qualityEnd);
-                                    hasScaledJacobian = true;
-                                }
-
-                                state.activeQualityMetric = QualityMetric::ScaledJacobian;
-                                state.surfaceColor = glm::vec3(1.0f);
-                                if (state.enableClip) {
-                                    const ClipPlane qualityClip = makeActiveClipPlane(state, renderSource.bounds);
-                                    if (shouldUseLargeClipPath(document.mesh())) {
-                                        if (gpuClipperAvailable) {
-                                            destroyGpuClipper(gpuClipper);
-                                            gpuClipperAvailable = false;
-                                        }
-                                        clipSource = {};
-                                        rebuildLargeClipRenderMesh(
-                                            renderSource,
-                                            document.mesh().positions(),
-                                            document.mesh().cells(),
-                                            qualityClip,
-                                            render,
-                                            &scaledJacobian.values);
-                                    } else {
-                                        ensureClipResources(document.mesh(), clipSource, gpuClipper, gpuClipperAvailable);
-                                        if (gpuClipperAvailable) {
-                                            updateGpuMeshWithClipCompute(
-                                                gpuClipper,
-                                                gpu,
-                                                render,
-                                                qualityClip,
-                                                &scaledJacobian.values);
-                                        } else {
-                                            rebuildRenderMesh(
-                                                clipSource,
-                                                qualityClip,
-                                                render,
-                                                visibleCells,
-                                                &scaledJacobian.values);
-                                            updateGpuMesh(gpu, render);
-                                        }
-                                    }
-                                } else {
-                                    renderSource = buildRenderSource(
-                                        document.mesh().positions(),
-                                        document.mesh().cells(),
-                                        RenderSourceMode::SurfaceOnly);
-                                    rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells, &scaledJacobian.values);
-                                    updateGpuMesh(gpu, render);
-                                }
-
-                                std::ostringstream status;
-                                status << "Scaled Jacobian " << (computeMs > 0.0 ? "computed" : "cached")
-                                       << ": min " << scaledJacobian.minValue
-                                       << ", mean " << scaledJacobian.meanValue;
-                                if (computeMs > 0.0) {
-                                    status << ", " << computeMs << " ms";
-                                }
-                                if (!state.enableClip &&
-                                    !shouldUseLargeClipPath(document.mesh()) &&
-                                    !gpuClipperAvailable &&
-                                    !clipWarmupInProgress) {
-                                    const meshblock::Mesh* sourceMesh = &document.mesh();
-                                    clipWarmupJob = std::async(std::launch::async, [sourceMesh]() {
-                                        ClipWarmupResult result;
-                                        const auto begin = std::chrono::steady_clock::now();
-                                        result.source = buildRenderSource(
-                                            sourceMesh->positions(),
-                                            sourceMesh->cells(),
-                                            RenderSourceMode::FullClipping);
-                                        const auto end = std::chrono::steady_clock::now();
-                                        result.buildSourceMs = elapsedMs(begin, end);
-                                        return result;
-                                    });
-                                    clipWarmupInProgress = true;
-                                    status << "; preparing clip cache";
-                                }
-                                state.operationStatus = status.str();
-                            } catch (const std::exception& e) {
-                                state.activeQualityMetric = QualityMetric::None;
-                                state.operationStatus = std::string("Scaled Jacobian failed: ") + e.what();
-                                std::cerr << state.operationStatus << '\n';
-                            }
+                            applyQualityMetric(
+                                QualityMetric::ScaledJacobian,
+                                "Scaled Jacobian",
+                                scaledJacobian,
+                                hasScaledJacobian,
+                                meshblock::quality::computeScaledJacobianGpu);
                         }
                         if (ImGui::Selectable("Skewness", state.activeQualityMetric == QualityMetric::Skewness)) {
-                            state.activeQualityMetric = QualityMetric::None;
-                            if (!state.enableClip) {
-                                rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
-                                updateGpuMesh(gpu, render);
-                            } else {
-                                lastClipKey = ClipCacheKey{false, 999999.0f, glm::vec3(0.0f)};
-                            }
-                            state.operationStatus = "Skewness is not implemented yet";
+                            applyQualityMetric(
+                                QualityMetric::Skewness,
+                                "Skewness",
+                                skewness,
+                                hasSkewness,
+                                meshblock::quality::computeSkewnessGpu);
                         }
                         if (ImGui::Selectable("Aspect Ratio",
                                               state.activeQualityMetric == QualityMetric::AspectRatio)) {
-                            state.activeQualityMetric = QualityMetric::None;
-                            if (!state.enableClip) {
-                                rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
-                                updateGpuMesh(gpu, render);
-                            } else {
-                                lastClipKey = ClipCacheKey{false, 999999.0f, glm::vec3(0.0f)};
-                            }
-                            state.operationStatus = "Aspect Ratio is not implemented yet";
+                            applyQualityMetric(
+                                QualityMetric::AspectRatio,
+                                "Aspect Ratio",
+                                aspectRatio,
+                                hasAspectRatio,
+                                meshblock::quality::computeAspectRatioGpu);
                         }
                         ImGui::EndCombo();
                     }
@@ -1476,14 +1589,26 @@ int main(int argc, char** argv) {
                 if (qualityDisabled) {
                     ImGui::EndDisabled();
                 }
-                if (state.qualityEnabled &&
-                    state.activeQualityMetric == QualityMetric::ScaledJacobian &&
-                    hasScaledJacobian) {
-                    ImGui::Text("Scaled Jacobian min %.4f  mean %.4f  inverted %u  degenerate %u",
-                                scaledJacobian.minValue,
-                                scaledJacobian.meanValue,
-                                scaledJacobian.invertedCount,
-                                scaledJacobian.degenerateCount);
+                if (const meshblock::quality::HexQualityResult* quality = activeQualityResult()) {
+                    const char* metricName =
+                        state.activeQualityMetric == QualityMetric::ScaledJacobian ? "Scaled Jacobian" :
+                        state.activeQualityMetric == QualityMetric::Skewness ? "Skewness" :
+                        "Aspect Ratio";
+                    if (state.activeQualityMetric == QualityMetric::ScaledJacobian) {
+                        ImGui::Text("%s min %.4f  mean %.4f  inverted %u  degenerate %u",
+                                    metricName,
+                                    quality->minValue,
+                                    quality->meanValue,
+                                    quality->invertedCount,
+                                    quality->degenerateCount);
+                    } else {
+                        ImGui::Text("%s min %.4f  max %.4f  mean %.4f  degenerate %u",
+                                    metricName,
+                                    quality->minValue,
+                                    quality->maxValue,
+                                    quality->meanValue,
+                                    quality->degenerateCount);
+                    }
                 }
                 ImGui::Separator();
                 ImGui::Text("Status: %s", state.operationStatus.c_str());
@@ -1535,9 +1660,10 @@ int main(int argc, char** argv) {
                     ImGui::BeginDisabled();
                 }
                 if (ImGui::Button("Reset")) {
+                    const bool hadQuality = activeQualityResult() != nullptr;
                     resetCameraToBounds(state, renderSource.bounds);
                     resetDisplaySettings(state);
-                    if (hasScaledJacobian && !renderSource.positions.empty()) {
+                    if (hadQuality && !renderSource.positions.empty()) {
                         rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
                         updateGpuMesh(gpu, render);
                     }
@@ -1554,12 +1680,9 @@ int main(int argc, char** argv) {
                 ? makeActiveClipPlane(state, renderSource.bounds)
                 : ClipPlane{};
             const ClipCacheKey currentClipKey = makeClipCacheKey(currentClip);
+            const meshblock::quality::HexQualityResult* activeQuality = activeQualityResult();
             const std::vector<float>* activeCellScalars =
-                state.qualityEnabled &&
-                    state.activeQualityMetric == QualityMetric::ScaledJacobian &&
-                    hasScaledJacobian
-                    ? &scaledJacobian.values
-                    : nullptr;
+                activeQuality != nullptr ? &activeQuality->colorValues : nullptr;
             if (clipCacheChanged(lastClipKey, currentClipKey)) {
                 try {
                     if (currentClip.enabled) {

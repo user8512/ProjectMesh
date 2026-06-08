@@ -1178,9 +1178,6 @@ void updateGpuClipperQuality(GpuClipper& clipper, const std::vector<float>* cell
     if (cellScalars->size() < clipper.cellCount) {
         throw std::runtime_error("Quality scalar buffer is smaller than GPU clipper cell count");
     }
-    if (clipper.qualityCellCount == clipper.cellCount) {
-        return;
-    }
     glNamedBufferData(clipper.qualitySsbo,
                       static_cast<GLsizeiptr>(clipper.cellCount * sizeof(float)),
                       cellScalars->data(),

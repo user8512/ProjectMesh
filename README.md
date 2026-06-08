@@ -175,9 +175,10 @@ python test\run_viewer.py cow.mesh --extract-only
 
 - `Import`：弹出 Windows 文件选择窗口，读取 `.mesh` 并覆盖为当前网格。
 - `Export`：弹出 Windows 保存窗口，把当前网格写出为 `.mesh`；未输入扩展名时自动补 `.mesh`。
-- `Subdiv`：在后台 worker 中对当前网格执行一次 `Mesh::catmullClarkSubdivideGpuWithBoundary()`，UI 线程保持响应。GUI 默认使用 `Cluster blocks = 32` 的显式分块数；CUDA 未启用时 GPU API 自动回退到 CPU。细分过程中状态栏显示 `Subdividing...`，并暂时禁用会修改文档或剖切缓存的操作；细分成功后结果覆盖为当前网格，保留当前观察角度并在 UI 线程重建渲染缓存。
-- `Cluster blocks`：GUI 中的细分块数输入框，默认 `32`。导入网格和点击 `CC_Subdiv` 前都会把该值写入当前 `Mesh` 的 `ClusteringParams`；设为 `1` 可测试单块 direct baseline，设为更大值可测试多块流水线。
-- `Undo`：执行一次单步回退，恢复最近一次 Import 或 Subdiv 前的 `MeshDocument` 状态；回退后会重建查看器渲染缓存。该机制后续可复用于 Laplacian/Taubin 平滑、质量修复等编辑操作。
+- `Block-Parallel`：在后台 worker 中对当前网格执行一次当前分块流程的 `Mesh::catmullClarkSubdivideGpuWithBoundary()`，UI 线程保持响应。GUI 默认使用 `Cluster blocks = 32` 的显式分块数；CUDA 未启用时 GPU API 自动回退到 CPU。细分过程中暂时禁用会修改文档或剖切缓存的操作；细分成功后结果覆盖为当前网格，保留当前观察角度并在 UI 线程重建渲染缓存。
+- `Global-Subdiv`：在后台 worker 中对当前网格执行一次不分块的全局细分流程。它复用同一套 viewer 状态清理、计时日志、统计更新、Undo 和渲染缓存重建逻辑，只替换内部 subdivision 路径。
+- `Cluster blocks`：GUI 中的分块细分块数输入框，默认 `32`。导入网格和点击 `Block-Parallel` 前都会把该值写入当前 `Mesh` 的 `ClusteringParams`；`Global-Subdiv` 不使用该值。
+- `Undo`：执行一次单步回退，恢复最近一次 Import、Block-Parallel 或 Global-Subdiv 前的 `MeshDocument` 状态；回退后会重建查看器渲染缓存。该机制后续可复用于 Laplacian/Taubin 平滑、质量修复等编辑操作。
 - 外表面着色渲染。
 - 边界线框叠加显示。
 - 鼠标左键旋转网格，中键平移视图，右键缩放，滚轮缩放。
@@ -200,7 +201,7 @@ Scaled Jacobian 说明：
 
 大网格显示说明：
 
-- GUI `Subdiv` 现在使用 `Mesh::catmullClarkSubdivideGpuWithBoundary()`。核心细分会同时返回新的 `Mesh` 和细分后的边界四边形面，因此细分后的普通显示不再需要扫描所有 hex face 来重新发现外表面。
+- GUI `Block-Parallel` 使用当前分块流程的 `Mesh::catmullClarkSubdivideGpuWithBoundary()`，`Global-Subdiv` 使用强制 single-block 的全局细分流程。两者都会同时返回新的 `Mesh` 和细分后的边界四边形面，因此细分后的普通显示不再需要扫描所有 hex face 来重新发现外表面。
 - `buildRenderSourceFromBoundaryFaces()` 直接根据这些边界面构建普通表面渲染缓存，并且只复制/重映射边界顶点。这让大网格 GUI 细分后的普通显示成本与可见边界规模相关，而不是与总体 cell 数相关。
 - GUI 细分计时会写入启动目录下的 `output/subdiv_log/gui_subdiv_<timestamp>.log`。日志包含细分计时，以及 `Viewer post-subdiv` 中表面源构建、渲染网格生成、OpenGL 上传和查看器缓存重建总耗时；写日志本身保留，但不再向终端打印日志路径。
 - 对于低于 `PROJECTMESH_VIEWER_LARGE_CLIP_CELLS`（默认 `20,000,000` cells）的网格，首次启用 `View clip` 时仍会构建完整精确剖切数据，之后由 OpenGL 计算剖切路径复用。若此前已完成 Scaled Jacobian，Viewer 会尝试后台预热该剖切缓存，以降低用户点击 `View clip` 时的等待。
@@ -211,7 +212,7 @@ Scaled Jacobian 说明：
 build_cuda\Release\meshblock_viewer.exe input\cow.mesh --subdiv-extract-smoke
 ```
 
-为降低大网格细分时的峰值内存，查看器在执行 `Subdiv` 前会释放可重建的 CPU 侧表面/剖切缓存、可见 cell 临时缓存和 GPU 剖切缓存。当前会保留已上传的 GPU 表面网格缓冲，让细分期间仍显示原始未剖切表面；如果点击 `Subdiv` 时 `View clip` 正在开启，查看器会先恢复到未剖切表面预览，再启动后台细分，并在细分期间禁用剖切交互。细分计算在后台 worker 中运行；OpenGL/ImGui 资源创建、销毁和上传仍保留在 UI 线程。后续可继续加入百分比进度和取消机制。
+为降低大网格细分时的峰值内存，查看器在执行 `Block-Parallel` 或 `Global-Subdiv` 前会释放可重建的 CPU 侧表面/剖切缓存、可见 cell 临时缓存和 GPU 剖切缓存。当前会保留已上传的 GPU 表面网格缓冲，让细分期间仍显示原始未剖切表面；如果点击细分按钮时 `View clip` 正在开启，查看器会先恢复到未剖切表面预览，再启动后台细分，并在细分期间禁用剖切交互。细分计算在后台 worker 中运行；OpenGL/ImGui 资源创建、销毁和上传仍保留在 UI 线程。后续可继续加入百分比进度和取消机制。
 
 GPU 剖切冒烟测试：
 
@@ -669,9 +670,9 @@ std::vector<MeshBlock::Hex> hexes;
 - 当前文件路径。
 - 当前细分级别。
 - 最近一次可回退操作前的 `MeshDocumentState`。
-- 回退操作标签，例如 `Import` 或 `Subdiv`。
+- 回退操作标签，例如 `Import`、`Block-Parallel` 或 `Global-Subdiv`。
 
-`replaceCurrent()` 用于在 Import、Subdiv 或未来 smoothing/quality-edit 等操作成功后提交新状态，并用旧状态覆盖单步 undo 快照。`undo()` 只回退一次，回退成功后清空 undo 快照，因此不会连续回退。Viewer 只负责在文档状态变化后重建渲染缓存。
+`replaceCurrent()` 用于在 Import、Block-Parallel、Global-Subdiv 或未来 smoothing/quality-edit 等操作成功后提交新状态，并用旧状态覆盖单步 undo 快照。`undo()` 只回退一次，回退成功后清空 undo 快照，因此不会连续回退。Viewer 只负责在文档状态变化后重建渲染缓存。
 
 ## CUDA 使用位置
 

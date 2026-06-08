@@ -57,6 +57,7 @@ public:
     Mesh catmullClarkSubdivideGpu(std::vector<RawMeshBlock> rawBlocks,
                                   MeshSubdivisionTiming* timing) const;
     MeshSubdivisionWithBoundary catmullClarkSubdivideGpuWithBoundary(MeshSubdivisionTiming* timing = nullptr) const;
+    MeshSubdivisionWithBoundary catmullClarkSubdivideGpuGlobalWithBoundary(MeshSubdivisionTiming* timing = nullptr) const;
     void clear();
     void printSummary() const;
 
@@ -78,7 +79,8 @@ private:
     Mesh catmullClarkSubdivideImpl(bool useGpu,
                                    MeshSubdivisionTiming* timing,
                                    std::vector<RawMeshBlock>* precomputedBlocks = nullptr,
-                                   std::vector<std::array<uint32_t, 4>>* boundaryFaces = nullptr) const;
+                                   std::vector<std::array<uint32_t, 4>>* boundaryFaces = nullptr,
+                                   bool forceSingleBlock = false) const;
 };
 
 struct MeshSubdivisionWithBoundary {

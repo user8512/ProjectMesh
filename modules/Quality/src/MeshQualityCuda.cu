@@ -11,7 +11,7 @@
 namespace meshblock::quality {
 namespace {
 
-constexpr float kDegenerateEdgeEpsilon = 1.0e-7f;
+constexpr float kDegenerateEdgeLengthEpsilon = 1.0e-12f;
 
 void checkCuda(cudaError_t error, const char* context) {
     if (error != cudaSuccess) {
@@ -63,11 +63,16 @@ __device__ float scaledJacobianAtCorner(const DeviceVec3* p,
     const DeviceVec3 e0 = sub(p[neighbors[base + 0u]], p[corner]);
     const DeviceVec3 e1 = sub(p[neighbors[base + 1u]], p[corner]);
     const DeviceVec3 e2 = sub(p[neighbors[base + 2u]], p[corner]);
-    const float denom = norm(e0) * norm(e1) * norm(e2);
-    if (denom <= kDegenerateEdgeEpsilon) {
+    const float l0 = norm(e0);
+    const float l1 = norm(e1);
+    const float l2 = norm(e2);
+    if (l0 <= kDegenerateEdgeLengthEpsilon ||
+        l1 <= kDegenerateEdgeLengthEpsilon ||
+        l2 <= kDegenerateEdgeLengthEpsilon) {
         degenerate = true;
         return 0.0f;
     }
+    const float denom = l0 * l1 * l2;
     return clampUnit(dot(cross(e0, e1), e2) / denom);
 }
 
@@ -108,6 +113,7 @@ __global__ void scaledJacobianKernel(const DeviceVec3* positions,
 ScaledJacobianResult summarizeValues(std::vector<float> values) {
     ScaledJacobianResult result;
     result.values = std::move(values);
+    result.colorValues = result.values;
     if (result.values.empty()) {
         return result;
     }

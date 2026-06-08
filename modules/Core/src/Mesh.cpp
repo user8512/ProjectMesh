@@ -837,7 +837,8 @@ void Mesh::saveBlocks(const std::string& outputDirectory,
 Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
                                      MeshSubdivisionTiming* timing,
                                      std::vector<RawMeshBlock>* precomputedBlocks,
-                                     std::vector<std::array<uint32_t, 4>>* boundaryFaces) const {
+                                     std::vector<std::array<uint32_t, 4>>* boundaryFaces,
+                                     bool forceSingleBlock) const {
     MeshSubdivisionTiming localTiming;
     if (boundaryFaces != nullptr) {
         boundaryFaces->clear();
@@ -846,7 +847,8 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
     std::optional<GlobalSubdivisionIndex> globalIndexStorage;
     const GlobalSubdivisionIndex* globalIndexPtr =
         static_cast<const GlobalSubdivisionIndex*>(globalSubdivisionIndex.get());
-    const uint32_t activeClusterCount = effectiveClusterCount(hexes.size(), clusteringParams);
+    const uint32_t activeClusterCount =
+        forceSingleBlock ? 1u : effectiveClusterCount(hexes.size(), clusteringParams);
     const bool shouldPrebuildGlobalIndex = activeClusterCount > 1 || precomputedBlocks != nullptr;
     if (shouldPrebuildGlobalIndex && globalIndexPtr == nullptr) {
         globalIndexStorage = buildGlobalSubdivisionIndex(verts, hexes);
@@ -1323,6 +1325,12 @@ Mesh Mesh::catmullClarkSubdivideGpu(std::vector<RawMeshBlock> rawBlocks,
 MeshSubdivisionWithBoundary Mesh::catmullClarkSubdivideGpuWithBoundary(MeshSubdivisionTiming* timing) const {
     MeshSubdivisionWithBoundary result;
     result.mesh = catmullClarkSubdivideImpl(true, timing, nullptr, &result.boundaryFaces);
+    return result;
+}
+
+MeshSubdivisionWithBoundary Mesh::catmullClarkSubdivideGpuGlobalWithBoundary(MeshSubdivisionTiming* timing) const {
+    MeshSubdivisionWithBoundary result;
+    result.mesh = catmullClarkSubdivideImpl(true, timing, nullptr, &result.boundaryFaces, true);
     return result;
 }
 
