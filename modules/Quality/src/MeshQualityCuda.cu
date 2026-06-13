@@ -11,7 +11,7 @@
 namespace meshblock::quality {
 namespace {
 
-constexpr float kDegenerateEdgeEpsilon = 1.0e-7f;
+constexpr float kDegenerateEdgeEpsilon = 1.0e-14f;
 
 void checkCuda(cudaError_t error, const char* context) {
     if (error != cudaSuccess) {
@@ -108,6 +108,7 @@ __global__ void scaledJacobianKernel(const DeviceVec3* positions,
 ScaledJacobianResult summarizeValues(std::vector<float> values) {
     ScaledJacobianResult result;
     result.values = std::move(values);
+    result.rawValues = result.values;
     if (result.values.empty()) {
         return result;
     }

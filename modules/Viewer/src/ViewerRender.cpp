@@ -1178,14 +1178,19 @@ void updateGpuClipperQuality(GpuClipper& clipper, const std::vector<float>* cell
     if (cellScalars->size() < clipper.cellCount) {
         throw std::runtime_error("Quality scalar buffer is smaller than GPU clipper cell count");
     }
+    const GLsizeiptr qualityBytes = static_cast<GLsizeiptr>(clipper.cellCount * sizeof(float));
     if (clipper.qualityCellCount == clipper.cellCount) {
-        return;
+        glNamedBufferSubData(clipper.qualitySsbo,
+                             0,
+                             qualityBytes,
+                             cellScalars->data());
+    } else {
+        glNamedBufferData(clipper.qualitySsbo,
+                          qualityBytes,
+                          cellScalars->data(),
+                          GL_DYNAMIC_DRAW);
+        clipper.qualityCellCount = clipper.cellCount;
     }
-    glNamedBufferData(clipper.qualitySsbo,
-                      static_cast<GLsizeiptr>(clipper.cellCount * sizeof(float)),
-                      cellScalars->data(),
-                      GL_STATIC_DRAW);
-    clipper.qualityCellCount = clipper.cellCount;
 }
 
 void emitGpuClipMesh(GpuClipper& clipper, GpuMesh& gpu, uint32_t visibleFaces, bool useQuality) {

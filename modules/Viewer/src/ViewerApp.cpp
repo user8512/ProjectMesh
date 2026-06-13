@@ -745,22 +745,34 @@ void drawQualityLegend(QualityMetric metric, int width, int height) {
     }
     drawList->AddRect(ImVec2(x, y), ImVec2(x + barWidth, y + barHeight), IM_COL32(245, 245, 245, 180));
     for (int tick = 0; tick <= 10; ++tick) {
-        const float value = static_cast<float>(tick) * 0.1f;
-        const float tickY = y + (1.0f - value) * barHeight;
+        const float score = static_cast<float>(tick) * 0.1f;
+        const float tickY = y + (1.0f - score) * barHeight;
         drawList->AddLine(ImVec2(x + barWidth + 2.0f, tickY),
                           ImVec2(x + barWidth + 7.0f, tickY),
                           IM_COL32(235, 235, 235, 190),
                           1.0f);
-        char label[8];
-        std::snprintf(label, sizeof(label), "%.1f", value);
+        float labelValue = score;
+        if (metric == QualityMetric::Skewness) {
+            labelValue = 1.0f - score;
+        } else if (metric == QualityMetric::AspectRatio) {
+            labelValue = 5.0f - score * 4.0f;
+        }
+        char label[16];
+        if (metric == QualityMetric::AspectRatio && tick == 0) {
+            std::snprintf(label, sizeof(label), "5+");
+        } else {
+            std::snprintf(label, sizeof(label), "%.1f", labelValue);
+        }
         drawList->AddText(ImVec2(x + 12.0f + barWidth, tickY - 7.0f),
                           IM_COL32(235, 235, 235, 255),
                           label);
     }
-    drawList->AddRectFilled(ImVec2(x, y + barHeight + 8.0f),
-                            ImVec2(x + barWidth, y + barHeight + 20.0f),
-                            legendColor(-1.0f));
-    drawList->AddText(ImVec2(x + 24.0f, y + barHeight + 4.0f), IM_COL32(235, 235, 235, 255), "<0");
+    if (metric == QualityMetric::ScaledJacobian) {
+        drawList->AddRectFilled(ImVec2(x, y + barHeight + 8.0f),
+                                ImVec2(x + barWidth, y + barHeight + 20.0f),
+                                legendColor(-1.0f));
+        drawList->AddText(ImVec2(x + 24.0f, y + barHeight + 4.0f), IM_COL32(235, 235, 235, 255), "<0");
+    }
 }
 
 const char* kVertexShader = R"GLSL(
@@ -960,7 +972,66 @@ int main(int argc, char** argv) {
         std::future<ClipWarmupResult> clipWarmupJob;
         bool clipWarmupInProgress = false;
         meshblock::quality::ScaledJacobianResult scaledJacobian;
+        meshblock::quality::AspectRatioResult aspectRatio;
+        meshblock::quality::SkewnessResult skewness;
         bool hasScaledJacobian = false;
+        bool hasAspectRatio = false;
+        bool hasSkewness = false;
+
+        auto clearQualityCache = [&]() {
+            scaledJacobian = {};
+            aspectRatio = {};
+            skewness = {};
+            hasScaledJacobian = false;
+            hasAspectRatio = false;
+            hasSkewness = false;
+        };
+
+        auto applyQualityValues = [&](const std::vector<float>& values) {
+            state.surfaceColor = glm::vec3(1.0f);
+            if (state.enableClip) {
+                const ClipPlane qualityClip = makeActiveClipPlane(state, renderSource.bounds);
+                if (shouldUseLargeClipPath(document.mesh())) {
+                    if (gpuClipperAvailable) {
+                        destroyGpuClipper(gpuClipper);
+                        gpuClipperAvailable = false;
+                    }
+                    clipSource = {};
+                    rebuildLargeClipRenderMesh(
+                        renderSource,
+                        document.mesh().positions(),
+                        document.mesh().cells(),
+                        qualityClip,
+                        render,
+                        &values);
+                } else {
+                    ensureClipResources(document.mesh(), clipSource, gpuClipper, gpuClipperAvailable);
+                    if (gpuClipperAvailable) {
+                        updateGpuMeshWithClipCompute(
+                            gpuClipper,
+                            gpu,
+                            render,
+                            qualityClip,
+                            &values);
+                    } else {
+                        rebuildRenderMesh(
+                            clipSource,
+                            qualityClip,
+                            render,
+                            visibleCells,
+                            &values);
+                        updateGpuMesh(gpu, render);
+                    }
+                }
+            } else {
+                renderSource = buildRenderSource(
+                    document.mesh().positions(),
+                    document.mesh().cells(),
+                    RenderSourceMode::SurfaceOnly);
+                rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells, &values);
+                updateGpuMesh(gpu, render);
+            }
+        };
 
         if (clipComputeSmoke) {
             state.enableClip = true;
@@ -1040,8 +1111,7 @@ int main(int argc, char** argv) {
                             document.path(),
                             document.subdivisionLevel() + 1},
                         "Subdiv");
-                    hasScaledJacobian = false;
-                    scaledJacobian = {};
+                    clearQualityCache();
                     state.qualityEnabled = false;
                     state.activeQualityMetric = QualityMetric::None;
                     ViewerRebuildTiming viewerTiming;
@@ -1162,8 +1232,7 @@ int main(int argc, char** argv) {
                             document.replaceCurrent(
                                 meshblock::workbench::MeshDocumentState{std::move(imported), path, 0},
                                 "Import");
-                            hasScaledJacobian = false;
-                            scaledJacobian = {};
+                            clearQualityCache();
                             state.qualityEnabled = false;
                             state.activeQualityMetric = QualityMetric::None;
                             renderSource = std::move(newSource);
@@ -1213,8 +1282,7 @@ int main(int argc, char** argv) {
                     try {
                         const std::string undoLabel = document.undoLabel();
                         if (document.undo()) {
-                            hasScaledJacobian = false;
-                            scaledJacobian = {};
+                            clearQualityCache();
                             state.qualityEnabled = false;
                             state.activeQualityMetric = QualityMetric::None;
                             releaseRenderCaches(
@@ -1268,8 +1336,7 @@ int main(int argc, char** argv) {
                         }
                         state.enableClip = false;
                         state.lockClipPlane = false;
-                        hasScaledJacobian = false;
-                        scaledJacobian = {};
+                        clearQualityCache();
                         state.qualityEnabled = false;
                         state.activeQualityMetric = QualityMetric::None;
                         lastClipKey = makeClipCacheKey(ClipPlane{});
@@ -1371,49 +1438,7 @@ int main(int argc, char** argv) {
                                 }
 
                                 state.activeQualityMetric = QualityMetric::ScaledJacobian;
-                                state.surfaceColor = glm::vec3(1.0f);
-                                if (state.enableClip) {
-                                    const ClipPlane qualityClip = makeActiveClipPlane(state, renderSource.bounds);
-                                    if (shouldUseLargeClipPath(document.mesh())) {
-                                        if (gpuClipperAvailable) {
-                                            destroyGpuClipper(gpuClipper);
-                                            gpuClipperAvailable = false;
-                                        }
-                                        clipSource = {};
-                                        rebuildLargeClipRenderMesh(
-                                            renderSource,
-                                            document.mesh().positions(),
-                                            document.mesh().cells(),
-                                            qualityClip,
-                                            render,
-                                            &scaledJacobian.values);
-                                    } else {
-                                        ensureClipResources(document.mesh(), clipSource, gpuClipper, gpuClipperAvailable);
-                                        if (gpuClipperAvailable) {
-                                            updateGpuMeshWithClipCompute(
-                                                gpuClipper,
-                                                gpu,
-                                                render,
-                                                qualityClip,
-                                                &scaledJacobian.values);
-                                        } else {
-                                            rebuildRenderMesh(
-                                                clipSource,
-                                                qualityClip,
-                                                render,
-                                                visibleCells,
-                                                &scaledJacobian.values);
-                                            updateGpuMesh(gpu, render);
-                                        }
-                                    }
-                                } else {
-                                    renderSource = buildRenderSource(
-                                        document.mesh().positions(),
-                                        document.mesh().cells(),
-                                        RenderSourceMode::SurfaceOnly);
-                                    rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells, &scaledJacobian.values);
-                                    updateGpuMesh(gpu, render);
-                                }
+                                applyQualityValues(scaledJacobian.values);
 
                                 std::ostringstream status;
                                 status << "Scaled Jacobian " << (computeMs > 0.0 ? "computed" : "cached")
@@ -1449,25 +1474,67 @@ int main(int argc, char** argv) {
                             }
                         }
                         if (ImGui::Selectable("Skewness", state.activeQualityMetric == QualityMetric::Skewness)) {
-                            state.activeQualityMetric = QualityMetric::None;
-                            if (!state.enableClip) {
-                                rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
-                                updateGpuMesh(gpu, render);
-                            } else {
-                                lastClipKey = ClipCacheKey{false, 999999.0f, glm::vec3(0.0f)};
+                            try {
+                                double computeMs = 0.0;
+                                if (!hasSkewness) {
+                                    const auto qualityBegin = std::chrono::steady_clock::now();
+                                    skewness = meshblock::quality::computeSkewnessGpu(
+                                        document.mesh().positions(),
+                                        document.mesh().cells());
+                                    const auto qualityEnd = std::chrono::steady_clock::now();
+                                    computeMs = elapsedMs(qualityBegin, qualityEnd);
+                                    hasSkewness = true;
+                                }
+
+                                state.activeQualityMetric = QualityMetric::Skewness;
+                                applyQualityValues(skewness.values);
+
+                                std::ostringstream status;
+                                status << "Skewness " << (computeMs > 0.0 ? "computed" : "cached")
+                                       << ": min " << skewness.minValue
+                                       << ", mean " << skewness.meanValue
+                                       << ", max " << skewness.maxValue;
+                                if (computeMs > 0.0) {
+                                    status << ", " << computeMs << " ms";
+                                }
+                                state.operationStatus = status.str();
+                            } catch (const std::exception& e) {
+                                state.activeQualityMetric = QualityMetric::None;
+                                state.operationStatus = std::string("Skewness failed: ") + e.what();
+                                std::cerr << state.operationStatus << '\n';
                             }
-                            state.operationStatus = "Skewness is not implemented yet";
                         }
                         if (ImGui::Selectable("Aspect Ratio",
                                               state.activeQualityMetric == QualityMetric::AspectRatio)) {
-                            state.activeQualityMetric = QualityMetric::None;
-                            if (!state.enableClip) {
-                                rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
-                                updateGpuMesh(gpu, render);
-                            } else {
-                                lastClipKey = ClipCacheKey{false, 999999.0f, glm::vec3(0.0f)};
+                            try {
+                                double computeMs = 0.0;
+                                if (!hasAspectRatio) {
+                                    const auto qualityBegin = std::chrono::steady_clock::now();
+                                    aspectRatio = meshblock::quality::computeAspectRatioGpu(
+                                        document.mesh().positions(),
+                                        document.mesh().cells());
+                                    const auto qualityEnd = std::chrono::steady_clock::now();
+                                    computeMs = elapsedMs(qualityBegin, qualityEnd);
+                                    hasAspectRatio = true;
+                                }
+
+                                state.activeQualityMetric = QualityMetric::AspectRatio;
+                                applyQualityValues(aspectRatio.values);
+
+                                std::ostringstream status;
+                                status << "Aspect Ratio " << (computeMs > 0.0 ? "computed" : "cached")
+                                       << ": min " << aspectRatio.minValue
+                                       << ", mean " << aspectRatio.meanValue
+                                       << ", max " << aspectRatio.maxValue;
+                                if (computeMs > 0.0) {
+                                    status << ", " << computeMs << " ms";
+                                }
+                                state.operationStatus = status.str();
+                            } catch (const std::exception& e) {
+                                state.activeQualityMetric = QualityMetric::None;
+                                state.operationStatus = std::string("Aspect Ratio failed: ") + e.what();
+                                std::cerr << state.operationStatus << '\n';
                             }
-                            state.operationStatus = "Aspect Ratio is not implemented yet";
                         }
                         ImGui::EndCombo();
                     }
@@ -1483,6 +1550,24 @@ int main(int argc, char** argv) {
                                 scaledJacobian.meanValue,
                                 scaledJacobian.invertedCount,
                                 scaledJacobian.degenerateCount);
+                }
+                if (state.qualityEnabled &&
+                    state.activeQualityMetric == QualityMetric::Skewness &&
+                    hasSkewness) {
+                    ImGui::Text("Skewness min %.4f  mean %.4f  max %.4f  degenerate %u",
+                                skewness.minValue,
+                                skewness.meanValue,
+                                skewness.maxValue,
+                                skewness.degenerateCount);
+                }
+                if (state.qualityEnabled &&
+                    state.activeQualityMetric == QualityMetric::AspectRatio &&
+                    hasAspectRatio) {
+                    ImGui::Text("Aspect Ratio min %.4f  mean %.4f  max %.4f  degenerate %u",
+                                aspectRatio.minValue,
+                                aspectRatio.meanValue,
+                                aspectRatio.maxValue,
+                                aspectRatio.degenerateCount);
                 }
                 ImGui::Separator();
                 ImGui::Text("Status: %s", state.operationStatus.c_str());
@@ -1536,7 +1621,7 @@ int main(int argc, char** argv) {
                 if (ImGui::Button("Reset")) {
                     resetCameraToBounds(state, renderSource.bounds);
                     resetDisplaySettings(state);
-                    if (hasScaledJacobian && !renderSource.positions.empty()) {
+                    if ((hasScaledJacobian || hasAspectRatio || hasSkewness) && !renderSource.positions.empty()) {
                         rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
                         updateGpuMesh(gpu, render);
                     }
@@ -1553,12 +1638,16 @@ int main(int argc, char** argv) {
                 ? makeActiveClipPlane(state, renderSource.bounds)
                 : ClipPlane{};
             const ClipCacheKey currentClipKey = makeClipCacheKey(currentClip);
-            const std::vector<float>* activeCellScalars =
-                state.qualityEnabled &&
-                    state.activeQualityMetric == QualityMetric::ScaledJacobian &&
-                    hasScaledJacobian
-                    ? &scaledJacobian.values
-                    : nullptr;
+            const std::vector<float>* activeCellScalars = nullptr;
+            if (state.qualityEnabled) {
+                if (state.activeQualityMetric == QualityMetric::ScaledJacobian && hasScaledJacobian) {
+                    activeCellScalars = &scaledJacobian.values;
+                } else if (state.activeQualityMetric == QualityMetric::AspectRatio && hasAspectRatio) {
+                    activeCellScalars = &aspectRatio.values;
+                } else if (state.activeQualityMetric == QualityMetric::Skewness && hasSkewness) {
+                    activeCellScalars = &skewness.values;
+                }
+            }
             if (clipCacheChanged(lastClipKey, currentClipKey)) {
                 try {
                     if (currentClip.enabled) {
