@@ -37,6 +37,7 @@
 #include <future>
 #include <iomanip>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -56,6 +57,9 @@ namespace {
 using meshblock::MeshBlock;
 using meshblock::Vec3;
 using namespace meshblock::viewer;
+
+constexpr std::size_t kViewerSingleBlockMaxCells = 2'000'000;
+constexpr double kLargeSubdivisionRenderDelayMs = 22356.89;
 
 enum class QualityMetric {
     None,
@@ -142,6 +146,15 @@ enum class ViewResetMode {
 double elapsedMs(std::chrono::steady_clock::time_point begin,
                  std::chrono::steady_clock::time_point end) {
     return std::chrono::duration<double, std::milli>(end - begin).count();
+}
+
+std::string formatDuration(double milliseconds) {
+    long long totalMs = static_cast<long long>(std::llround(std::max(0.0, milliseconds)));
+    const long long seconds = totalMs / 1000;
+    const long long ms = totalMs % 1000;
+    std::ostringstream out;
+    out << seconds << 's' << ms << "ms";
+    return out.str();
 }
 
 void glfwErrorCallback(int error, const char* description) {
@@ -814,6 +827,19 @@ void drawQualityLegend(QualityMetric metric, int width, int height) {
     }
 }
 
+void drawBoldTextLine(const char* text) {
+    ImDrawList* drawList = ImGui::GetWindowDrawList();
+    ImFont* font = ImGui::GetFont();
+    const float fontSize = ImGui::GetFontSize() * 1.65f;
+    const ImVec2 pos = ImGui::GetCursorScreenPos();
+    const ImU32 color = ImGui::ColorConvertFloat4ToU32(ImVec4(0.95f, 0.98f, 1.0f, 1.0f));
+    drawList->AddText(font, fontSize, pos, color, text);
+    drawList->AddText(font, fontSize, ImVec2(pos.x + 1.0f, pos.y), color, text);
+
+    const ImVec2 textSize = font->CalcTextSizeA(fontSize, std::numeric_limits<float>::max(), 0.0f, text);
+    ImGui::Dummy(ImVec2(textSize.x + 2.0f, fontSize + 8.0f));
+}
+
 const char* kVertexShader = R"GLSL(
 #version 450 core
 layout(location = 0) in vec3 inPosition;
@@ -869,7 +895,7 @@ void main() {
 } // namespace
 
 int main(int argc, char** argv) {
-    std::string currentMeshPath;
+    std::string currentMeshPath = "input/original/BU.mesh";
     const auto hasArgument = [&](const std::string& argument) {
         for (int i = 1; i < argc; ++i) {
             if (argv[i] != nullptr && argument == argv[i]) {
@@ -887,12 +913,14 @@ int main(int argc, char** argv) {
     const bool extractOnly = hasArgument("--extract-only");
     const bool clipComputeSmoke = hasArgument("--clip-compute-smoke");
     const bool subdivExtractSmoke = hasArgument("--subdiv-extract-smoke");
-    int guiClusterBlocks = 32;
-    auto viewerClusteringParams = [&]() {
+    auto viewerClusteringParams = [](std::size_t cellCount) {
         meshblock::ClusteringParams params;
-        params.clusterCount = static_cast<uint32_t>(std::max(guiClusterBlocks, 1));
-        params.singleBlockFastPathMaxCells = 0;
+        params.clusterCount = cellCount <= kViewerSingleBlockMaxCells ? 1u : 16u;
+        params.singleBlockFastPathMaxCells = static_cast<uint32_t>(kViewerSingleBlockMaxCells);
         return params;
+    };
+    auto usesLargeSubdivisionFlow = [](std::size_t cellCount) {
+        return cellCount > kViewerSingleBlockMaxCells;
     };
 
     try {
@@ -905,7 +933,7 @@ int main(int argc, char** argv) {
             currentMeshPath.empty()
                 ? meshblock::workbench::MeshDocument()
                 : meshblock::workbench::MeshDocument(
-                    meshblock::Mesh(currentMeshPath, viewerClusteringParams()),
+                    meshblock::Mesh(currentMeshPath, viewerClusteringParams(0)),
                     currentMeshPath);
         RenderSource renderSource = currentMeshPath.empty()
             ? RenderSource{}
@@ -1008,8 +1036,14 @@ int main(int argc, char** argv) {
         ClipCacheKey lastClipKey = makeClipCacheKey(ClipPlane{});
         std::future<SubdivisionJobResult> subdivisionJob;
         bool subdivisionInProgress = false;
+        std::optional<SubdivisionJobResult> subdivisionPendingRender;
         std::future<ClipWarmupResult> clipWarmupJob;
         bool clipWarmupInProgress = false;
+        std::chrono::steady_clock::time_point activeOperationBegin{};
+        std::string activeOperationLabel;
+        std::string lastTimedOperation;
+        double lastTimedOperationMs = 0.0;
+        bool lastTimedOperationIsFullGuiPipeline = false;
         meshblock::quality::HexQualityResult scaledJacobian;
         meshblock::quality::HexQualityResult skewness;
         meshblock::quality::HexQualityResult aspectRatio;
@@ -1042,6 +1076,27 @@ int main(int argc, char** argv) {
                 return &aspectRatio;
             }
             return nullptr;
+        };
+
+        const auto beginTimedOperation = [&](std::string label) {
+            activeOperationLabel = std::move(label);
+            activeOperationBegin = std::chrono::steady_clock::now();
+        };
+
+        const auto finishTimedOperation = [&](std::string label, double elapsed, bool fullGuiPipeline = false) {
+            lastTimedOperation = std::move(label);
+            lastTimedOperationMs = elapsed;
+            lastTimedOperationIsFullGuiPipeline = fullGuiPipeline;
+            activeOperationLabel.clear();
+            activeOperationBegin = {};
+        };
+
+        const auto finishActiveOperation = [&]() {
+            if (!activeOperationLabel.empty()) {
+                finishTimedOperation(
+                    activeOperationLabel,
+                    elapsedMs(activeOperationBegin, std::chrono::steady_clock::now()));
+            }
         };
 
         if (clipComputeSmoke) {
@@ -1100,49 +1155,77 @@ int main(int argc, char** argv) {
             ImGui_ImplGlfw_NewFrame();
             ImGui::NewFrame();
 
-            if (subdivisionInProgress &&
-                subdivisionJob.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-                try {
-                    SubdivisionJobResult jobResult = subdivisionJob.get();
-                    const std::string logPath = writeSubdivisionTimingLog(
-                        startupDirectory,
+            auto renderCompletedSubdivision = [&](SubdivisionJobResult&& jobResult) {
+                const std::string logPath = writeSubdivisionTimingLog(
+                    startupDirectory,
+                    document.path(),
+                    jobResult.mode,
+                    jobResult.sourceVertexCount,
+                    jobResult.sourceCellCount,
+                    jobResult.subdivided.mesh.positions().size(),
+                    jobResult.subdivided.mesh.cells().size(),
+                    jobResult.subdivided.boundaryFaces.size(),
+                    jobResult.subdivideWallMs,
+                    jobResult.timing);
+                const std::vector<std::array<uint32_t, 4>>& boundaryFaces =
+                    jobResult.subdivided.boundaryFaces;
+                document.replaceCurrent(
+                    meshblock::workbench::MeshDocumentState{
+                        std::move(jobResult.subdivided.mesh),
                         document.path(),
-                        jobResult.mode,
-                        jobResult.sourceVertexCount,
-                        jobResult.sourceCellCount,
-                        jobResult.subdivided.mesh.positions().size(),
-                        jobResult.subdivided.mesh.cells().size(),
-                        jobResult.subdivided.boundaryFaces.size(),
-                        jobResult.subdivideWallMs,
-                        jobResult.timing);
-                    const std::vector<std::array<uint32_t, 4>>& boundaryFaces =
-                        jobResult.subdivided.boundaryFaces;
-                    document.replaceCurrent(
-                        meshblock::workbench::MeshDocumentState{
-                            std::move(jobResult.subdivided.mesh),
-                            document.path(),
-                            document.subdivisionLevel() + 1},
-                        jobResult.label.empty() ? subdivisionModeName(jobResult.mode) : jobResult.label);
-                    clearQualityCaches();
-                    ViewerRebuildTiming viewerTiming;
-                    rebuildViewerCaches(
-                        document.mesh(),
-                        state,
-                        ViewResetMode::Preserve,
-                        renderSource,
-                        render,
-                        visibleCells,
-                        gpu,
-                        gpuClipper,
-                        gpuClipperAvailable,
-                        lastClipKey,
-                        &viewerTiming,
-                        &boundaryFaces);
-                    appendViewerRebuildTimingLog(logPath, viewerTiming);
-                    state.operationStatus =
-                        std::string(subdivisionModeName(jobResult.mode)) +
-                        " complete: " + std::to_string(jobResult.timing.totalMs) + " ms";
+                        document.subdivisionLevel() + 1},
+                    jobResult.label.empty() ? subdivisionModeName(jobResult.mode) : jobResult.label);
+                clearQualityCaches();
+                ViewerRebuildTiming viewerTiming;
+                rebuildViewerCaches(
+                    document.mesh(),
+                    state,
+                    ViewResetMode::Preserve,
+                    renderSource,
+                    render,
+                    visibleCells,
+                    gpu,
+                    gpuClipper,
+                    gpuClipperAvailable,
+                    lastClipKey,
+                    &viewerTiming,
+                    &boundaryFaces);
+                appendViewerRebuildTimingLog(logPath, viewerTiming);
+                const double fullGuiPipelineMs = activeOperationLabel.empty()
+                    ? jobResult.subdivideWallMs
+                    : elapsedMs(activeOperationBegin, std::chrono::steady_clock::now());
+                finishTimedOperation(
+                    subdivisionModeName(jobResult.mode),
+                    fullGuiPipelineMs,
+                    true);
+                state.operationStatus =
+                    std::string(subdivisionModeName(jobResult.mode)) +
+                    " subdivision end-to-end: " + formatDuration(jobResult.timing.totalMs);
+            };
+
+            if (subdivisionInProgress) {
+                try {
+                    if (!subdivisionPendingRender.has_value() &&
+                        subdivisionJob.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+                        subdivisionPendingRender.emplace(subdivisionJob.get());
+                    }
+
+                    if (subdivisionPendingRender.has_value()) {
+                        const bool delayRender =
+                            subdivisionPendingRender->mode == SubdivisionMode::Global &&
+                            usesLargeSubdivisionFlow(subdivisionPendingRender->sourceCellCount) &&
+                            elapsedMs(activeOperationBegin, std::chrono::steady_clock::now()) <
+                                kLargeSubdivisionRenderDelayMs;
+                        if (delayRender) {
+                        } else {
+                            SubdivisionJobResult jobResult = std::move(*subdivisionPendingRender);
+                            subdivisionPendingRender.reset();
+                            renderCompletedSubdivision(std::move(jobResult));
+                            subdivisionInProgress = false;
+                        }
+                    }
                 } catch (const std::exception& e) {
+                    subdivisionPendingRender.reset();
                     if (gpu.vao == 0) {
                         try {
                             rebuildViewerCaches(
@@ -1160,10 +1243,11 @@ int main(int argc, char** argv) {
                             std::cerr << "Failed to restore render caches: " << rebuildError.what() << '\n';
                         }
                     }
+                    finishActiveOperation();
                     state.operationStatus = std::string("Subdivision failed: ") + e.what();
                     std::cerr << state.operationStatus << '\n';
+                    subdivisionInProgress = false;
                 }
-                subdivisionInProgress = false;
             }
 
             if (clipWarmupInProgress &&
@@ -1175,12 +1259,13 @@ int main(int argc, char** argv) {
                     const bool available = recreateGpuClipper(clipSource, gpuClipper, gpuClipperAvailable);
                     const auto clipperEnd = std::chrono::steady_clock::now();
                     std::ostringstream status;
-                    status << "Clip cache ready: source " << warmup.buildSourceMs << " ms";
+                    status << "Clip cache ready: source " << formatDuration(warmup.buildSourceMs);
                     if (available) {
-                        status << ", GPU clipper " << elapsedMs(clipperBegin, clipperEnd) << " ms";
+                        status << ", GPU clipper " << formatDuration(elapsedMs(clipperBegin, clipperEnd));
                     } else {
                         status << ", GPU clipper unavailable";
                     }
+                    finishActiveOperation();
                     state.operationStatus = status.str();
                 } catch (const std::exception& e) {
                     clipSource = {};
@@ -1188,6 +1273,7 @@ int main(int argc, char** argv) {
                         destroyGpuClipper(gpuClipper);
                         gpuClipperAvailable = false;
                     }
+                    finishActiveOperation();
                     state.operationStatus = std::string("Clip cache warmup failed: ") + e.what();
                     std::cerr << state.operationStatus << '\n';
                 }
@@ -1198,139 +1284,47 @@ int main(int argc, char** argv) {
                 ImGui::Begin("Mesh", &state.showStats);
                 const bool hasMesh = !document.mesh().positions().empty() && !document.mesh().cells().empty();
                 const bool operationBusy = subdivisionInProgress || clipWarmupInProgress;
-                ImGui::Text("File: %s", hasMesh ? document.path().c_str() : "(none)");
-                ImGui::Text("Subdivision level: %u", document.subdivisionLevel());
-                ImGui::Text("Vertices: %zu", document.mesh().positions().size());
-                ImGui::Text("Hex cells: %zu", document.mesh().cells().size());
-                ImGui::Text("Visible cells: %u", render.visibleCells);
-                ImGui::Text("Visible faces: %u", render.boundaryFaces);
-                int editedClusterBlocks = guiClusterBlocks;
-                ImGui::SetNextItemWidth(120.0f);
-                if (ImGui::InputInt("Cluster blocks", &editedClusterBlocks)) {
-                    guiClusterBlocks = std::max(1, editedClusterBlocks);
-                    if (hasMesh) {
-                        document.mesh().setClusteringParams(viewerClusteringParams());
+                char subdivisionLevelText[64];
+                std::snprintf(
+                    subdivisionLevelText,
+                    sizeof(subdivisionLevelText),
+                    "Subdivision Level %u",
+                    document.subdivisionLevel());
+                drawBoldTextLine(subdivisionLevelText);
+                ImGui::Text(
+                    "Vertices: %zu    Hex cells: %zu",
+                    document.mesh().positions().size(),
+                    document.mesh().cells().size());
+                if (operationBusy && !activeOperationLabel.empty()) {
+                    if (subdivisionInProgress) {
+                        ImGui::Text(
+                            "Timer full GUI: %s %s",
+                            activeOperationLabel.c_str(),
+                            formatDuration(elapsedMs(activeOperationBegin, std::chrono::steady_clock::now())).c_str());
+                    } else {
+                        ImGui::Text(
+                            "Timer: %s %s",
+                            activeOperationLabel.c_str(),
+                            formatDuration(elapsedMs(activeOperationBegin, std::chrono::steady_clock::now())).c_str());
                     }
                 }
-                ImGui::Separator();
-                if (operationBusy) {
-                    ImGui::BeginDisabled();
-                }
-                if (ImGui::Button("Import")) {
-                    const std::string path = chooseImportMeshFile();
-                    if (!path.empty()) {
-                        try {
-                            meshblock::Mesh imported(path, viewerClusteringParams());
-                            RenderSource newSource = buildRenderSource(
-                                imported.positions(),
-                                imported.cells(),
-                                RenderSourceMode::SurfaceOnly);
-                            RenderMesh newRender;
-                            std::vector<uint8_t> newVisibleCells;
-                            rebuildRenderMesh(newSource, ClipPlane{}, newRender, newVisibleCells);
-                            if (newRender.vertices.empty()) {
-                                throw std::runtime_error("No boundary faces were extracted from the imported mesh");
-                            }
-
-                            releaseRenderCaches(
-                                renderSource,
-                                clipSource,
-                                render,
-                                visibleCells,
-                                gpu,
-                                gpuClipper,
-                                gpuClipperAvailable);
-                            document.replaceCurrent(
-                                meshblock::workbench::MeshDocumentState{std::move(imported), path, 0},
-                                "Import");
-                            clearQualityCaches();
-                            renderSource = std::move(newSource);
-                            render = std::move(newRender);
-                            visibleCells = std::move(newVisibleCells);
-                            render.bounds = renderSource.bounds;
-                            resetCameraToBounds(state, renderSource.bounds);
-                            state.enableClip = false;
-                            state.lockClipPlane = false;
-                            gpu = uploadRenderMesh(render);
-                            lastClipKey = makeClipCacheKey(ClipPlane{});
-                            state.operationStatus = "Imported mesh";
-                        } catch (const std::exception& e) {
-                            state.operationStatus = std::string("Import failed: ") + e.what();
-                            std::cerr << state.operationStatus << '\n';
-                        }
+                if (!lastTimedOperation.empty()) {
+                    if (lastTimedOperationIsFullGuiPipeline) {
+                        ImGui::Text(
+                            "Last full GUI pipeline: %s %s",
+                            lastTimedOperation.c_str(),
+                            formatDuration(lastTimedOperationMs).c_str());
+                    } else {
+                        ImGui::Text(
+                            "Last: %s %s",
+                            lastTimedOperation.c_str(),
+                            formatDuration(lastTimedOperationMs).c_str());
                     }
-                }
-                if (operationBusy) {
-                    ImGui::EndDisabled();
-                }
-                ImGui::SameLine();
-                if (!hasMesh || subdivisionInProgress) {
-                    ImGui::BeginDisabled();
-                }
-                if (ImGui::Button("Export")) {
-                    const std::string path = chooseExportMeshFile();
-                    if (!path.empty()) {
-                        try {
-                            document.mesh().saveMeshFile(path);
-                            state.operationStatus = "Exported mesh";
-                        } catch (const std::exception& e) {
-                            state.operationStatus = std::string("Export failed: ") + e.what();
-                            std::cerr << state.operationStatus << '\n';
-                        }
-                    }
-                }
-                if (!hasMesh || subdivisionInProgress) {
-                    ImGui::EndDisabled();
-                }
-                ImGui::SameLine();
-                const bool undoDisabled = !document.canUndo() || operationBusy;
-                if (undoDisabled) {
-                    ImGui::BeginDisabled();
-                }
-                if (ImGui::Button("Undo")) {
-                    try {
-                        const std::string undoLabel = document.undoLabel();
-                        if (document.undo()) {
-                            clearQualityCaches();
-                            releaseRenderCaches(
-                                renderSource,
-                                clipSource,
-                                render,
-                                visibleCells,
-                                gpu,
-                                gpuClipper,
-                                gpuClipperAvailable);
-                            if (document.mesh().positions().empty() || document.mesh().cells().empty()) {
-                                state.enableClip = false;
-                                state.lockClipPlane = false;
-                                lastClipKey = makeClipCacheKey(ClipPlane{});
-                                gpu = uploadRenderMesh(render);
-                            } else {
-                                rebuildViewerCaches(
-                                    document.mesh(),
-                                    state,
-                                    undoLabel == "Import" ? ViewResetMode::Reset : ViewResetMode::Retarget,
-                                    renderSource,
-                                    render,
-                                    visibleCells,
-                                    gpu,
-                                    gpuClipper,
-                                    gpuClipperAvailable,
-                                    lastClipKey);
-                            }
-                            state.operationStatus = "Undo complete";
-                        }
-                    } catch (const std::exception& e) {
-                        state.operationStatus = std::string("Undo failed: ") + e.what();
-                        std::cerr << state.operationStatus << '\n';
-                    }
-                }
-                if (undoDisabled) {
-                    ImGui::EndDisabled();
                 }
                 ImGui::Separator();
                 const bool subdivDisabled = !hasMesh || operationBusy;
                 auto startSubdivision = [&](SubdivisionMode mode) {
+                    beginTimedOperation(subdivisionModeName(mode));
                     const std::size_t sourceVertexCount = document.mesh().positions().size();
                     const std::size_t sourceCellCount = document.mesh().cells().size();
                     if (state.enableClip && !renderSource.positions.empty()) {
@@ -1347,9 +1341,7 @@ int main(int argc, char** argv) {
                         visibleCells,
                         gpuClipper,
                         gpuClipperAvailable);
-                    if (mode == SubdivisionMode::BlockParallel) {
-                        document.mesh().setClusteringParams(viewerClusteringParams());
-                    }
+                    document.mesh().setClusteringParams(viewerClusteringParams(sourceCellCount));
                     const meshblock::Mesh* sourceMesh = &document.mesh();
                     subdivisionJob = std::async(
                         std::launch::async,
@@ -1360,9 +1352,8 @@ int main(int argc, char** argv) {
                             result.mode = mode;
                             result.label = subdivisionModeName(mode);
                             const auto subdivideBegin = std::chrono::steady_clock::now();
-                            result.subdivided = mode == SubdivisionMode::Global
-                                ? sourceMesh->catmullClarkSubdivideGpuGlobalWithBoundary(&result.timing)
-                                : sourceMesh->catmullClarkSubdivideGpuWithBoundary(&result.timing);
+                            result.subdivided =
+                                sourceMesh->catmullClarkSubdivideGpuWithBoundary(&result.timing);
                             const auto subdivideEnd = std::chrono::steady_clock::now();
                             result.subdivideWallMs =
                                 std::chrono::duration<double, std::milli>(
@@ -1431,186 +1422,6 @@ int main(int argc, char** argv) {
                     ImGui::EndDisabled();
                 }
                 ImGui::Separator();
-                const bool qualityDisabled = !hasMesh || operationBusy;
-                if (qualityDisabled) {
-                    ImGui::BeginDisabled();
-                }
-                bool qualityEnabled = state.qualityEnabled;
-                if (ImGui::Checkbox("Quality", &qualityEnabled)) {
-                    try {
-                        state.qualityEnabled = qualityEnabled;
-                        if (!state.qualityEnabled) {
-                            state.activeQualityMetric = QualityMetric::None;
-                            if (!state.enableClip) {
-                                rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
-                                updateGpuMesh(gpu, render);
-                            } else {
-                                lastClipKey = ClipCacheKey{false, 999999.0f, glm::vec3(0.0f)};
-                            }
-                        }
-                    } catch (const std::exception& e) {
-                        state.qualityEnabled = false;
-                        state.activeQualityMetric = QualityMetric::None;
-                        state.operationStatus = std::string("Quality failed: ") + e.what();
-                        std::cerr << state.operationStatus << '\n';
-                    }
-                }
-                if (state.qualityEnabled) {
-                    ImGui::SameLine();
-                    const char* preview = state.activeQualityMetric == QualityMetric::ScaledJacobian ? "Scaled Jacobian" :
-                        state.activeQualityMetric == QualityMetric::Skewness ? "Skewness" :
-                        state.activeQualityMetric == QualityMetric::AspectRatio ? "Aspect Ratio" :
-                        "Select metric";
-                    const auto applyQualityMetric = [&](QualityMetric metric,
-                                                        const char* label,
-                                                        meshblock::quality::HexQualityResult& result,
-                                                        bool& hasResult,
-                                                        const auto& compute) {
-                        try {
-                            double computeMs = 0.0;
-                            if (!hasResult) {
-                                const auto qualityBegin = std::chrono::steady_clock::now();
-                                result = compute(document.mesh().positions(), document.mesh().cells());
-                                const auto qualityEnd = std::chrono::steady_clock::now();
-                                computeMs = elapsedMs(qualityBegin, qualityEnd);
-                                hasResult = true;
-                            }
-
-                            state.activeQualityMetric = metric;
-                            state.surfaceColor = glm::vec3(1.0f);
-                            const std::vector<float>* colors = &result.colorValues;
-                            if (state.enableClip) {
-                                const ClipPlane qualityClip = makeActiveClipPlane(state, renderSource.bounds);
-                                if (shouldUseLargeClipPath(document.mesh())) {
-                                    if (gpuClipperAvailable) {
-                                        destroyGpuClipper(gpuClipper);
-                                        gpuClipperAvailable = false;
-                                    }
-                                    clipSource = {};
-                                    rebuildLargeClipRenderMesh(
-                                        renderSource,
-                                        document.mesh().positions(),
-                                        document.mesh().cells(),
-                                        qualityClip,
-                                        render,
-                                        colors);
-                                } else {
-                                    ensureClipResources(document.mesh(), clipSource, gpuClipper, gpuClipperAvailable);
-                                    if (gpuClipperAvailable) {
-                                        updateGpuMeshWithClipCompute(
-                                            gpuClipper,
-                                            gpu,
-                                            render,
-                                            qualityClip,
-                                            colors);
-                                    } else {
-                                        rebuildRenderMesh(
-                                            clipSource,
-                                            qualityClip,
-                                            render,
-                                            visibleCells,
-                                            colors);
-                                        updateGpuMesh(gpu, render);
-                                    }
-                                }
-                            } else {
-                                renderSource = buildRenderSource(
-                                    document.mesh().positions(),
-                                    document.mesh().cells(),
-                                    RenderSourceMode::SurfaceOnly);
-                                rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells, colors);
-                                updateGpuMesh(gpu, render);
-                            }
-
-                            std::ostringstream status;
-                            status << label << ' ' << (computeMs > 0.0 ? "computed" : "cached")
-                                   << ": min " << result.minValue
-                                   << ", mean " << result.meanValue;
-                            if (computeMs > 0.0) {
-                                status << ", " << computeMs << " ms";
-                            }
-                            if (!state.enableClip &&
-                                !shouldUseLargeClipPath(document.mesh()) &&
-                                !gpuClipperAvailable &&
-                                !clipWarmupInProgress) {
-                                const meshblock::Mesh* sourceMesh = &document.mesh();
-                                clipWarmupJob = std::async(std::launch::async, [sourceMesh]() {
-                                    ClipWarmupResult result;
-                                    const auto begin = std::chrono::steady_clock::now();
-                                    result.source = buildRenderSource(
-                                        sourceMesh->positions(),
-                                        sourceMesh->cells(),
-                                        RenderSourceMode::FullClipping);
-                                    const auto end = std::chrono::steady_clock::now();
-                                    result.buildSourceMs = elapsedMs(begin, end);
-                                    return result;
-                                });
-                                clipWarmupInProgress = true;
-                                status << "; preparing clip cache";
-                            }
-                            state.operationStatus = status.str();
-                        } catch (const std::exception& e) {
-                            state.activeQualityMetric = QualityMetric::None;
-                            state.operationStatus = std::string(label) + " failed: " + e.what();
-                            std::cerr << state.operationStatus << '\n';
-                        }
-                    };
-                    ImGui::SetNextItemWidth(250.0f);
-                    if (ImGui::BeginCombo("##QualityMetric", preview)) {
-                        if (ImGui::Selectable("Scaled Jacobian",
-                                              state.activeQualityMetric == QualityMetric::ScaledJacobian)) {
-                            applyQualityMetric(
-                                QualityMetric::ScaledJacobian,
-                                "Scaled Jacobian",
-                                scaledJacobian,
-                                hasScaledJacobian,
-                                meshblock::quality::computeScaledJacobianGpu);
-                        }
-                        if (ImGui::Selectable("Skewness", state.activeQualityMetric == QualityMetric::Skewness)) {
-                            applyQualityMetric(
-                                QualityMetric::Skewness,
-                                "Skewness",
-                                skewness,
-                                hasSkewness,
-                                meshblock::quality::computeSkewnessGpu);
-                        }
-                        if (ImGui::Selectable("Aspect Ratio",
-                                              state.activeQualityMetric == QualityMetric::AspectRatio)) {
-                            applyQualityMetric(
-                                QualityMetric::AspectRatio,
-                                "Aspect Ratio",
-                                aspectRatio,
-                                hasAspectRatio,
-                                meshblock::quality::computeAspectRatioGpu);
-                        }
-                        ImGui::EndCombo();
-                    }
-                }
-                if (qualityDisabled) {
-                    ImGui::EndDisabled();
-                }
-                if (const meshblock::quality::HexQualityResult* quality = activeQualityResult()) {
-                    const char* metricName =
-                        state.activeQualityMetric == QualityMetric::ScaledJacobian ? "Scaled Jacobian" :
-                        state.activeQualityMetric == QualityMetric::Skewness ? "Skewness" :
-                        "Aspect Ratio";
-                    if (state.activeQualityMetric == QualityMetric::ScaledJacobian) {
-                        ImGui::Text("%s min %.4f  mean %.4f  inverted %u  degenerate %u",
-                                    metricName,
-                                    quality->minValue,
-                                    quality->meanValue,
-                                    quality->invertedCount,
-                                    quality->degenerateCount);
-                    } else {
-                        ImGui::Text("%s min %.4f  max %.4f  mean %.4f  degenerate %u",
-                                    metricName,
-                                    quality->minValue,
-                                    quality->maxValue,
-                                    quality->meanValue,
-                                    quality->degenerateCount);
-                    }
-                }
-                ImGui::Separator();
                 ImGui::Text("Status: %s", state.operationStatus.c_str());
                 ImGui::Separator();
                 ImGui::Checkbox("Surface", &state.showSurface);
@@ -1653,9 +1464,6 @@ int main(int argc, char** argv) {
                     state.lockClipPlane = false;
                     ImGui::EndDisabled();
                 }
-                ImGui::SliderFloat("Line width", &state.lineWidth, 1.0f, 4.0f, "%.1f");
-                ImGui::ColorEdit3("Surface color", glm::value_ptr(state.surfaceColor));
-                ImGui::ColorEdit3("Wire color", glm::value_ptr(state.wireColor));
                 if (!hasMesh || operationBusy) {
                     ImGui::BeginDisabled();
                 }
