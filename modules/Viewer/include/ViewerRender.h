@@ -3,6 +3,7 @@
 #include <glad/glad.h>
 
 #include "MeshBlock.h"
+#include "MeshQuality.h"
 
 #include <glm/glm.hpp>
 
@@ -73,6 +74,7 @@ struct GpuClipper {
     GLuint visibilityProgram = 0;
     GLuint countProgram = 0;
     GLuint emitProgram = 0;
+    GLuint qualityProgram = 0;
     GLuint positionsSsbo = 0;
     GLuint cellsSsbo = 0;
     GLuint facesSsbo = 0;
@@ -81,9 +83,17 @@ struct GpuClipper {
     GLuint visibleCellsSsbo = 0;
     GLuint countersSsbo = 0;
     GLuint qualitySsbo = 0;
+    GLuint rawQualitySsbo = 0;
     uint32_t cellCount = 0;
     uint32_t faceCount = 0;
     uint32_t qualityCellCount = 0;
+    uint32_t residentQualityMetric = 0;
+};
+
+enum class GpuQualityMetric : uint32_t {
+    ScaledJacobian = 1,
+    AspectRatio = 2,
+    Skewness = 3,
 };
 
 RenderSource buildRenderSource(const std::vector<Vec3>& positions,
@@ -110,11 +120,17 @@ void destroyGpuMesh(GpuMesh& gpu);
 
 GpuClipper createGpuClipper(const RenderSource& source);
 void destroyGpuClipper(GpuClipper& clipper);
+meshblock::quality::HexQualityResult computeGpuClipperQuality(GpuClipper& clipper,
+                                                              GpuQualityMetric metric);
 void updateGpuClipperQuality(GpuClipper& clipper, const std::vector<float>* cellScalars);
 void updateGpuMeshWithClipCompute(GpuClipper& clipper,
                                   GpuMesh& gpu,
                                   RenderMesh& render,
                                   const ClipPlane& clip,
                                   const std::vector<float>* cellScalars = nullptr);
+void updateGpuMeshWithClipComputeResidentQuality(GpuClipper& clipper,
+                                                 GpuMesh& gpu,
+                                                 RenderMesh& render,
+                                                 const ClipPlane& clip);
 
 } // namespace meshblock::viewer

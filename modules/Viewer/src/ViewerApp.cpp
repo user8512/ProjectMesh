@@ -1033,6 +1033,20 @@ int main(int argc, char** argv) {
             }
         };
 
+        auto applyResidentClipperQuality = [&]() {
+            const ClipPlane qualityClip = makeActiveClipPlane(state, renderSource.bounds);
+            updateGpuMeshWithClipComputeResidentQuality(
+                gpuClipper,
+                gpu,
+                render,
+                qualityClip);
+        };
+
+        auto canUseOpenGlQualityCompute = [&]() {
+            return state.enableClip &&
+                   !shouldUseLargeClipPath(document.mesh());
+        };
+
         if (clipComputeSmoke) {
             state.enableClip = true;
             state.clipPosition = 0.0f;
@@ -1427,18 +1441,34 @@ int main(int argc, char** argv) {
                                               state.activeQualityMetric == QualityMetric::ScaledJacobian)) {
                             try {
                                 double computeMs = 0.0;
+                                bool usedResidentQuality = false;
                                 if (!hasScaledJacobian) {
                                     const auto qualityBegin = std::chrono::steady_clock::now();
-                                    scaledJacobian = meshblock::quality::computeScaledJacobianGpu(
-                                        document.mesh().positions(),
-                                        document.mesh().cells());
+                                    if (canUseOpenGlQualityCompute()) {
+                                        ensureClipResources(document.mesh(), clipSource, gpuClipper, gpuClipperAvailable);
+                                        if (gpuClipperAvailable) {
+                                            scaledJacobian = computeGpuClipperQuality(
+                                                gpuClipper,
+                                                GpuQualityMetric::ScaledJacobian);
+                                            usedResidentQuality = true;
+                                        }
+                                    }
+                                    if (!usedResidentQuality) {
+                                        scaledJacobian = meshblock::quality::computeScaledJacobianGpu(
+                                            document.mesh().positions(),
+                                            document.mesh().cells());
+                                    }
                                     const auto qualityEnd = std::chrono::steady_clock::now();
                                     computeMs = elapsedMs(qualityBegin, qualityEnd);
                                     hasScaledJacobian = true;
                                 }
 
                                 state.activeQualityMetric = QualityMetric::ScaledJacobian;
-                                applyQualityValues(scaledJacobian.values);
+                                if (usedResidentQuality) {
+                                    applyResidentClipperQuality();
+                                } else {
+                                    applyQualityValues(scaledJacobian.values);
+                                }
 
                                 std::ostringstream status;
                                 status << "Scaled Jacobian " << (computeMs > 0.0 ? "computed" : "cached")
@@ -1476,18 +1506,34 @@ int main(int argc, char** argv) {
                         if (ImGui::Selectable("Skewness", state.activeQualityMetric == QualityMetric::Skewness)) {
                             try {
                                 double computeMs = 0.0;
+                                bool usedResidentQuality = false;
                                 if (!hasSkewness) {
                                     const auto qualityBegin = std::chrono::steady_clock::now();
-                                    skewness = meshblock::quality::computeSkewnessGpu(
-                                        document.mesh().positions(),
-                                        document.mesh().cells());
+                                    if (canUseOpenGlQualityCompute()) {
+                                        ensureClipResources(document.mesh(), clipSource, gpuClipper, gpuClipperAvailable);
+                                        if (gpuClipperAvailable) {
+                                            skewness = computeGpuClipperQuality(
+                                                gpuClipper,
+                                                GpuQualityMetric::Skewness);
+                                            usedResidentQuality = true;
+                                        }
+                                    }
+                                    if (!usedResidentQuality) {
+                                        skewness = meshblock::quality::computeSkewnessGpu(
+                                            document.mesh().positions(),
+                                            document.mesh().cells());
+                                    }
                                     const auto qualityEnd = std::chrono::steady_clock::now();
                                     computeMs = elapsedMs(qualityBegin, qualityEnd);
                                     hasSkewness = true;
                                 }
 
                                 state.activeQualityMetric = QualityMetric::Skewness;
-                                applyQualityValues(skewness.values);
+                                if (usedResidentQuality) {
+                                    applyResidentClipperQuality();
+                                } else {
+                                    applyQualityValues(skewness.values);
+                                }
 
                                 std::ostringstream status;
                                 status << "Skewness " << (computeMs > 0.0 ? "computed" : "cached")
@@ -1508,18 +1554,34 @@ int main(int argc, char** argv) {
                                               state.activeQualityMetric == QualityMetric::AspectRatio)) {
                             try {
                                 double computeMs = 0.0;
+                                bool usedResidentQuality = false;
                                 if (!hasAspectRatio) {
                                     const auto qualityBegin = std::chrono::steady_clock::now();
-                                    aspectRatio = meshblock::quality::computeAspectRatioGpu(
-                                        document.mesh().positions(),
-                                        document.mesh().cells());
+                                    if (canUseOpenGlQualityCompute()) {
+                                        ensureClipResources(document.mesh(), clipSource, gpuClipper, gpuClipperAvailable);
+                                        if (gpuClipperAvailable) {
+                                            aspectRatio = computeGpuClipperQuality(
+                                                gpuClipper,
+                                                GpuQualityMetric::AspectRatio);
+                                            usedResidentQuality = true;
+                                        }
+                                    }
+                                    if (!usedResidentQuality) {
+                                        aspectRatio = meshblock::quality::computeAspectRatioGpu(
+                                            document.mesh().positions(),
+                                            document.mesh().cells());
+                                    }
                                     const auto qualityEnd = std::chrono::steady_clock::now();
                                     computeMs = elapsedMs(qualityBegin, qualityEnd);
                                     hasAspectRatio = true;
                                 }
 
                                 state.activeQualityMetric = QualityMetric::AspectRatio;
-                                applyQualityValues(aspectRatio.values);
+                                if (usedResidentQuality) {
+                                    applyResidentClipperQuality();
+                                } else {
+                                    applyQualityValues(aspectRatio.values);
+                                }
 
                                 std::ostringstream status;
                                 status << "Aspect Ratio " << (computeMs > 0.0 ? "computed" : "cached")
@@ -1639,13 +1701,17 @@ int main(int argc, char** argv) {
                 : ClipPlane{};
             const ClipCacheKey currentClipKey = makeClipCacheKey(currentClip);
             const std::vector<float>* activeCellScalars = nullptr;
+            uint32_t activeGpuQualityMetric = 0;
             if (state.qualityEnabled) {
                 if (state.activeQualityMetric == QualityMetric::ScaledJacobian && hasScaledJacobian) {
                     activeCellScalars = &scaledJacobian.values;
+                    activeGpuQualityMetric = static_cast<uint32_t>(GpuQualityMetric::ScaledJacobian);
                 } else if (state.activeQualityMetric == QualityMetric::AspectRatio && hasAspectRatio) {
                     activeCellScalars = &aspectRatio.values;
+                    activeGpuQualityMetric = static_cast<uint32_t>(GpuQualityMetric::AspectRatio);
                 } else if (state.activeQualityMetric == QualityMetric::Skewness && hasSkewness) {
                     activeCellScalars = &skewness.values;
+                    activeGpuQualityMetric = static_cast<uint32_t>(GpuQualityMetric::Skewness);
                 }
             }
             if (clipCacheChanged(lastClipKey, currentClipKey)) {
@@ -1668,7 +1734,19 @@ int main(int argc, char** argv) {
                         } else {
                             ensureClipResources(document.mesh(), clipSource, gpuClipper, gpuClipperAvailable);
                             if (gpuClipperAvailable) {
-                                updateGpuMeshWithClipCompute(gpuClipper, gpu, render, currentClip, activeCellScalars);
+                                const bool useResidentQuality =
+                                    activeGpuQualityMetric != 0 &&
+                                    gpuClipper.residentQualityMetric == activeGpuQualityMetric &&
+                                    gpuClipper.qualityCellCount == gpuClipper.cellCount;
+                                if (useResidentQuality) {
+                                    updateGpuMeshWithClipComputeResidentQuality(
+                                        gpuClipper,
+                                        gpu,
+                                        render,
+                                        currentClip);
+                                } else {
+                                    updateGpuMeshWithClipCompute(gpuClipper, gpu, render, currentClip, activeCellScalars);
+                                }
                             } else {
                                 rebuildRenderMesh(clipSource, currentClip, render, visibleCells, activeCellScalars);
                                 updateGpuMesh(gpu, render);

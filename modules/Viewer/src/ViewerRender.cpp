@@ -1055,15 +1055,163 @@ void main() {
 }
 )GLSL";
 
+const char* kQualityComputeShader = R"GLSL(
+#version 450 core
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Positions { vec4 positions[]; };
+layout(std430, binding = 1) readonly buffer Cells { uint cells[]; };
+layout(std430, binding = 10) writeonly buffer QualityValues { float qualityValues[]; };
+layout(std430, binding = 11) writeonly buffer RawQualityValues { float rawQualityValues[]; };
+
+uniform uint uCellCount;
+uniform uint uMetric;
+
+const float kDegenerateEdgeEpsilon = 1.0e-14;
+
+vec3 edge(uint cellBase, uint corner, uint neighbor) {
+    return positions[cells[cellBase + neighbor]].xyz - positions[cells[cellBase + corner]].xyz;
+}
+
+uint cornerNeighbor(uint corner, uint slot) {
+    const uint table[24] = uint[24](
+        1u, 3u, 4u,
+        2u, 0u, 5u,
+        3u, 1u, 6u,
+        0u, 2u, 7u,
+        7u, 5u, 0u,
+        4u, 6u, 1u,
+        5u, 7u, 2u,
+        6u, 4u, 3u
+    );
+    return table[corner * 3u + slot];
+}
+
+uint edgeVertex(uint edgeId, uint slot) {
+    const uint table[24] = uint[24](
+        0u, 1u, 1u, 2u, 2u, 3u, 3u, 0u,
+        4u, 5u, 5u, 6u, 6u, 7u, 7u, 4u,
+        0u, 4u, 1u, 5u, 2u, 6u, 3u, 7u
+    );
+    return table[edgeId * 2u + slot];
+}
+
+float scaledJacobian(uint cellBase) {
+    float value = 2.0;
+    for (uint corner = 0u; corner < 8u; ++corner) {
+        vec3 e0 = edge(cellBase, corner, cornerNeighbor(corner, 0u));
+        vec3 e1 = edge(cellBase, corner, cornerNeighbor(corner, 1u));
+        vec3 e2 = edge(cellBase, corner, cornerNeighbor(corner, 2u));
+        float denom = length(e0) * length(e1) * length(e2);
+        float cornerValue = denom <= kDegenerateEdgeEpsilon
+            ? 0.0
+            : clamp(dot(cross(e0, e1), e2) / denom, -1.0, 1.0);
+        value = min(value, cornerValue);
+    }
+    return value == 2.0 ? 0.0 : value;
+}
+
+float aspectRatio(uint cellBase) {
+    float minLength = 3.402823466e+38;
+    float maxLength = 0.0;
+    for (uint e = 0u; e < 12u; ++e) {
+        vec3 a = positions[cells[cellBase + edgeVertex(e, 0u)]].xyz;
+        vec3 b = positions[cells[cellBase + edgeVertex(e, 1u)]].xyz;
+        float len = length(b - a);
+        minLength = min(minLength, len);
+        maxLength = max(maxLength, len);
+    }
+    return minLength <= kDegenerateEdgeEpsilon ? 1.0e20 : maxLength / minLength;
+}
+
+float skewness(uint cellBase) {
+    float value = 0.0;
+    for (uint corner = 0u; corner < 8u; ++corner) {
+        vec3 e[3] = vec3[3](
+            edge(cellBase, corner, cornerNeighbor(corner, 0u)),
+            edge(cellBase, corner, cornerNeighbor(corner, 1u)),
+            edge(cellBase, corner, cornerNeighbor(corner, 2u))
+        );
+        for (uint a = 0u; a < 3u; ++a) {
+            for (uint b = a + 1u; b < 3u; ++b) {
+                float denom = length(e[a]) * length(e[b]);
+                if (denom <= kDegenerateEdgeEpsilon) {
+                    return 1.0;
+                }
+                value = max(value, abs(clamp(dot(e[a], e[b]) / denom, -1.0, 1.0)));
+            }
+        }
+    }
+    return clamp(value, 0.0, 1.0);
+}
+
+void main() {
+    uint cellId = gl_GlobalInvocationID.x;
+    if (cellId >= uCellCount) {
+        return;
+    }
+
+    uint cellBase = cellId * 8u;
+    float raw = 0.0;
+    float display = 0.0;
+    if (uMetric == 1u) {
+        raw = scaledJacobian(cellBase);
+        display = raw;
+    } else if (uMetric == 2u) {
+        raw = aspectRatio(cellBase);
+        display = clamp((5.0 - raw) / 4.0, 0.0, 1.0);
+    } else {
+        raw = skewness(cellBase);
+        display = clamp(1.0 - raw, 0.0, 1.0);
+    }
+    rawQualityValues[cellId] = raw;
+    qualityValues[cellId] = display;
+}
+)GLSL";
+
 uint32_t dispatchGroupCount(uint32_t itemCount) {
     return (itemCount + 255u) / 256u;
+}
+
+meshblock::quality::HexQualityResult summarizeQualityValues(std::vector<float> displayValues,
+                                                            std::vector<float> rawValues,
+                                                            GpuQualityMetric metric) {
+    meshblock::quality::HexQualityResult result;
+    result.values = std::move(displayValues);
+    result.rawValues = std::move(rawValues);
+    if (result.rawValues.empty()) {
+        return result;
+    }
+
+    result.minValue = std::numeric_limits<float>::max();
+    result.maxValue = std::numeric_limits<float>::lowest();
+    double sum = 0.0;
+    for (float raw : result.rawValues) {
+        result.minValue = std::min(result.minValue, raw);
+        result.maxValue = std::max(result.maxValue, raw);
+        sum += raw;
+        if (metric == GpuQualityMetric::ScaledJacobian) {
+            if (raw < 0.0f) {
+                ++result.invertedCount;
+            }
+            if (std::abs(raw) <= 1.0e-6f) {
+                ++result.degenerateCount;
+            }
+        } else if (!std::isfinite(raw) ||
+                   (metric == GpuQualityMetric::Skewness && raw >= 1.0f) ||
+                   (metric == GpuQualityMetric::AspectRatio && raw >= 1.0e19f)) {
+            ++result.degenerateCount;
+        }
+    }
+    result.meanValue = sum / static_cast<double>(result.rawValues.size());
+    return result;
 }
 
 GpuClipper createGpuClipper(const RenderSource& source) {
     GLint maxStorageBindings = 0;
     glGetIntegerv(GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS, &maxStorageBindings);
-    if (maxStorageBindings < 11) {
-        throw std::runtime_error("OpenGL driver exposes fewer than 11 shader storage buffer bindings");
+    if (maxStorageBindings < 12) {
+        throw std::runtime_error("OpenGL driver exposes fewer than 12 shader storage buffer bindings");
     }
 
     GpuClipper clipper;
@@ -1095,6 +1243,7 @@ GpuClipper createGpuClipper(const RenderSource& source) {
     clipper.visibilityProgram = createComputeProgram(kVisibilityComputeShader);
     clipper.countProgram = createComputeProgram(kFaceCountComputeShader);
     clipper.emitProgram = createComputeProgram(kFaceEmitComputeShader);
+    clipper.qualityProgram = createComputeProgram(kQualityComputeShader);
     clipper.positionsSsbo = createStorageBuffer(positions);
     clipper.cellsSsbo = createStorageBuffer(cells);
     clipper.facesSsbo = createStorageBuffer(faceVerts);
@@ -1114,12 +1263,15 @@ GpuClipper createGpuClipper(const RenderSource& source) {
     const float zeroQuality = 0.0f;
     glCreateBuffers(1, &clipper.qualitySsbo);
     glNamedBufferData(clipper.qualitySsbo, sizeof(zeroQuality), &zeroQuality, GL_DYNAMIC_DRAW);
+    glCreateBuffers(1, &clipper.rawQualitySsbo);
+    glNamedBufferData(clipper.rawQualitySsbo, sizeof(zeroQuality), &zeroQuality, GL_DYNAMIC_DRAW);
     clipper.qualityCellCount = 0;
 
     return clipper;
 }
 
 void destroyGpuClipper(GpuClipper& clipper) {
+    glDeleteBuffers(1, &clipper.rawQualitySsbo);
     glDeleteBuffers(1, &clipper.qualitySsbo);
     glDeleteBuffers(1, &clipper.countersSsbo);
     glDeleteBuffers(1, &clipper.visibleCellsSsbo);
@@ -1129,6 +1281,7 @@ void destroyGpuClipper(GpuClipper& clipper) {
     glDeleteBuffers(1, &clipper.cellsSsbo);
     glDeleteBuffers(1, &clipper.positionsSsbo);
     glDeleteProgram(clipper.emitProgram);
+    glDeleteProgram(clipper.qualityProgram);
     glDeleteProgram(clipper.countProgram);
     glDeleteProgram(clipper.visibilityProgram);
     clipper = {};
@@ -1143,6 +1296,38 @@ void bindGpuClipperSourceBuffers(const GpuClipper& clipper) {
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, clipper.faceIncidentsSsbo);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, clipper.faceCellsSsbo);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 10, clipper.qualitySsbo);
+}
+
+meshblock::quality::HexQualityResult computeGpuClipperQuality(GpuClipper& clipper,
+                                                              GpuQualityMetric metric) {
+    if (clipper.cellCount == 0) {
+        return {};
+    }
+
+    const GLsizeiptr qualityBytes = static_cast<GLsizeiptr>(clipper.cellCount * sizeof(float));
+    if (clipper.qualityCellCount != clipper.cellCount) {
+        glNamedBufferData(clipper.qualitySsbo, qualityBytes, nullptr, GL_DYNAMIC_DRAW);
+        glNamedBufferData(clipper.rawQualitySsbo, qualityBytes, nullptr, GL_DYNAMIC_DRAW);
+        clipper.qualityCellCount = clipper.cellCount;
+    }
+
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, clipper.positionsSsbo);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, clipper.cellsSsbo);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 10, clipper.qualitySsbo);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 11, clipper.rawQualitySsbo);
+
+    glUseProgram(clipper.qualityProgram);
+    glUniform1ui(glGetUniformLocation(clipper.qualityProgram, "uCellCount"), clipper.cellCount);
+    glUniform1ui(glGetUniformLocation(clipper.qualityProgram, "uMetric"), static_cast<uint32_t>(metric));
+    glDispatchCompute(dispatchGroupCount(clipper.cellCount), 1, 1);
+    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+
+    std::vector<float> displayValues(clipper.cellCount, 0.0f);
+    std::vector<float> rawValues(clipper.cellCount, 0.0f);
+    glGetNamedBufferSubData(clipper.qualitySsbo, 0, qualityBytes, displayValues.data());
+    glGetNamedBufferSubData(clipper.rawQualitySsbo, 0, qualityBytes, rawValues.data());
+    clipper.residentQualityMetric = static_cast<uint32_t>(metric);
+    return summarizeQualityValues(std::move(displayValues), std::move(rawValues), metric);
 }
 
 uint32_t countGpuClipFaces(GpuClipper& clipper, const ClipPlane& clip, const Bounds& bounds, uint32_t& visibleCells) {
@@ -1173,6 +1358,7 @@ uint32_t countGpuClipFaces(GpuClipper& clipper, const ClipPlane& clip, const Bou
 void updateGpuClipperQuality(GpuClipper& clipper, const std::vector<float>* cellScalars) {
     if (cellScalars == nullptr) {
         clipper.qualityCellCount = 0;
+        clipper.residentQualityMetric = 0;
         return;
     }
     if (cellScalars->size() < clipper.cellCount) {
@@ -1191,6 +1377,7 @@ void updateGpuClipperQuality(GpuClipper& clipper, const std::vector<float>* cell
                           GL_DYNAMIC_DRAW);
         clipper.qualityCellCount = clipper.cellCount;
     }
+    clipper.residentQualityMetric = 0;
 }
 
 void emitGpuClipMesh(GpuClipper& clipper, GpuMesh& gpu, uint32_t visibleFaces, bool useQuality) {
@@ -1247,6 +1434,22 @@ void updateGpuMeshWithClipCompute(GpuClipper& clipper,
         throw std::runtime_error("Visible render mesh exceeds 32-bit index limits");
     }
     const bool useQuality = cellScalars != nullptr && clipper.qualityCellCount == clipper.cellCount;
+    emitGpuClipMesh(clipper, gpu, visibleFaces, useQuality);
+    render.visibleCells = visibleCells;
+    render.boundaryFaces = visibleFaces;
+}
+
+void updateGpuMeshWithClipComputeResidentQuality(GpuClipper& clipper,
+                                                 GpuMesh& gpu,
+                                                 RenderMesh& render,
+                                                 const ClipPlane& clip) {
+    uint32_t visibleCells = 0;
+    const uint32_t visibleFaces = countGpuClipFaces(clipper, clip, render.bounds, visibleCells);
+    if (visibleFaces > std::numeric_limits<uint32_t>::max() / 8) {
+        throw std::runtime_error("Visible render mesh exceeds 32-bit index limits");
+    }
+    const bool useQuality =
+        clipper.qualityCellCount == clipper.cellCount && clipper.residentQualityMetric != 0;
     emitGpuClipMesh(clipper, gpu, visibleFaces, useQuality);
     render.visibleCells = visibleCells;
     render.boundaryFaces = visibleFaces;
