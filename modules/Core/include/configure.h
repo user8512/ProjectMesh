@@ -28,6 +28,21 @@ inline constexpr uint32_t CONFIG_DEFAULT_SINGLE_BLOCK_FAST_PATH_MAX_CELLS = 2000
 inline constexpr bool CONFIG_DEFAULT_ENABLE_BOUNDARY_REFINEMENT = false;
 inline constexpr bool CONFIG_DEFAULT_ENFORCE_CONNECTED_CLUSTERS = false;
 
+// Default partitioning policy for multi-block subdivision.
+// 0 = legacy AABB centroid split, 1 = topology-aware K-means seeded region growing,
+// 2 = basic geometric K-means for timing/quality comparisons.
+inline constexpr uint32_t CONFIG_DEFAULT_PARTITION_METHOD = 1;
+
+// Topology-aware K-means partitioning defaults. The K-means stage is used only
+// to choose geometric seeds; graph growth produces the final connected labels.
+inline constexpr uint32_t CONFIG_DEFAULT_KMEANS_ITERATIONS = 8;
+inline constexpr uint32_t CONFIG_DEFAULT_KMEANS_SAMPLE_CELLS = 200000;
+inline constexpr double CONFIG_DEFAULT_PARTITION_WEIGHT_SEED = 1.0;
+inline constexpr double CONFIG_DEFAULT_PARTITION_WEIGHT_BOUNDARY = 6.0;
+inline constexpr double CONFIG_DEFAULT_PARTITION_WEIGHT_TIP = 4.0;
+inline constexpr double CONFIG_DEFAULT_PARTITION_WEIGHT_CENTROID = 1.3;
+inline constexpr double CONFIG_DEFAULT_PARTITION_WEIGHT_SIZE = 6.0;
+
 // Default number of boundary refinement iterations.
 inline constexpr uint32_t CONFIG_DEFAULT_BOUNDARY_REFINEMENT_ITERATIONS = 2;
 

@@ -21,7 +21,7 @@ ProjectMesh 是一个面向六面体体网格的 C++/CUDA 原型项目。当前�
 - 支持 CUDA 路径，加速体心计算、局部 TCSR/TCSC 构建、单个 `MeshBlock` 上的细分点计算和子 hex 生成。
 - 支持 OpenGL/ImGui Mesh 工作台：导入 `.mesh`、导出当前网格、对当前网格执行一次细分，并在 GUI 中刷新显示。
 - 支持轻量工作台文档状态层：维护当前网格、文件路径、细分级别和一次操作前快照，用于 Import、Subdiv 以及后续编辑操作的单步回退。
-- 支持 Viewer 中的 hex 质量分析第一项：Scaled Jacobian。CPU 构建自动走 CPU 计算，CUDA 构建使用 CUDA kernel 计算 per-cell quality；结果可用于普通表面着色和 `View clip` 剖切着色。
+- 支持 Viewer 中的 hex 质量分析：Scaled Jacobian、Aspect Ratio 和 Skewness。普通表面/CPU 剖切路径使用 `MeshQuality` 的 per-cell 结果；GPU `View clip` 路径优先用 OpenGL compute shader 直接写 per-cell quality SSBO，并在剖切 emit shader 中直接着色。
 - 支持自动执行策略：
   - `clusterCount > 0`：显式使用指定块数。
   - `clusterCount == 0` 且 `cells <= singleBlockFastPathMaxCells`：单块快速路径，默认阈值 `2,000,000`。
@@ -32,14 +32,17 @@ ProjectMesh 是一个面向六面体体网格的 C++/CUDA 原型项目。当前�
 
 所有调用 `buildClusteredRawMeshBlocks()` 的路径，包括细分、`Mesh::saveBlocks()` 和测试程序写 blocks，都已经使用当前的改进式聚类实现；旧的逐块 `vector<vector>` 顶点邻接、`sort + unique` 去重和每块 `unordered_map` 顶点重映射路径不再保留。
 
+当前多块 raw block 默认使用论文中的两阶段 topology-aware K-means 分区；如需回退旧 AABB 中心递归切分用于对比，可设置 `PROJECTMESH_PARTITION_METHOD=aabb`。如需和基础几何 K-means 对比聚类本身耗时，可设置 `PROJECTMESH_PARTITION_METHOD=kmeans-basic`。
+
 当前多块 raw block 构建流程：
 
-1. 计算 hex 体心，并用 AABB 递归切分给 cell 打 cluster label。
-2. 只在显式开启 `enforceConnected` 或 boundary refinement 时构建 face adjacency；默认中小网格分块不会支付这部分成本。
-3. 用 CSR 形式构建 `vertex -> incident cells` 邻接，减少大量小 vector 分配。
-4. 每个 cluster 用 stamp 数组收集 core vertices 和 ribbon cells，避免 `sort + unique`。
-5. 用 dense local remap 数组把全局顶点 id 映射为局部顶点 id，避免逐块哈希表。
-6. per-cluster block 组装并行执行；通用计算路径会在 worker 中把局部 raw arrays 直接构建成带 TCSR/TCSC 的 `MeshBlock`，供 subdivision、未来 smoothing 等计算直接消费。线程数会受 block 数、硬件线程数和 scratch 内存预算限制。
+1. 计算 hex 体心。
+2. 在体心采样集上执行 K-means 初始化，并选取每个中心附近的 seed cell。
+3. 构建 face-adjacency 图，从 seed 出发按论文能量函数做贪心区域生长；能量项包含 seed 距离、边界一致性、tip penalty、动态质心距离和 size balance，默认权重为 `1.0 / 6.0 / 4.0 / 1.3 / 6.0`。
+4. 用 CSR 形式构建 `vertex -> incident cells` 邻接，减少大量小 vector 分配。
+5. 每个 cluster 用 stamp 数组收集 core vertices 和 ribbon cells，避免 `sort + unique`。
+6. 用 dense local remap 数组把全局顶点 id 映射为局部顶点 id，避免逐块哈希表。
+7. per-cluster block 组装并行执行；通用计算路径会在 worker 中把局部 raw arrays 直接构建成带 TCSR/TCSC 的 `MeshBlock`，供 subdivision、未来 smoothing 等计算直接消费。线程数会受 block 数、硬件线程数和 scratch 内存预算限制。
 
 多块细分中，ribbon cells 只作为邻域参与局部点计算。最终合并时只写回 core child cells 实际引用到的细分顶点；ribbon-only 细分顶点不会写回全局结果，避免分块边界附近由非 owner block 覆盖正确顶点位置。
 
@@ -76,7 +79,7 @@ modules/
     MeshQuality.h                 # hex 质量指标接口
     MeshQualityCuda.cuh           # CUDA 质量计算声明
   Quality/src/
-    MeshQuality.cpp               # CPU quality 和 GPU fallback 包装
+    MeshQuality.cpp               # CPU quality、显示归一化和 GPU fallback 包装
     MeshQualityCuda.cu            # CUDA Scaled Jacobian 计算
   Viewer/include/
     ViewerRender.h               # 查看器渲染网格和剖切 API
@@ -181,19 +184,20 @@ python test\run_viewer.py cow.mesh --extract-only
 - 外表面着色渲染。
 - 边界线框叠加显示。
 - 鼠标左键旋转网格，中键平移视图，右键缩放，滚轮缩放。
-- ImGui 面板显示顶点数、hex 数、可见 cell/face 数，并可切换表面/线框显示、调整线宽和颜色。
+- ImGui 面板在同一行显示顶点数和 hex 数，并显示当前可见 face 数；可切换表面/线框显示、调整线宽和颜色。
 - 视角剖面：`View clip` 根据当前视角方向启用裁剪，`Clip position` 沿视线方向推进平面，只保留完全在平面前方的 hex，并显示被裁开的内部暴露面。
-- 质量分析：勾选 `Quality` 后可在右侧下拉框选择质量指标。当前已实现 `Scaled Jacobian`；`Aspect Ratio` 和 `Skewness` 是后续指标占位。只勾选 `Quality` 而未选择指标时不会计算。当前网格未改变时会缓存计算结果；Import、Subdiv、Undo 后清空质量缓存。
+- 质量分析：勾选 `Quality` 后可在右侧下拉框选择质量指标。当前已实现 `Scaled Jacobian`、`Aspect Ratio` 和 `Skewness`。只勾选 `Quality` 而未选择指标时不会计算。当前网格未改变时会缓存各指标结果；Import、Subdiv、Undo 后清空质量缓存。
 
 视角剖切会保留被切开的内部暴露面。对于低于大网格剖切阈值的网格，热路径使用 OpenGL 计算着色器计算 cell 可见性、可见面数量以及渲染缓冲输出；`ViewerRender` 中仍保留 CPU 回退路径。
 
-Scaled Jacobian 说明：
+质量指标说明：
 
-- 每个 hex 独立计算 8 个角点的归一化 Jacobian，并取最小值作为该 cell 的质量值。
-- 取值通常在 `[-1, 1]`：`1` 接近规则正交单元，`0` 表示退化，负值表示局部翻转或反向。
-- CUDA 构建中，per-cell Scaled Jacobian 由 CUDA kernel 计算；CPU 构建中自动回退 CPU 实现。min/max/mean 等统计仍在 CPU 汇总。
-- Viewer 使用 Parula-like 色带显示质量：`1.0` 为蓝色，`0.0` 为黄色，中间经过青、绿、暗黄，负值用紫色标记。右侧色标在启用质量显示时出现。
-- 若先计算 Scaled Jacobian，再开启 `View clip`，低于大网格剖切阈值的网格会复用质量值并将其上传到 OpenGL SSBO，由 OpenGL compute shader 在剖切输出阶段直接给切开面着色。
+- `Scaled Jacobian`：每个 hex 独立计算 8 个角点的归一化 Jacobian，并取最小值作为该 cell 的质量值。取值通常在 `[-1, 1]`：`1` 接近规则正交单元，`0` 表示退化，负值表示局部翻转或反向。CUDA 构建中，非 OpenGL clipping 路径的 per-cell Scaled Jacobian 可由 CUDA kernel 计算；CPU 构建自动回退 CPU 实现。
+- `Aspect Ratio`：当前定义为 hex 的最长边长 / 最短边长，理想值为 `1`，越大越差；显示映射中 `1.0` 对应蓝色，`5+` 对应黄色。
+- `Skewness`：当前定义为每个角点三条 incident edge 两两夹角偏离 90 度的最大 `abs(cos(angle))`，理想值为 `0`，越接近 `1` 越差；显示映射中 `0.0` 对应蓝色，`1.0` 对应黄色。
+- Viewer 使用 Parula-like 色带显示归一化后的质量分数：蓝色表示较好，黄色表示较差，中间经过青、绿、暗黄；Scaled Jacobian 的负值用紫色标记。右侧色标在启用质量显示时出现，并按当前指标显示原始刻度。
+- 对低于大网格剖切阈值且走 GPU `View clip` 的网格，Viewer 优先在 OpenGL compute shader 中计算当前质量指标，直接写入 `GpuClipper` 的 per-cell quality SSBO；剖切 emit shader 直接读取该 SSBO 着色。切换指标会更新 resident quality SSBO，拖动剖切平面时会复用已驻留的当前指标结果，避免重复 CPU 上传。
+- 对普通非剖切表面显示、CPU clipping fallback 或大网格按需 CPU 剖切路径，Viewer 仍使用 CPU/CUDA 侧 `std::vector<float>` 质量数组重建/着色，避免为了非剖切显示强行构建完整 GPU clipper 而增加总耗时。
 - Scaled Jacobian 完成后，若当前未开启 `View clip` 且网格低于大网格剖切阈值，Viewer 会在后台预热完整剖切缓存：后台线程只构建 CPU 侧 `FullClipping RenderSource`，主线程在完成后创建 OpenGL `GpuClipper`。预热期间会暂时禁用会替换 mesh 或修改相关缓存的操作；状态栏会显示 `Clip cache ready`。
 
 `Clip position` 可用滑块交互调整。需要精确放置时，可以编辑 `Clip value`，然后点击 `Apply`；单独编辑数值输入框不会更新剖切平面，因此大网格不会在每输入一位数字时重新计算剖切。
@@ -203,7 +207,7 @@ Scaled Jacobian 说明：
 - GUI `Subdiv` 现在使用 `Mesh::catmullClarkSubdivideGpuWithBoundary()`。核心细分会同时返回新的 `Mesh` 和细分后的边界四边形面，因此细分后的普通显示不再需要扫描所有 hex face 来重新发现外表面。
 - `buildRenderSourceFromBoundaryFaces()` 直接根据这些边界面构建普通表面渲染缓存，并且只复制/重映射边界顶点。这让大网格 GUI 细分后的普通显示成本与可见边界规模相关，而不是与总体 cell 数相关。
 - GUI 细分计时会写入启动目录下的 `output/subdiv_log/gui_subdiv_<timestamp>.log`。日志包含细分计时，以及 `Viewer post-subdiv` 中表面源构建、渲染网格生成、OpenGL 上传和查看器缓存重建总耗时；写日志本身保留，但不再向终端打印日志路径。
-- 对于低于 `PROJECTMESH_VIEWER_LARGE_CLIP_CELLS`（默认 `20,000,000` cells）的网格，首次启用 `View clip` 时仍会构建完整精确剖切数据，之后由 OpenGL 计算剖切路径复用。若此前已完成 Scaled Jacobian，Viewer 会尝试后台预热该剖切缓存，以降低用户点击 `View clip` 时的等待。
+- 对于低于 `PROJECTMESH_VIEWER_LARGE_CLIP_CELLS`（默认 `20,000,000` cells）的网格，首次启用 `View clip` 时仍会构建完整精确剖切数据，之后由 OpenGL 计算剖切路径复用。若此前已完成 Scaled Jacobian，Viewer 会尝试后台预热该剖切缓存，以降低用户点击 `View clip` 时的等待；若在 `View clip` 已开启时切换质量指标，则优先直接在 OpenGL compute 中更新 resident quality SSBO。
 - 对于达到或超过该阈值的网格，查看器使用大网格按需剖切路径。该路径复用表面渲染源，避免构建一个全局 face-incidence 缓存和 GPU clipper SSBO，使得超大网格上的 `View clip` 变得可行。该路径保留精确的切开内部面，但每次更新剖切仍会在 CPU 上扫描网格，因此交互速度可能慢于 GPU 计算路径。
 - 边界细分显示冒烟测试：
 
@@ -553,6 +557,7 @@ std::vector<MeshBlock::Hex> hexes;
 - 大网格体心计算。
 - `MeshBlock` TCSR/TCSC 连接关系构建。
 - `MeshBlock` 上的 Catmull-Clark 点计算和 child hex 拓扑生成。
+- 非 OpenGL clipping 路径下的 Scaled Jacobian per-cell 质量值计算。
 
 未启用 CUDA 时，相关 GPU API 回退到 CPU 实现。
 
@@ -574,11 +579,12 @@ std::vector<MeshBlock::Hex> hexes;
 - `.mesh` reader 只解析 `Vertices`、`Hexahedra`、`End` 和基础头字段。
 - 输出仍为文本 `.mesh`，超大细分结果写盘会很慢；性能测试默认不写输出网格。
 - 多块路径中 global edge/face/cell id 生成已作为预处理单独计时；block 构建已经改为 CSR vertex-cell 邻接、stamp 去重、dense local remap 和 per-cluster 并行 `MeshBlock`/TCSR/TCSC 构建。后续仍可继续优化该预处理和局部/全局 remap 的内存访问。
+- Viewer 的 GPU clipping quality 快路径仍会为 UI 统计读回 per-cell raw/display quality 数组一次；剖切着色本身使用 resident OpenGL SSBO，不会在每次剖切更新时重复上传质量数组。
 
 ## 后续优化方向
 
 - 下一步暂定继续提升细分计算速度、减少总 wall time。重点关注 global ids 预处理、单块 direct baseline、AABB 分块数量选择、block TCSR/TCSC 构建、局部/全局 remap、GPU point compute、GPU download/merge，以及 CPU/GPU streaming overlap。
-- 后续再补齐 hex 质量分析指标：按当前 Scaled Jacobian 的模块和 Viewer 接入方式，实现 `Aspect Ratio` 和 `Skewness`，并复用质量下拉框、缓存、色带和剖切着色路径。
+- 后续可继续减少 Viewer quality 统计的 GPU->CPU 读回成本，例如把 min/max/mean/degenerate 归约也放到 OpenGL compute 或异步统计任务中。
 - 之后评估加入 Laplacian/Taubin 平滑或体积感知平滑，用于细分后边界/体网格平滑。
 - 研究特征保持细分，支持 sharp edge / crease / boundary feature 标记，避免细分和平滑抹掉关键几何特征。
 - 改进块感知细分调度，根据 CPU 内存、GPU 显存、block 大小和 pipeline depth 自动调度，降低峰值内存并提升吞吐。

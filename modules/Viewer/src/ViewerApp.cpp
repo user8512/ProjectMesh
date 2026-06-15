@@ -1203,9 +1203,9 @@ int main(int argc, char** argv) {
                 const bool operationBusy = subdivisionInProgress || clipWarmupInProgress;
                 ImGui::Text("File: %s", hasMesh ? document.path().c_str() : "(none)");
                 ImGui::Text("Subdivision level: %u", document.subdivisionLevel());
-                ImGui::Text("Vertices: %zu", document.mesh().positions().size());
-                ImGui::Text("Hex cells: %zu", document.mesh().cells().size());
-                ImGui::Text("Visible cells: %u", render.visibleCells);
+                ImGui::Text("Vertices: %zu    Hex cells: %zu",
+                            document.mesh().positions().size(),
+                            document.mesh().cells().size());
                 ImGui::Text("Visible faces: %u", render.boundaryFaces);
                 int editedClusterBlocks = guiClusterBlocks;
                 ImGui::SetNextItemWidth(120.0f);

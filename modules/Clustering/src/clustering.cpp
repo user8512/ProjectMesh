@@ -7,14 +7,15 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <deque>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <thread>
-#include <unordered_map>
 #include <utility>
 
 namespace meshblock {
@@ -75,25 +76,6 @@ constexpr uint32_t HEX_FACES[6][4] = {
 };
 
 // 鏃犲悜鍥涜竟褰㈤潰 key锛氭帓搴忓悗鐨?4 涓《鐐圭紪鍙风敤浜庤瘑鍒叡浜潰銆?
-struct FaceKey {
-    std::array<uint32_t, 4> v{};
-
-    bool operator==(const FaceKey& other) const {
-        return v == other.v;
-    }
-};
-
-struct FaceKeyHash {
-    std::size_t operator()(const FaceKey& key) const {
-        std::size_t h = 1469598103934665603ull;
-        for (uint32_t x : key.v) {
-            h ^= std::size_t(x);
-            h *= 1099511628211ull;
-        }
-        return h;
-    }
-};
-
 // detached component 琛ㄧず鏌愪釜 label 涓嬮櫎鏈€澶ц繛閫氬垎閲忓鐨勫皬杩為€氬垎閲忋€?
 struct LabelComponent {
     uint32_t label = 0;
@@ -110,6 +92,11 @@ struct BoundaryMove {
 struct WorkRange {
     uint32_t begin = 0;
     uint32_t end = 0;
+};
+
+struct FallbackSeed {
+    uint32_t cell = std::numeric_limits<uint32_t>::max();
+    uint32_t label = 0;
 };
 
 struct VertexCellAdjacency {
@@ -155,6 +142,27 @@ uint32_t envUnsignedOrDefault(const char* name, uint32_t fallback) {
     return static_cast<uint32_t>(std::min<unsigned long>(
         parsed,
         std::numeric_limits<uint32_t>::max()));
+}
+
+BlockPartitionMethod effectivePartitionMethod(const ClusteringParams& params) {
+    const char* value = std::getenv("PROJECTMESH_PARTITION_METHOD");
+    if (value == nullptr || value[0] == '\0') {
+        return params.partitionMethod;
+    }
+
+    const std::string method(value);
+    if (method == "aabb" || method == "AABB" || method == "0") {
+        return BlockPartitionMethod::Aabb;
+    }
+    if (method == "kmeans-basic" || method == "basic-kmeans" ||
+        method == "basic" || method == "2") {
+        return BlockPartitionMethod::BasicKMeans;
+    }
+    if (method == "kmeans" || method == "KMEANS" ||
+        method == "topology" || method == "topology-aware" || method == "1") {
+        return BlockPartitionMethod::TopologyAwareKMeans;
+    }
+    return params.partitionMethod;
 }
 
 uint32_t chooseRawBlockThreadCount(uint32_t clusterCount,
@@ -268,36 +276,127 @@ RawMeshBlock buildSingleRawMeshBlock(const std::vector<Vec3>& verts,
     return raw;
 }
 
-FaceKey makeFaceKey(const MeshBlock::Hex& cell, uint32_t localFace) {
-    FaceKey key;
-    for (uint32_t i = 0; i < 4; ++i) {
-        key.v[i] = cell[HEX_FACES[localFace][i]];
-    }
-    std::sort(key.v.begin(), key.v.end());
-    return key;
-}
-
 // 鏋勫缓鍏变韩闈㈤偦鎺ュ浘銆備袱涓?cell 鎷ユ湁鐩稿悓 FaceKey 鏃惰涓哄畠浠?face-adjacent銆?
 // 杩欎釜閭绘帴鍥剧敤浜庡崟杩為€氫慨澶嶅拰 ribbon 鏋勫缓涓殑杈呭姪鍏崇郴銆?
 std::vector<std::vector<uint32_t>> buildCellFaceAdjacency(
     const std::vector<MeshBlock::Hex>& cells) {
-    std::unordered_map<FaceKey, std::vector<uint32_t>, FaceKeyHash> faceCells;
-    faceCells.reserve(cells.size() * 6);
+    VertexCellAdjacency vertexCells;
+    uint32_t vertexCount = 0;
+    for (const MeshBlock::Hex& cell : cells) {
+        for (uint32_t v : cell) {
+            vertexCount = std::max(vertexCount, v + 1);
+        }
+    }
 
+    vertexCells.offsets.assign(static_cast<std::size_t>(vertexCount) + 1, 0);
+    for (const MeshBlock::Hex& cell : cells) {
+        for (uint32_t v : cell) {
+            ++vertexCells.offsets[static_cast<std::size_t>(v) + 1];
+        }
+    }
+    for (uint32_t v = 0; v < vertexCount; ++v) {
+        vertexCells.offsets[static_cast<std::size_t>(v) + 1] += vertexCells.offsets[v];
+    }
+    vertexCells.cells.resize(vertexCells.offsets.back());
+    std::vector<uint32_t> cursor = vertexCells.offsets;
     for (uint32_t c = 0; c < cells.size(); ++c) {
-        for (uint32_t f = 0; f < 6; ++f) {
-            faceCells[makeFaceKey(cells[c], f)].push_back(c);
+        for (uint32_t v : cells[c]) {
+            vertexCells.cells[cursor[v]++] = c;
+        }
+    }
+
+    auto containsFace = [&](uint32_t cell, const std::array<uint32_t, 4>& faceVerts) {
+        uint32_t matched = 0;
+        for (uint32_t fv : faceVerts) {
+            for (uint32_t cv : cells[cell]) {
+                if (cv == fv) {
+                    ++matched;
+                    break;
+                }
+            }
+        }
+        return matched == 4;
+    };
+
+    const uint32_t workerCount = std::min<uint32_t>(
+        std::max(1u, std::thread::hardware_concurrency()),
+        static_cast<uint32_t>((cells.size() + 32767) / 32768));
+    const std::vector<WorkRange> ranges = makeWorkRanges(static_cast<uint32_t>(cells.size()), workerCount);
+    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> workerPairs(ranges.size());
+
+    auto buildPairs = [&](std::size_t rangeIndex) {
+        const WorkRange& range = ranges[rangeIndex];
+        std::vector<std::pair<uint32_t, uint32_t>>& pairs = workerPairs[rangeIndex];
+        pairs.reserve(static_cast<std::size_t>(range.end - range.begin) * 3);
+
+        for (uint32_t c = range.begin; c < range.end; ++c) {
+            for (uint32_t f = 0; f < 6; ++f) {
+                std::array<uint32_t, 4> faceVerts{};
+                for (uint32_t i = 0; i < 4; ++i) {
+                    faceVerts[i] = cells[c][HEX_FACES[f][i]];
+                }
+
+                uint32_t pivot = faceVerts[0];
+                uint32_t pivotDegree = vertexCells.offsets[pivot + 1] - vertexCells.offsets[pivot];
+                for (uint32_t i = 1; i < 4; ++i) {
+                    const uint32_t v = faceVerts[i];
+                    const uint32_t degree = vertexCells.offsets[v + 1] - vertexCells.offsets[v];
+                    if (degree < pivotDegree) {
+                        pivot = v;
+                        pivotDegree = degree;
+                    }
+                }
+
+                for (uint32_t offset = vertexCells.offsets[pivot];
+                     offset < vertexCells.offsets[pivot + 1];
+                     ++offset) {
+                    const uint32_t candidate = vertexCells.cells[offset];
+                    if (candidate <= c) {
+                        continue;
+                    }
+                    if (containsFace(candidate, faceVerts)) {
+                        pairs.push_back({c, candidate});
+                        break;
+                    }
+                }
+            }
+        }
+    };
+
+    if (ranges.size() <= 1) {
+        if (!ranges.empty()) {
+            buildPairs(0);
+        }
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve(ranges.size() - 1);
+        for (std::size_t i = 1; i < ranges.size(); ++i) {
+            workers.emplace_back([&, i]() {
+                buildPairs(i);
+            });
+        }
+        buildPairs(0);
+        for (std::thread& worker : workers) {
+            worker.join();
+        }
+    }
+
+    std::vector<uint32_t> degrees(cells.size(), 0);
+    for (const auto& pairs : workerPairs) {
+        for (const auto& pair : pairs) {
+            ++degrees[pair.first];
+            ++degrees[pair.second];
         }
     }
 
     std::vector<std::vector<uint32_t>> adjacency(cells.size());
-    for (const auto& item : faceCells) {
-        const std::vector<uint32_t>& incident = item.second;
-        if (incident.size() == 2) {
-            const uint32_t a = incident[0];
-            const uint32_t b = incident[1];
-            adjacency[a].push_back(b);
-            adjacency[b].push_back(a);
+    for (uint32_t c = 0; c < adjacency.size(); ++c) {
+        adjacency[c].reserve(degrees[c]);
+    }
+    for (const auto& pairs : workerPairs) {
+        for (const auto& pair : pairs) {
+            adjacency[pair.first].push_back(pair.second);
+            adjacency[pair.second].push_back(pair.first);
         }
     }
 
@@ -678,6 +777,499 @@ std::vector<uint32_t> aabbTreePartitionCentroids(const std::vector<Vec3>& centro
     return labels;
 }
 
+double centroidBoundsDiagonalSquared(const std::vector<Vec3>& centroids) {
+    if (centroids.empty()) {
+        return 1.0;
+    }
+
+    Vec3 minCorner = centroids[0];
+    Vec3 maxCorner = centroids[0];
+    for (const Vec3& c : centroids) {
+        minCorner = minCorner.cwiseMin(c);
+        maxCorner = maxCorner.cwiseMax(c);
+    }
+
+    return std::max<double>((maxCorner - minCorner).squaredNorm(), 1.0e-12);
+}
+
+std::vector<uint32_t> makeKMeansSampleIds(std::size_t cellCount, const ClusteringParams& params) {
+    const uint32_t requested = envUnsignedOrDefault(
+        "PROJECTMESH_KMEANS_SAMPLE_CELLS",
+        params.kmeansSampleCells);
+    const uint32_t sampleCount = std::max<uint32_t>(
+        1,
+        std::min<uint32_t>(
+            static_cast<uint32_t>(std::min<std::size_t>(
+                cellCount,
+                static_cast<std::size_t>(std::numeric_limits<uint32_t>::max()))),
+            requested == 0 ? static_cast<uint32_t>(std::min<std::size_t>(
+                cellCount,
+                static_cast<std::size_t>(std::numeric_limits<uint32_t>::max()))) : requested));
+
+    std::vector<uint32_t> sampleIds;
+    sampleIds.reserve(sampleCount);
+    for (uint32_t i = 0; i < sampleCount; ++i) {
+        const uint64_t id = (static_cast<uint64_t>(i) * cellCount) / sampleCount;
+        sampleIds.push_back(static_cast<uint32_t>(id));
+    }
+    return sampleIds;
+}
+
+std::vector<Vec3> initializeKMeansCenters(const std::vector<Vec3>& centroids,
+                                          const std::vector<uint32_t>& sampleIds,
+                                          uint32_t clusterCount) {
+    std::vector<Vec3> centers;
+    centers.reserve(clusterCount);
+    if (centroids.empty() || sampleIds.empty() || clusterCount == 0) {
+        return centers;
+    }
+
+    Vec3 mean = Vec3::Zero();
+    for (uint32_t id : sampleIds) {
+        mean += centroids[id];
+    }
+    mean /= static_cast<float>(sampleIds.size());
+
+    uint32_t first = sampleIds[0];
+    double bestDistance = std::numeric_limits<double>::max();
+    for (uint32_t id : sampleIds) {
+        const double d = (centroids[id] - mean).squaredNorm();
+        if (d < bestDistance) {
+            bestDistance = d;
+            first = id;
+        }
+    }
+    centers.push_back(centroids[first]);
+
+    std::vector<double> nearest(sampleIds.size(), std::numeric_limits<double>::max());
+    while (centers.size() < clusterCount) {
+        uint32_t bestSample = sampleIds[0];
+        double farthest = -1.0;
+        const Vec3& latestCenter = centers.back();
+        for (std::size_t i = 0; i < sampleIds.size(); ++i) {
+            const double d = (centroids[sampleIds[i]] - latestCenter).squaredNorm();
+            nearest[i] = std::min(nearest[i], d);
+            if (nearest[i] > farthest) {
+                farthest = nearest[i];
+                bestSample = sampleIds[i];
+            }
+        }
+        centers.push_back(centroids[bestSample]);
+    }
+
+    return centers;
+}
+
+std::vector<uint32_t> chooseKMeansSeedCells(const std::vector<Vec3>& centroids,
+                                            const std::vector<Vec3>& centers,
+                                            const std::vector<uint32_t>& sampleIds) {
+    std::vector<uint32_t> seeds(centers.size(), 0);
+    std::vector<uint8_t> used(centroids.size(), 0);
+    for (uint32_t k = 0; k < centers.size(); ++k) {
+        uint32_t bestCell = sampleIds.empty() ? 0 : sampleIds[0];
+        double bestDistance = std::numeric_limits<double>::max();
+        for (uint32_t cell : sampleIds) {
+            if (used[cell]) {
+                continue;
+            }
+            const double d = (centroids[cell] - centers[k]).squaredNorm();
+            if (d < bestDistance) {
+                bestDistance = d;
+                bestCell = cell;
+            }
+        }
+
+        if (bestDistance == std::numeric_limits<double>::max()) {
+            for (uint32_t cell = 0; cell < centroids.size(); ++cell) {
+                if (!used[cell]) {
+                    bestCell = cell;
+                    break;
+                }
+            }
+        }
+        seeds[k] = bestCell;
+        used[bestCell] = 1;
+    }
+    return seeds;
+}
+
+std::vector<Vec3> runKMeansCenters(const std::vector<Vec3>& centroids,
+                                   uint32_t clusterCount,
+                                   const ClusteringParams& params,
+                                   std::vector<uint32_t>* sampleIdsOut = nullptr) {
+    const uint32_t k = std::max<uint32_t>(
+        1,
+        std::min<uint32_t>(clusterCount, static_cast<uint32_t>(centroids.size())));
+    const std::vector<uint32_t> sampleIds = makeKMeansSampleIds(centroids.size(), params);
+    if (sampleIdsOut != nullptr) {
+        *sampleIdsOut = sampleIds;
+    }
+    std::vector<Vec3> centers = initializeKMeansCenters(centroids, sampleIds, k);
+    if (centers.empty()) {
+        return centers;
+    }
+
+    const uint32_t iterations = envUnsignedOrDefault(
+        "PROJECTMESH_KMEANS_ITERATIONS",
+        params.kmeansIterations);
+    std::vector<uint32_t> counts(k, 0);
+    std::vector<Vec3> sums(k, Vec3::Zero());
+    for (uint32_t iter = 0; iter < iterations; ++iter) {
+        std::fill(counts.begin(), counts.end(), 0);
+        std::fill(sums.begin(), sums.end(), Vec3::Zero());
+
+        for (uint32_t cell : sampleIds) {
+            uint32_t best = 0;
+            double bestDistance = std::numeric_limits<double>::max();
+            for (uint32_t center = 0; center < centers.size(); ++center) {
+                const double d = (centroids[cell] - centers[center]).squaredNorm();
+                if (d < bestDistance) {
+                    bestDistance = d;
+                    best = center;
+                }
+            }
+            ++counts[best];
+            sums[best] += centroids[cell];
+        }
+
+        for (uint32_t center = 0; center < centers.size(); ++center) {
+            if (counts[center] > 0) {
+                centers[center] = sums[center] / static_cast<float>(counts[center]);
+            }
+        }
+    }
+
+    return centers;
+}
+
+std::vector<uint32_t> kmeansSeedCells(const std::vector<Vec3>& centroids,
+                                      uint32_t clusterCount,
+                                      const ClusteringParams& params) {
+    std::vector<uint32_t> sampleIds;
+    const std::vector<Vec3> centers = runKMeansCenters(
+        centroids,
+        clusterCount,
+        params,
+        &sampleIds);
+    if (centers.empty()) {
+        return {};
+    }
+    return chooseKMeansSeedCells(centroids, centers, sampleIds);
+}
+
+std::vector<uint32_t> basicKMeansPartitionCentroids(const std::vector<Vec3>& centroids,
+                                                    uint32_t clusterCount,
+                                                    const ClusteringParams& params) {
+    if (centroids.empty()) {
+        return {};
+    }
+
+    const uint32_t k = std::max<uint32_t>(
+        1,
+        std::min<uint32_t>(clusterCount, static_cast<uint32_t>(centroids.size())));
+    if (k == 1) {
+        return std::vector<uint32_t>(centroids.size(), 0);
+    }
+
+    const std::vector<Vec3> centers = runKMeansCenters(centroids, k, params);
+    if (centers.empty()) {
+        return aabbTreePartitionCentroids(centroids, k);
+    }
+
+    std::vector<uint32_t> labels(centroids.size(), 0);
+    std::vector<uint32_t> counts(k, 0);
+    for (uint32_t cell = 0; cell < centroids.size(); ++cell) {
+        uint32_t best = 0;
+        double bestDistance = std::numeric_limits<double>::max();
+        for (uint32_t center = 0; center < centers.size(); ++center) {
+            const double d = (centroids[cell] - centers[center]).squaredNorm();
+            if (d < bestDistance) {
+                bestDistance = d;
+                best = center;
+            }
+        }
+        labels[cell] = best;
+        ++counts[best];
+    }
+
+    for (uint32_t label = 0; label < k; ++label) {
+        if (counts[label] != 0) {
+            continue;
+        }
+
+        uint32_t largest = 0;
+        for (uint32_t candidate = 1; candidate < k; ++candidate) {
+            if (counts[candidate] > counts[largest]) {
+                largest = candidate;
+            }
+        }
+        uint32_t farthestCell = 0;
+        double farthestDistance = -1.0;
+        for (uint32_t cell = 0; cell < centroids.size(); ++cell) {
+            if (labels[cell] != largest || counts[largest] <= 1) {
+                continue;
+            }
+            const double d = (centroids[cell] - centers[largest]).squaredNorm();
+            if (d > farthestDistance) {
+                farthestDistance = d;
+                farthestCell = cell;
+            }
+        }
+        labels[farthestCell] = label;
+        --counts[largest];
+        ++counts[label];
+    }
+
+    return labels;
+}
+
+FallbackSeed chooseFallbackFrontierSeed(const std::vector<uint32_t>& labels,
+                                        const std::vector<uint32_t>& counts,
+                                        const std::vector<Vec3>& centroids,
+                                        const std::vector<Vec3>& blockCentroids) {
+    FallbackSeed best;
+    double bestScore = std::numeric_limits<double>::max();
+
+    for (uint32_t cell = 0; cell < labels.size(); ++cell) {
+        if (labels[cell] != std::numeric_limits<uint32_t>::max()) {
+            continue;
+        }
+        for (uint32_t label = 0; label < counts.size(); ++label) {
+            const double score =
+                static_cast<double>(counts[label]) +
+                (centroids[cell] - blockCentroids[label]).squaredNorm();
+            if (score < bestScore) {
+                bestScore = score;
+                best.cell = cell;
+                best.label = label;
+            }
+        }
+    }
+
+    return best;
+}
+
+std::vector<uint32_t> topologyAwareKMeansPartitionCentroids(
+    const std::vector<Vec3>& centroids,
+    const std::vector<std::vector<uint32_t>>& adjacency,
+    uint32_t clusterCount,
+    const ClusteringParams& params) {
+    if (centroids.empty()) {
+        return {};
+    }
+
+    const uint32_t k = std::max<uint32_t>(
+        1,
+        std::min<uint32_t>(clusterCount, static_cast<uint32_t>(centroids.size())));
+    if (k == 1) {
+        return std::vector<uint32_t>(centroids.size(), 0);
+    }
+
+    const uint32_t invalid = std::numeric_limits<uint32_t>::max();
+    std::vector<uint32_t> labels(centroids.size(), invalid);
+    std::vector<uint32_t> counts(k, 0);
+    std::vector<Vec3> sums(k, Vec3::Zero());
+    std::vector<Vec3> blockCentroids(k, Vec3::Zero());
+    std::vector<uint32_t> seeds = kmeansSeedCells(centroids, k, params);
+    if (seeds.size() != k) {
+        return aabbTreePartitionCentroids(centroids, k);
+    }
+
+    for (uint32_t label = 0; label < k; ++label) {
+        const uint32_t cell = seeds[label];
+        labels[cell] = label;
+        counts[label] = 1;
+        sums[label] = centroids[cell];
+        blockCentroids[label] = centroids[cell];
+    }
+
+    std::vector<uint8_t> inFrontier(centroids.size(), 0);
+    std::vector<uint32_t> frontier;
+    frontier.reserve(std::min<std::size_t>(centroids.size(), static_cast<std::size_t>(k) * 16));
+    auto addUnlabeledNeighbors = [&](uint32_t cell) {
+        for (uint32_t nb : adjacency[cell]) {
+            if (labels[nb] == invalid && !inFrontier[nb]) {
+                inFrontier[nb] = 1;
+                frontier.push_back(nb);
+            }
+        }
+    };
+    for (uint32_t seed : seeds) {
+        addUnlabeledNeighbors(seed);
+    }
+
+    const double targetSize = static_cast<double>(centroids.size()) / static_cast<double>(k);
+    const double invDiag2 = 1.0 / centroidBoundsDiagonalSquared(centroids);
+    const double epsilon = 1.0e-6;
+    uint32_t assigned = k;
+    std::vector<uint32_t> nextFrontier;
+    std::vector<uint32_t> candidateLabels;
+    std::vector<uint32_t> candidateContacts;
+    candidateLabels.reserve(6);
+    candidateContacts.reserve(6);
+
+    while (assigned < centroids.size()) {
+        if (frontier.empty()) {
+            const FallbackSeed fallback = chooseFallbackFrontierSeed(labels, counts, centroids, blockCentroids);
+            if (fallback.cell == invalid) {
+                break;
+            }
+            const uint32_t cell = fallback.cell;
+            const uint32_t label = fallback.label;
+            labels[cell] = label;
+            ++counts[label];
+            sums[label] += centroids[cell];
+            blockCentroids[label] = sums[label] / static_cast<float>(counts[label]);
+            ++assigned;
+            addUnlabeledNeighbors(cell);
+            continue;
+        }
+
+        nextFrontier.clear();
+        std::vector<std::pair<uint32_t, uint32_t>> assignments;
+        assignments.reserve(frontier.size());
+
+        for (uint32_t cell : frontier) {
+            inFrontier[cell] = 0;
+            if (labels[cell] != invalid) {
+                continue;
+            }
+
+            candidateLabels.clear();
+            candidateContacts.clear();
+            for (uint32_t nb : adjacency[cell]) {
+                const uint32_t nbLabel = labels[nb];
+                if (nbLabel < k) {
+                    bool found = false;
+                    for (uint32_t i = 0; i < candidateLabels.size(); ++i) {
+                        if (candidateLabels[i] == nbLabel) {
+                            ++candidateContacts[i];
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        candidateLabels.push_back(nbLabel);
+                        candidateContacts.push_back(1);
+                    }
+                }
+            }
+
+            if (candidateLabels.empty()) {
+                nextFrontier.push_back(cell);
+                inFrontier[cell] = 1;
+                continue;
+            }
+
+            uint32_t bestLabel = 0;
+            double bestEnergy = std::numeric_limits<double>::max();
+            const double degree = static_cast<double>(adjacency[cell].size());
+            for (uint32_t candidate = 0; candidate < candidateLabels.size(); ++candidate) {
+                const uint32_t label = candidateLabels[candidate];
+                const uint32_t contact = candidateContacts[candidate];
+
+                const double seedDistance = (centroids[cell] - centroids[seeds[label]]).squaredNorm() * invDiag2;
+                const double boundary = degree - 2.0 * static_cast<double>(contact);
+                const double tip = 1.0 / (static_cast<double>(contact * contact) + epsilon);
+                const double centroidDistance =
+                    (centroids[cell] - blockCentroids[label]).squaredNorm() * invDiag2;
+                const double overload =
+                    std::max(0.0, static_cast<double>(counts[label]) / targetSize - 1.0);
+                const double sizePenalty = overload * overload;
+                const double energy =
+                    params.partitionSeedWeight * seedDistance +
+                    params.partitionBoundaryWeight * boundary +
+                    params.partitionTipWeight * tip +
+                    params.partitionCentroidWeight * centroidDistance +
+                    params.partitionSizeWeight * sizePenalty;
+
+                if (energy < bestEnergy ||
+                    (energy == bestEnergy && counts[label] < counts[bestLabel])) {
+                    bestEnergy = energy;
+                    bestLabel = label;
+                }
+            }
+            assignments.push_back({cell, bestLabel});
+        }
+
+        if (assignments.empty()) {
+            frontier.swap(nextFrontier);
+            continue;
+        }
+
+        for (const auto& assignment : assignments) {
+            const uint32_t cell = assignment.first;
+            const uint32_t label = assignment.second;
+            if (labels[cell] != invalid) {
+                continue;
+            }
+            labels[cell] = label;
+            ++counts[label];
+            sums[label] += centroids[cell];
+            ++assigned;
+        }
+        for (uint32_t label = 0; label < k; ++label) {
+            if (counts[label] > 0) {
+                blockCentroids[label] = sums[label] / static_cast<float>(counts[label]);
+            }
+        }
+        for (const auto& assignment : assignments) {
+            addUnlabeledNeighbors(assignment.first);
+        }
+        for (uint32_t cell : nextFrontier) {
+            if (labels[cell] == invalid && !inFrontier[cell]) {
+                inFrontier[cell] = 1;
+                frontier.push_back(cell);
+            }
+        }
+    }
+
+    for (uint32_t cell = 0; cell < labels.size(); ++cell) {
+        if (labels[cell] == invalid) {
+            uint32_t bestLabel = 0;
+            for (uint32_t label = 1; label < k; ++label) {
+                if (counts[label] < counts[bestLabel]) {
+                    bestLabel = label;
+                }
+            }
+            labels[cell] = bestLabel;
+            ++counts[bestLabel];
+        }
+    }
+
+    return labels;
+}
+
+std::vector<uint32_t> partitionCentroids(const std::vector<Vec3>& centroids,
+                                         const std::vector<MeshBlock::Hex>& cells,
+                                         uint32_t clusterCount,
+    const ClusteringParams& params,
+    std::vector<std::vector<uint32_t>>& adjacency) {
+    const BlockPartitionMethod method = effectivePartitionMethod(params);
+    if (method == BlockPartitionMethod::Aabb) {
+        return aabbTreePartitionCentroids(centroids, clusterCount);
+    }
+    if (method == BlockPartitionMethod::BasicKMeans) {
+        return basicKMeansPartitionCentroids(centroids, clusterCount, params);
+    }
+
+    const auto adjacencyBegin = std::chrono::steady_clock::now();
+    if (adjacency.empty()) {
+        adjacency = buildCellFaceAdjacency(cells);
+    }
+    const auto adjacencyEnd = std::chrono::steady_clock::now();
+    const auto growBegin = std::chrono::steady_clock::now();
+    std::vector<uint32_t> labels =
+        topologyAwareKMeansPartitionCentroids(centroids, adjacency, clusterCount, params);
+    const auto growEnd = std::chrono::steady_clock::now();
+
+    if (clusteringTraceEnabled()) {
+        std::cerr << "  topology adjacency: " << elapsedMs(adjacencyBegin, adjacencyEnd) << " ms\n";
+        std::cerr << "  topology grow:      " << elapsedMs(growBegin, growEnd) << " ms\n";
+    }
+    return labels;
+}
+
 RawMeshBlock buildRawBlockForCluster(
     uint32_t cluster,
     const std::vector<std::vector<uint32_t>>& coreCells,
@@ -843,12 +1435,17 @@ std::vector<RawMeshBlock> buildClusteredRawMeshBlocks(
     const auto centroidsEnd = std::chrono::steady_clock::now();
 
     const auto partitionBegin = std::chrono::steady_clock::now();
-    std::vector<uint32_t> labels = aabbTreePartitionCentroids(centroids, activeClusterCount);
+    std::vector<std::vector<uint32_t>> adjacency;
+    std::vector<uint32_t> labels = partitionCentroids(
+        centroids,
+        cells,
+        activeClusterCount,
+        params,
+        adjacency);
     const auto partitionEnd = std::chrono::steady_clock::now();
 
     const auto adjacencyBegin = std::chrono::steady_clock::now();
-    std::vector<std::vector<uint32_t>> adjacency;
-    if (params.enforceConnected || params.enableBoundaryRefinement) {
+    if (adjacency.empty() && (params.enforceConnected || params.enableBoundaryRefinement)) {
         adjacency = buildCellFaceAdjacency(cells);
     }
     const auto adjacencyEnd = std::chrono::steady_clock::now();
@@ -1004,13 +1601,18 @@ ClusteredMeshBlockBuildResult buildClusteredMeshBlocksWithTiming(
     result.timing.computeCellCentroidsMs = elapsedMs(centroidsBegin, centroidsEnd);
 
     const auto partitionBegin = std::chrono::steady_clock::now();
-    std::vector<uint32_t> labels = aabbTreePartitionCentroids(centroids, activeClusterCount);
+    std::vector<std::vector<uint32_t>> adjacency;
+    std::vector<uint32_t> labels = partitionCentroids(
+        centroids,
+        cells,
+        activeClusterCount,
+        params,
+        adjacency);
     const auto partitionEnd = std::chrono::steady_clock::now();
     result.timing.aabbClusteringMs = elapsedMs(partitionBegin, partitionEnd);
 
     const auto adjacencyBegin = std::chrono::steady_clock::now();
-    std::vector<std::vector<uint32_t>> adjacency;
-    if (params.enforceConnected || params.enableBoundaryRefinement) {
+    if (adjacency.empty() && (params.enforceConnected || params.enableBoundaryRefinement)) {
         adjacency = buildCellFaceAdjacency(cells);
     }
     const auto adjacencyEnd = std::chrono::steady_clock::now();
@@ -1163,13 +1765,18 @@ ClusteredMeshBlockBuildTiming buildClusteredMeshBlocksStreaming(
     timing.computeCellCentroidsMs = elapsedMs(centroidsBegin, centroidsEnd);
 
     const auto partitionBegin = std::chrono::steady_clock::now();
-    std::vector<uint32_t> labels = aabbTreePartitionCentroids(centroids, activeClusterCount);
+    std::vector<std::vector<uint32_t>> adjacency;
+    std::vector<uint32_t> labels = partitionCentroids(
+        centroids,
+        cells,
+        activeClusterCount,
+        params,
+        adjacency);
     const auto partitionEnd = std::chrono::steady_clock::now();
     timing.aabbClusteringMs = elapsedMs(partitionBegin, partitionEnd);
 
     const auto adjacencyBegin = std::chrono::steady_clock::now();
-    std::vector<std::vector<uint32_t>> adjacency;
-    if (params.enforceConnected || params.enableBoundaryRefinement) {
+    if (adjacency.empty() && (params.enforceConnected || params.enableBoundaryRefinement)) {
         adjacency = buildCellFaceAdjacency(cells);
     }
     const auto adjacencyEnd = std::chrono::steady_clock::now();
