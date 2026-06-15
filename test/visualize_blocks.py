@@ -5,6 +5,39 @@ import numpy as np
 import pyvista as pv
 
 
+DISTINCT_BLOCK_COLORS_32 = [
+    "#4e79a7", "#f28e2b", "#59a14f", "#e15759",
+    "#b07aa1", "#edc948", "#76b7b2", "#ff9da7",
+    "#9c755f", "#bab0ac", "#1f77b4", "#ff7f0e",
+    "#2ca02c", "#d62728", "#9467bd", "#8c564b",
+    "#e377c2", "#7f7f7f", "#bcbd22", "#17becf",
+    "#393b79", "#637939", "#8c6d31", "#843c39",
+    "#7b4173", "#3182bd", "#31a354", "#756bb1",
+    "#636363", "#e6550d", "#969696", "#6baed6",
+]
+
+
+def generated_distinct_colors(count):
+    import colorsys
+
+    colors = []
+    golden_ratio = 0.618033988749895
+    hue = 0.11
+    for i in range(count):
+        hue = (hue + golden_ratio) % 1.0
+        saturation = 0.62 + 0.18 * (i % 2)
+        value = 0.86 - 0.12 * ((i // 2) % 2)
+        r, g, b = colorsys.hsv_to_rgb(hue, saturation, value)
+        colors.append("#%02x%02x%02x" % (int(r * 255), int(g * 255), int(b * 255)))
+    return colors
+
+
+def block_color_palette(color_count):
+    if color_count <= len(DISTINCT_BLOCK_COLORS_32):
+        return DISTINCT_BLOCK_COLORS_32[:color_count]
+    return generated_distinct_colors(color_count)
+
+
 def read_mesh(path):
     vertices = []
     hexes = []
@@ -152,7 +185,7 @@ def add_global_partition(plotter, grid, title, show_edges):
         scalars="block_id",
         preference="cell",
         show_edges=show_edges,
-        cmap="tab20",
+        cmap=block_color_palette(color_count),
         clim=[0, max_block_id],
         categories=True,
         n_colors=color_count,
@@ -182,13 +215,16 @@ def render_one_block(mesh_path, save_path=None, show_edges=True):
         plotter.show(title=f"{mesh_path.stem}: core/ribbon MeshBlock")
 
 
-def render_global_partition(mesh_files, save_path=None, show_edges=False):
+def render_global_partition(mesh_files, save_path=None, show_edges=False, title_prefix=None):
     grid = build_global_core_grid(mesh_files)
     plotter = pv.Plotter(off_screen=save_path is not None)
+    title = f"global partition\nblocks: {len(mesh_files)}"
+    if title_prefix:
+        title = f"{title_prefix}\n{title}"
     add_global_partition(
         plotter,
         grid,
-        f"global partition\nblocks: {len(mesh_files)}",
+        title,
         show_edges=show_edges,
     )
     plotter.camera_position = "iso"
@@ -196,7 +232,7 @@ def render_global_partition(mesh_files, save_path=None, show_edges=False):
     if save_path:
         plotter.show(screenshot=str(save_path))
     else:
-        plotter.show(title="global mesh partition")
+        plotter.show(title=title_prefix or "global mesh partition")
 
 
 def block_mesh_files(blocks_dir, prefix, block_id):

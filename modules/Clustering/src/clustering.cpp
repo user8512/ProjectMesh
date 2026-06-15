@@ -935,7 +935,9 @@ std::vector<Vec3> runKMeansCenters(const std::vector<Vec3>& centroids,
     std::vector<uint32_t> counts(k, 0);
     std::vector<Vec3> sums(k, Vec3::Zero());
     std::vector<Vec3> previousCenters(k, Vec3::Zero());
+    uint32_t executedIterations = 0;
     for (uint32_t iter = 0; iter < iterations; ++iter) {
+        ++executedIterations;
         previousCenters = centers;
         std::fill(counts.begin(), counts.end(), 0);
         std::fill(sums.begin(), sums.end(), Vec3::Zero());
@@ -971,6 +973,10 @@ std::vector<Vec3> runKMeansCenters(const std::vector<Vec3>& centroids,
                 break;
             }
         }
+    }
+
+    if (clusteringTraceEnabled()) {
+        std::cerr << "  kmeans iterations: " << executedIterations << '\n';
     }
 
     return centers;

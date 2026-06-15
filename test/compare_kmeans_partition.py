@@ -78,6 +78,12 @@ def parse_ms(output, label):
     return float(match.group(1)) if match else None
 
 
+def parse_int(output, label):
+    pattern = re.compile(rf"^\s*{re.escape(label)}:\s+([0-9]+)\s*$", re.MULTILINE)
+    match = pattern.search(output)
+    return int(match.group(1)) if match else None
+
+
 def read_mesh_cells(path):
     with open(path, "r", encoding="utf-8") as f:
         tokens = f.read().split()
@@ -246,6 +252,7 @@ def run_partition(root, exe, mesh_path, output_root, clusters, args, method):
         "mesh_blocks_ms": parse_ms(output, "mesh blocks"),
         "block_labels_ms": parse_ms(output, "write block labels"),
         "write_blocks_ms": parse_ms(output, "write blocks"),
+        "kmeans_iterations": parse_int(output, "kmeans iterations"),
     }
 
 
@@ -358,7 +365,9 @@ def main():
     print(f"mesh: {mesh_path}")
     print(f"cells: {len(cells)}")
     print(f"blocks: {rows[0]['blocks'] if rows else args.clusters}")
-    print(f"kmeans_iterations: {args.kmeans_iterations}")
+    actual_iters = rows[0]["kmeans_iterations"] if rows else None
+    if actual_iters is not None:
+        print(f"actual_kmeans_iters: {actual_iters}")
     print(f"kmeans_convergence_epsilon: {args.kmeans_convergence_epsilon}")
     print_table(rows)
 

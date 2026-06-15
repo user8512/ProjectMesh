@@ -95,9 +95,52 @@ def print_timing_summary(output, script_wall_ms):
     print(f"  script partition command wall: {script_wall_ms:.3f} ms")
 
 
+def run_partition(exe, root, mesh_path, output_root, args, method, display_name):
+    method_root = output_root / method
+    blocks_dir = method_root / "blocks"
+    source_path = method_root / "source.mesh"
+
+    method_root.mkdir(parents=True, exist_ok=True)
+    if not args.keep_output and blocks_dir.exists():
+        for path in blocks_dir.glob("*"):
+            if path.is_file():
+                path.unlink()
+        blocks_dir.rmdir()
+
+    env = os.environ.copy()
+    env["PROJECTMESH_PARTITION_METHOD"] = method
+    env["PROJECTMESH_TRACE_CLUSTERING"] = "1"
+    env["PROJECTMESH_KMEANS_ITERATIONS"] = str(args.kmeans_iterations)
+    env["PROJECTMESH_KMEANS_CONVERGENCE_EPSILON"] = str(args.kmeans_convergence_epsilon)
+
+    cmd = [
+        str(exe),
+        str(mesh_path),
+        str(source_path),
+        str(blocks_dir),
+        str(args.clusters),
+        "--target-cells-per-block",
+        str(args.target_cells_per_block),
+        "--single-block-max-cells",
+        str(args.single_block_max_cells),
+        "--write-blocks",
+    ]
+
+    print(f"\n=== {display_name} ===")
+    begin = time.perf_counter()
+    output = run_command(cmd, cwd=root, env=env, capture=True)
+    script_wall_ms = (time.perf_counter() - begin) * 1000.0
+    print_timing_summary(output, script_wall_ms)
+
+    mesh_files = block_mesh_files(blocks_dir, "block", None)
+    if not mesh_files:
+        raise SystemExit(f"No block mesh files were written under {blocks_dir}")
+    return blocks_dir, mesh_files
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description="Run topology-aware K-means block partitioning only, then visualize the blocks."
+        description="Run and visualize basic KMeans and topology-aware KMeans block partitioning."
     )
     parser.add_argument(
         "mesh",
@@ -139,7 +182,7 @@ def main():
     parser.add_argument(
         "--output-root",
         default=None,
-        help="Output directory. Defaults to output/<mesh_stem>_topology_partition.",
+        help="Output directory. Defaults to output/<mesh_stem>_kmeans_partition_view.",
     )
     parser.add_argument("--keep-output", action="store_true", help="Do not remove previous block output first.")
     parser.add_argument("--show-blocks", action="store_true", help="Show each block core/ribbon view before global view.")
@@ -150,22 +193,15 @@ def main():
 
     root = Path(__file__).resolve().parents[1]
     mesh_path = resolve_mesh_path(root, args.mesh)
-    output_root = Path(args.output_root) if args.output_root else root / "output" / f"{mesh_path.stem}_topology_partition"
+    output_root = Path(args.output_root) if args.output_root else root / "output" / f"{mesh_path.stem}_kmeans_partition_view"
     if not output_root.is_absolute():
         output_root = root / output_root
-    blocks_dir = output_root / "blocks"
-    source_path = output_root / "source.mesh"
 
     build_dir = Path(args.build_dir)
     if not build_dir.is_absolute():
         build_dir = root / build_dir
 
     output_root.mkdir(parents=True, exist_ok=True)
-    if not args.keep_output and blocks_dir.exists():
-        for path in blocks_dir.glob("*"):
-            if path.is_file():
-                path.unlink()
-        blocks_dir.rmdir()
 
     if not args.skip_build:
         run_command(configure_command(build_dir), cwd=root)
@@ -178,51 +214,47 @@ def main():
     if not exe.exists():
         raise SystemExit(f"meshblock_test executable not found: {exe}")
 
-    env = os.environ.copy()
-    env["PROJECTMESH_PARTITION_METHOD"] = "topology-aware"
-    env["PROJECTMESH_TRACE_CLUSTERING"] = "1"
-    env["PROJECTMESH_KMEANS_ITERATIONS"] = str(args.kmeans_iterations)
-    env["PROJECTMESH_KMEANS_CONVERGENCE_EPSILON"] = str(args.kmeans_convergence_epsilon)
-
-    cmd = [
-        str(exe),
-        str(mesh_path),
-        str(source_path),
-        str(blocks_dir),
-        str(args.clusters),
-        "--target-cells-per-block",
-        str(args.target_cells_per_block),
-        "--single-block-max-cells",
-        str(args.single_block_max_cells),
-        "--write-blocks",
+    runs = [
+        ("kmeans-basic", "Basic KMeans"),
+        ("topology-aware", "Topology-aware KMeans"),
+    ]
+    results = [
+        (display_name, *run_partition(exe, root, mesh_path, output_root, args, method, display_name))
+        for method, display_name in runs
     ]
 
-    begin = time.perf_counter()
-    output = run_command(cmd, cwd=root, env=env, capture=True)
-    script_wall_ms = (time.perf_counter() - begin) * 1000.0
-    print_timing_summary(output, script_wall_ms)
-
-    mesh_files = block_mesh_files(blocks_dir, "block", None)
-    if not mesh_files:
-        raise SystemExit(f"No block mesh files were written under {blocks_dir}")
-
-    print(f"Visualization input: {blocks_dir}")
     if args.save:
         save_path = Path(args.save)
         save_dir = save_path if not save_path.suffix else save_path.parent
         save_dir.mkdir(parents=True, exist_ok=True)
-        if args.show_blocks:
-            for mesh_file in mesh_files:
-                render_one_block(mesh_file, save_dir / f"{mesh_file.stem}.png", show_edges=args.show_edges)
-        if not args.no_global:
-            render_global_partition(mesh_files, save_dir / "global_partition.png", show_edges=args.show_edges)
+        for display_name, blocks_dir, mesh_files in results:
+            safe_name = display_name.lower().replace(" ", "_").replace("-", "_")
+            print(f"Visualization input ({display_name}): {blocks_dir}")
+            if args.show_blocks:
+                block_dir = save_dir / safe_name
+                block_dir.mkdir(parents=True, exist_ok=True)
+                for mesh_file in mesh_files:
+                    render_one_block(mesh_file, block_dir / f"{mesh_file.stem}.png", show_edges=args.show_edges)
+            if not args.no_global:
+                render_global_partition(
+                    mesh_files,
+                    save_dir / f"{safe_name}_global_partition.png",
+                    show_edges=args.show_edges,
+                    title_prefix=display_name,
+                )
         print(f"Saved visualization to {save_dir}")
     else:
-        if args.show_blocks:
-            for mesh_file in mesh_files:
-                render_one_block(mesh_file, show_edges=args.show_edges)
-        if not args.no_global:
-            render_global_partition(mesh_files, show_edges=args.show_edges)
+        for display_name, blocks_dir, mesh_files in results:
+            print(f"Visualization input ({display_name}): {blocks_dir}")
+            if args.show_blocks:
+                for mesh_file in mesh_files:
+                    render_one_block(mesh_file, show_edges=args.show_edges)
+            if not args.no_global:
+                render_global_partition(
+                    mesh_files,
+                    show_edges=args.show_edges,
+                    title_prefix=display_name,
+                )
 
 
 if __name__ == "__main__":
