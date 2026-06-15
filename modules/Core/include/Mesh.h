@@ -46,6 +46,8 @@ public:
     void saveMeshFile(const std::string& meshFileName) const;
     void saveBlocks(const std::string& outputDirectory,
                     const std::string& prefix = "block") const;
+    void saveBlockLabels(const std::string& outputDirectory,
+                         const std::string& prefix = "block") const;
     Mesh catmullClarkSubdivideCpu() const;
     Mesh catmullClarkSubdivideGpu() const;
     Mesh catmullClarkSubdivideCpu(MeshSubdivisionTiming* timing) const;

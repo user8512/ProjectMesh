@@ -37,6 +37,7 @@ inline constexpr uint32_t CONFIG_DEFAULT_PARTITION_METHOD = 1;
 // to choose geometric seeds; graph growth produces the final connected labels.
 inline constexpr uint32_t CONFIG_DEFAULT_KMEANS_ITERATIONS = 8;
 inline constexpr uint32_t CONFIG_DEFAULT_KMEANS_SAMPLE_CELLS = 200000;
+inline constexpr double CONFIG_DEFAULT_KMEANS_CONVERGENCE_RELATIVE_EPSILON = 1.0e-4;
 inline constexpr double CONFIG_DEFAULT_PARTITION_WEIGHT_SEED = 1.0;
 inline constexpr double CONFIG_DEFAULT_PARTITION_WEIGHT_BOUNDARY = 6.0;
 inline constexpr double CONFIG_DEFAULT_PARTITION_WEIGHT_TIP = 4.0;

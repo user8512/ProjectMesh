@@ -252,6 +252,7 @@ int main(int argc, char** argv) {
         const bool skipSubdivisionOutput = hasFlag(argc, argv, "--no-subdivide-output");
         const bool writeSourceMesh = hasFlag(argc, argv, "--write-source");
         const bool writeBlocks = hasFlag(argc, argv, "--write-blocks");
+        const bool writeBlockLabels = hasFlag(argc, argv, "--write-block-labels");
         const bool clusterOnly = hasFlag(argc, argv, "--cluster-only");
         const std::string subdividedMeshPath =
             optionValue(argc, argv, "--subdivide-output", "after_subdiv.mesh");
@@ -290,7 +291,7 @@ int main(int argc, char** argv) {
         if (argc > 2) {
             clearPathIfExists(argv[2]);
         }
-        if (writeBlocks) {
+        if (writeBlocks || writeBlockLabels) {
             clearPathIfExists(blockOutputDir);
         }
 
@@ -314,7 +315,7 @@ int main(int argc, char** argv) {
             return ok ? 0 : 2;
         }
 
-        if (writeBlocks || runSubdivision) {
+        if (writeBlocks || writeBlockLabels || runSubdivision) {
             meshblock::Mesh meshForCompute(std::move(verts), std::move(cells), params);
             const double globalIdsMs = meshForCompute.precomputeGlobalIds();
             std::cout << "  build global ids: " << globalIdsMs << " ms\n";
@@ -326,6 +327,13 @@ int main(int argc, char** argv) {
                 std::cout << "  wrote blocks: " << blockOutputDir << '\n';
                 std::cout << "  write blocks: "
                           << elapsedMs(writeBlocksBegin, writeBlocksEnd) << " ms\n";
+            } else if (writeBlockLabels) {
+                const auto writeLabelsBegin = std::chrono::steady_clock::now();
+                meshForCompute.saveBlockLabels(blockOutputDir);
+                const auto writeLabelsEnd = std::chrono::steady_clock::now();
+                std::cout << "  wrote block labels: " << blockOutputDir << '\n';
+                std::cout << "  write block labels: "
+                          << elapsedMs(writeLabelsBegin, writeLabelsEnd) << " ms\n";
             } else {
                 std::cout << "  blocks output: skipped\n";
             }

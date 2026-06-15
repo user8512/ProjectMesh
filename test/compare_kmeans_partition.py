@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from collections import deque
 from pathlib import Path
 
@@ -223,6 +224,8 @@ def run_partition(root, exe, mesh_path, output_root, clusters, args, method):
     env = os.environ.copy()
     env["PROJECTMESH_PARTITION_METHOD"] = method
     env["PROJECTMESH_TRACE_CLUSTERING"] = "1"
+    env["PROJECTMESH_KMEANS_ITERATIONS"] = str(args.kmeans_iterations)
+    env["PROJECTMESH_KMEANS_CONVERGENCE_EPSILON"] = str(args.kmeans_convergence_epsilon)
 
     cmd = [
         str(exe),
@@ -234,13 +237,15 @@ def run_partition(root, exe, mesh_path, output_root, clusters, args, method):
         str(args.target_cells_per_block),
         "--single-block-max-cells",
         str(args.single_block_max_cells),
-        "--write-blocks",
     ]
+    cmd.append("--write-blocks" if args.write_blocks else "--write-block-labels")
     output = run_captured(cmd, cwd=root, env=env)
     return {
         "blocks_dir": blocks_dir,
         "partition_ms": parse_ms(output, "partition"),
         "mesh_blocks_ms": parse_ms(output, "mesh blocks"),
+        "block_labels_ms": parse_ms(output, "write block labels"),
+        "write_blocks_ms": parse_ms(output, "write blocks"),
     }
 
 
@@ -248,7 +253,7 @@ def print_table(rows):
     headers = [
         "method",
         "partition_ms",
-        "mesh_blocks_ms",
+        "output_ms",
         "C",
         "CVs",
         "Rcut_%",
@@ -256,10 +261,13 @@ def print_table(rows):
     ]
     print(" ".join(f"{h:>16}" for h in headers))
     for row in rows:
+        output_ms = row["block_labels_ms"]
+        if output_ms is None:
+            output_ms = row["write_blocks_ms"]
         print(
             f"{row['method']:>16}"
             f"{row['partition_ms']:16.3f}"
-            f"{row['mesh_blocks_ms']:16.3f}"
+            f"{output_ms:16.3f}"
             f"{row['components']:16.3f}"
             f"{row['cvs']:16.3f}"
             f"{row['rcut']:16.3f}"
@@ -275,13 +283,30 @@ def main():
     parser.add_argument("-k", "--clusters", default="8", help="Number of blocks, or 'auto'.")
     parser.add_argument("--target-cells-per-block", type=int, default=200000)
     parser.add_argument("--single-block-max-cells", type=int, default=0)
+    parser.add_argument(
+        "--kmeans-iterations",
+        type=int,
+        default=8,
+        help="KMeans initialization iterations used by both basic and topology-aware modes.",
+    )
+    parser.add_argument(
+        "--kmeans-convergence-epsilon",
+        type=float,
+        default=1.0e-4,
+        help="Stop KMeans early when max center movement is below bbox diagonal times this value. Use 0 to disable.",
+    )
     parser.add_argument("--build-dir", default="build")
     parser.add_argument("--config", default="Release")
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument(
         "--output-root",
         default=None,
-        help="Defaults to output/<mesh_stem>_kmeans_compare.",
+        help="Where to keep block outputs when --write-blocks is set. Defaults to output/<mesh_stem>_kmeans_compare.",
+    )
+    parser.add_argument(
+        "--write-blocks",
+        action="store_true",
+        help="Keep generated block .mesh and label files. By default they are written to a temporary directory and removed.",
     )
     args = parser.parse_args()
 
@@ -302,23 +327,39 @@ def main():
     if not exe.exists():
         raise SystemExit(f"meshblock_test executable not found: {exe}")
 
-    output_root = Path(args.output_root) if args.output_root else root / "output" / f"{mesh_path.stem}_kmeans_compare"
-    if not output_root.is_absolute():
-        output_root = root / output_root
-    output_root.mkdir(parents=True, exist_ok=True)
-
     cells = read_mesh_cells(mesh_path)
     adjacency = build_face_adjacency(cells)
 
-    rows = []
-    for method in ("kmeans-basic", "topology-aware"):
-        result = run_partition(root, exe, mesh_path, output_root, args.clusters, args, method)
-        metrics = compute_metrics(result["blocks_dir"], adjacency)
-        rows.append({"method": method, **result, **metrics})
+    if args.write_blocks:
+        output_root = Path(args.output_root) if args.output_root else root / "output" / f"{mesh_path.stem}_kmeans_compare"
+        if not output_root.is_absolute():
+            output_root = root / output_root
+        output_root.mkdir(parents=True, exist_ok=True)
+        temp_context = None
+    else:
+        temp_parent = root / "output"
+        temp_parent.mkdir(parents=True, exist_ok=True)
+        temp_context = tempfile.TemporaryDirectory(
+            prefix=f"_tmp_{mesh_path.stem}_kmeans_compare_",
+            dir=temp_parent,
+        )
+        output_root = Path(temp_context.name)
+
+    try:
+        rows = []
+        for method in ("kmeans-basic", "topology-aware"):
+            result = run_partition(root, exe, mesh_path, output_root, args.clusters, args, method)
+            metrics = compute_metrics(result["blocks_dir"], adjacency)
+            rows.append({"method": method, **result, **metrics})
+    finally:
+        if temp_context is not None:
+            temp_context.cleanup()
 
     print(f"mesh: {mesh_path}")
     print(f"cells: {len(cells)}")
     print(f"blocks: {rows[0]['blocks'] if rows else args.clusters}")
+    print(f"kmeans_iterations: {args.kmeans_iterations}")
+    print(f"kmeans_convergence_epsilon: {args.kmeans_convergence_epsilon}")
     print_table(rows)
 
 

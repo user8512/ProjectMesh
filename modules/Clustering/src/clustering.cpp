@@ -144,6 +144,17 @@ uint32_t envUnsignedOrDefault(const char* name, uint32_t fallback) {
         std::numeric_limits<uint32_t>::max()));
 }
 
+double envDoubleOrDefault(const char* name, double fallback) {
+    const char* value = std::getenv(name);
+    if (value == nullptr || value[0] == '\0') {
+        return fallback;
+    }
+
+    char* end = nullptr;
+    const double parsed = std::strtod(value, &end);
+    return end == value ? fallback : parsed;
+}
+
 BlockPartitionMethod effectivePartitionMethod(const ClusteringParams& params) {
     const char* value = std::getenv("PROJECTMESH_PARTITION_METHOD");
     if (value == nullptr || value[0] == '\0') {
@@ -912,9 +923,20 @@ std::vector<Vec3> runKMeansCenters(const std::vector<Vec3>& centroids,
     const uint32_t iterations = envUnsignedOrDefault(
         "PROJECTMESH_KMEANS_ITERATIONS",
         params.kmeansIterations);
+    const double convergenceRelativeEpsilon = std::max(
+        0.0,
+        envDoubleOrDefault(
+            "PROJECTMESH_KMEANS_CONVERGENCE_EPSILON",
+            params.kmeansConvergenceRelativeEpsilon));
+    const double convergenceDistance2 =
+        centroidBoundsDiagonalSquared(centroids) *
+        convergenceRelativeEpsilon *
+        convergenceRelativeEpsilon;
     std::vector<uint32_t> counts(k, 0);
     std::vector<Vec3> sums(k, Vec3::Zero());
+    std::vector<Vec3> previousCenters(k, Vec3::Zero());
     for (uint32_t iter = 0; iter < iterations; ++iter) {
+        previousCenters = centers;
         std::fill(counts.begin(), counts.end(), 0);
         std::fill(sums.begin(), sums.end(), Vec3::Zero());
 
@@ -935,6 +957,18 @@ std::vector<Vec3> runKMeansCenters(const std::vector<Vec3>& centroids,
         for (uint32_t center = 0; center < centers.size(); ++center) {
             if (counts[center] > 0) {
                 centers[center] = sums[center] / static_cast<float>(counts[center]);
+            }
+        }
+
+        if (convergenceRelativeEpsilon > 0.0) {
+            double maxMove2 = 0.0;
+            for (uint32_t center = 0; center < centers.size(); ++center) {
+                maxMove2 = std::max<double>(
+                    maxMove2,
+                    (centers[center] - previousCenters[center]).squaredNorm());
+            }
+            if (maxMove2 <= convergenceDistance2) {
+                break;
             }
         }
     }

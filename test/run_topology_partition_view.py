@@ -121,6 +121,18 @@ def main():
         default=0,
         help="Auto-mode single-block threshold. Defaults to 0 to force partitioning in auto mode.",
     )
+    parser.add_argument(
+        "--kmeans-iterations",
+        type=int,
+        default=8,
+        help="KMeans initialization iterations before topology-aware region growing.",
+    )
+    parser.add_argument(
+        "--kmeans-convergence-epsilon",
+        type=float,
+        default=1.0e-4,
+        help="Stop KMeans early when max center movement is below bbox diagonal times this value. Use 0 to disable.",
+    )
     parser.add_argument("--build-dir", default="build", help="CMake build directory.")
     parser.add_argument("--config", default="Release", help="CMake config for multi-config generators.")
     parser.add_argument("--skip-build", action="store_true", help="Skip CMake configure/build.")
@@ -169,6 +181,8 @@ def main():
     env = os.environ.copy()
     env["PROJECTMESH_PARTITION_METHOD"] = "topology-aware"
     env["PROJECTMESH_TRACE_CLUSTERING"] = "1"
+    env["PROJECTMESH_KMEANS_ITERATIONS"] = str(args.kmeans_iterations)
+    env["PROJECTMESH_KMEANS_CONVERGENCE_EPSILON"] = str(args.kmeans_convergence_epsilon)
 
     cmd = [
         str(exe),

@@ -818,6 +818,32 @@ void Mesh::saveBlocks(const std::string& outputDirectory,
     }
 }
 
+void Mesh::saveBlockLabels(const std::string& outputDirectory,
+                           const std::string& prefix) const {
+    makeDirectories(outputDirectory);
+    const std::vector<RawMeshBlock> blocks =
+        buildClusteredRawMeshBlocks(verts, hexes, clusteringParams);
+
+    for (std::size_t i = 0; i < blocks.size(); ++i) {
+        const RawMeshBlock& block = blocks[i];
+        const std::string labelPath = joinPath(
+            outputDirectory,
+            blockBaseName(prefix, i) + "_labels.txt");
+        std::ofstream out(labelPath);
+        if (!out) {
+            throw std::runtime_error("Failed to open label file for writing: " + labelPath);
+        }
+
+        out << "# local_cell_id global_cell_id label\n";
+        out << "# label: 1=core, 0=ribbon\n";
+        for (uint32_t c = 0; c < block.cells.size(); ++c) {
+            const uint32_t globalCellId = c < block.globalCellIds.size() ? block.globalCellIds[c] : c;
+            const uint32_t label = c < block.coreCellCount ? 1u : 0u;
+            out << c << ' ' << globalCellId << ' ' << label << '\n';
+        }
+    }
+}
+
 Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
                                      MeshSubdivisionTiming* timing,
                                      std::vector<RawMeshBlock>* precomputedBlocks,

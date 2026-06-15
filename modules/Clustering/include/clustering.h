@@ -36,6 +36,7 @@ struct ClusteringParams {
         static_cast<BlockPartitionMethod>(CONFIG_DEFAULT_PARTITION_METHOD);
     uint32_t kmeansIterations = CONFIG_DEFAULT_KMEANS_ITERATIONS;
     uint32_t kmeansSampleCells = CONFIG_DEFAULT_KMEANS_SAMPLE_CELLS;
+    double kmeansConvergenceRelativeEpsilon = CONFIG_DEFAULT_KMEANS_CONVERGENCE_RELATIVE_EPSILON;
     double partitionSeedWeight = CONFIG_DEFAULT_PARTITION_WEIGHT_SEED;
     double partitionBoundaryWeight = CONFIG_DEFAULT_PARTITION_WEIGHT_BOUNDARY;
     double partitionTipWeight = CONFIG_DEFAULT_PARTITION_WEIGHT_TIP;
