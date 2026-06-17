@@ -1,16 +1,21 @@
 #include "Mesh.h"
 #include "MeshBlockSubdivision.h"
+#ifdef PROJECTMESH_ENABLE_CUDA
+#include "MeshSmoothingCuda.cuh"
+#endif
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <deque>
 #ifdef _MSC_VER
 #include <execution>
 #endif
 #include <fstream>
+#include <functional>
 #include <future>
 #include <iomanip>
 #include <iostream>
@@ -757,6 +762,331 @@ Mesh singleBlockSubdivideFastPath(MeshBlock parent,
     return result;
 }
 
+std::vector<uint8_t> computeGlobalBoundaryVertices(const std::vector<MeshBlock::Hex>& cells,
+                                                   std::size_t vertexCount) {
+    constexpr uint32_t FACES[6][4] = {
+        {0, 3, 2, 1},
+        {4, 5, 6, 7},
+        {0, 1, 5, 4},
+        {1, 2, 6, 5},
+        {2, 3, 7, 6},
+        {3, 0, 4, 7}
+    };
+
+    std::vector<std::array<uint32_t, 4>> faces;
+    faces.reserve(cells.size() * 6);
+    for (const MeshBlock::Hex& cell : cells) {
+        for (const auto& face : FACES) {
+            std::array<uint32_t, 4> key = {
+                cell[face[0]], cell[face[1]], cell[face[2]], cell[face[3]]
+            };
+            std::sort(key.begin(), key.end());
+            faces.push_back(key);
+        }
+    }
+
+    std::sort(faces.begin(), faces.end());
+    std::vector<uint8_t> boundary(vertexCount, 0);
+    for (std::size_t i = 0; i < faces.size();) {
+        std::size_t j = i + 1;
+        while (j < faces.size() && faces[j] == faces[i]) {
+            ++j;
+        }
+        if (j - i == 1) {
+            for (uint32_t v : faces[i]) {
+                if (v < boundary.size()) {
+                    boundary[v] = 1;
+                }
+            }
+        }
+        i = j;
+    }
+    return boundary;
+}
+
+struct ProcessedSmoothingBlock {
+    std::vector<uint32_t> vertexIds;
+    std::vector<Vec3> vertexPositions;
+    double smoothMs = 0.0;
+};
+
+ProcessedSmoothingBlock processSmoothingBlock(const MeshBlock& block,
+                                               const std::vector<uint8_t>& globalBoundary,
+                                               float lambda,
+                                               bool preserveBoundary,
+                                               bool useGpu) {
+    const auto smoothBegin = std::chrono::steady_clock::now();
+    std::vector<Vec3> smoothed;
+
+#ifdef PROJECTMESH_ENABLE_CUDA
+    const bool runGpuKernel = useGpu;
+#else
+    const bool runGpuKernel = false;
+#endif
+
+    if (runGpuKernel) {
+#ifdef PROJECTMESH_ENABLE_CUDA
+        smoothed = laplacianSmoothCudaBlock(block, globalBoundary, lambda, preserveBoundary);
+#endif
+    } else {
+        smoothed = block.vertsPos;
+    }
+
+    if (!runGpuKernel) {
+        for (uint32_t v = 0; v < block.vertsPos.size(); ++v) {
+            const uint32_t globalVertex = globalVertexId(block, v);
+            if (preserveBoundary && globalVertex < globalBoundary.size() && globalBoundary[globalVertex]) {
+                continue;
+            }
+            if (v + 1 >= block.vertEdgesOffset.size()) {
+                continue;
+            }
+            const uint32_t begin = block.vertEdgesOffset[v];
+            const uint32_t end = block.vertEdgesOffset[v + 1];
+            if (begin == end) {
+                continue;
+            }
+
+            Vec3 average = Vec3::Zero();
+            uint32_t neighborCount = 0;
+            for (uint32_t p = begin; p < end; ++p) {
+                const uint32_t edge = MeshBlock::decodeIndex(block.vertEdges[p]);
+                if (edge >= block.edgeVerts.size()) {
+                    continue;
+                }
+                const MeshBlock::EdgeVerts& edgeVerts = block.edgeVerts[edge];
+                const uint32_t other = edgeVerts[0] == v ? edgeVerts[1] : edgeVerts[0];
+                if (other >= block.vertsPos.size()) {
+                    continue;
+                }
+                average += block.vertsPos[other];
+                ++neighborCount;
+            }
+            if (neighborCount > 0) {
+                average /= static_cast<float>(neighborCount);
+                smoothed[v] = block.vertsPos[v] + lambda * (average - block.vertsPos[v]);
+            }
+        }
+    }
+
+    std::vector<uint8_t> emitted(block.vertsPos.size(), 0);
+    ProcessedSmoothingBlock processed;
+    for (uint32_t c = 0; c < block.coreCellCount && c < block.cellVerts.size(); ++c) {
+        const MeshBlock::Hex& cell = block.cellVerts[c];
+        for (uint32_t localVertex : cell) {
+            if (localVertex >= smoothed.size() || emitted[localVertex]) {
+                continue;
+            }
+            emitted[localVertex] = 1;
+            processed.vertexIds.push_back(globalVertexId(block, localVertex));
+            processed.vertexPositions.push_back(smoothed[localVertex]);
+        }
+    }
+
+    processed.smoothMs = elapsedMs(smoothBegin, std::chrono::steady_clock::now());
+    return processed;
+}
+
+float localScaledJacobianAtCorner(const std::array<Vec3, 8>& p,
+                                  uint32_t corner,
+                                  bool& degenerate) {
+    constexpr uint32_t NEIGHBORS[8][3] = {
+        {1, 3, 4},
+        {2, 0, 5},
+        {3, 1, 6},
+        {0, 2, 7},
+        {7, 5, 0},
+        {4, 6, 1},
+        {5, 7, 2},
+        {6, 4, 3},
+    };
+    constexpr float kDegenerateEpsilon = 1.0e-14f;
+    const Vec3 e0 = p[NEIGHBORS[corner][0]] - p[corner];
+    const Vec3 e1 = p[NEIGHBORS[corner][1]] - p[corner];
+    const Vec3 e2 = p[NEIGHBORS[corner][2]] - p[corner];
+    const float denom = e0.norm() * e1.norm() * e2.norm();
+    if (denom <= kDegenerateEpsilon) {
+        degenerate = true;
+        return 0.0f;
+    }
+    const Vec3 cross(
+        e0[1] * e1[2] - e0[2] * e1[1],
+        e0[2] * e1[0] - e0[0] * e1[2],
+        e0[0] * e1[1] - e0[1] * e1[0]);
+    const float value = cross.dot(e2) / denom;
+    return std::max(-1.0f, std::min(1.0f, value));
+}
+
+float localScaledJacobianForCell(const std::vector<Vec3>& positions,
+                                 const MeshBlock::Hex& cell,
+                                 uint32_t replacedLocalVertex,
+                                 const Vec3* replacement,
+                                 bool& degenerate) {
+    std::array<Vec3, 8> p{};
+    for (uint32_t i = 0; i < 8; ++i) {
+        const uint32_t localVertex = cell[i];
+        if (localVertex >= positions.size()) {
+            throw std::runtime_error("Cell vertex index out of range while optimizing quality");
+        }
+        p[i] = replacement != nullptr && localVertex == replacedLocalVertex
+            ? *replacement
+            : positions[localVertex];
+    }
+
+    float value = std::numeric_limits<float>::max();
+    for (uint32_t corner = 0; corner < 8; ++corner) {
+        value = std::min(value, localScaledJacobianAtCorner(p, corner, degenerate));
+    }
+    return value == std::numeric_limits<float>::max() ? 0.0f : value;
+}
+
+struct LocalVertexCells {
+    std::vector<uint32_t> offsets;
+    std::vector<uint32_t> cells;
+};
+
+LocalVertexCells buildLocalVertexCells(uint32_t vertexCount,
+                                       const std::vector<MeshBlock::Hex>& cells) {
+    LocalVertexCells adjacency;
+    adjacency.offsets.assign(std::size_t(vertexCount) + 1, 0);
+    for (const MeshBlock::Hex& cell : cells) {
+        for (uint32_t v : cell) {
+            if (v < vertexCount) {
+                ++adjacency.offsets[std::size_t(v) + 1];
+            }
+        }
+    }
+    for (std::size_t i = 1; i < adjacency.offsets.size(); ++i) {
+        adjacency.offsets[i] += adjacency.offsets[i - 1];
+    }
+    adjacency.cells.resize(adjacency.offsets.back());
+    std::vector<uint32_t> cursor = adjacency.offsets;
+    for (uint32_t c = 0; c < cells.size(); ++c) {
+        for (uint32_t v : cells[c]) {
+            if (v < vertexCount) {
+                adjacency.cells[cursor[v]++] = c;
+            }
+        }
+    }
+    return adjacency;
+}
+
+Vec3 laplacianCandidateForVertex(const MeshBlock& block, uint32_t v, float lambda) {
+    Vec3 average = Vec3::Zero();
+    uint32_t neighborCount = 0;
+    if (v + 1 >= block.vertEdgesOffset.size()) {
+        return block.vertsPos[v];
+    }
+    for (uint32_t p = block.vertEdgesOffset[v]; p < block.vertEdgesOffset[v + 1]; ++p) {
+        const uint32_t edge = MeshBlock::decodeIndex(block.vertEdges[p]);
+        if (edge >= block.edgeVerts.size()) {
+            continue;
+        }
+        const MeshBlock::EdgeVerts& edgeVerts = block.edgeVerts[edge];
+        const uint32_t other = edgeVerts[0] == v ? edgeVerts[1] : edgeVerts[0];
+        if (other >= block.vertsPos.size()) {
+            continue;
+        }
+        average += block.vertsPos[other];
+        ++neighborCount;
+    }
+    if (neighborCount == 0) {
+        return block.vertsPos[v];
+    }
+    average /= static_cast<float>(neighborCount);
+    return block.vertsPos[v] + lambda * (average - block.vertsPos[v]);
+}
+
+float minIncidentScaledJacobian(const MeshBlock& block,
+                                const LocalVertexCells& vertexCells,
+                                uint32_t localVertex,
+                                const Vec3* replacement) {
+    float minQuality = std::numeric_limits<float>::max();
+    for (uint32_t p = vertexCells.offsets[localVertex]; p < vertexCells.offsets[localVertex + 1]; ++p) {
+        const uint32_t cell = vertexCells.cells[p];
+        bool degenerate = false;
+        minQuality = std::min(
+            minQuality,
+            localScaledJacobianForCell(
+                block.vertsPos,
+                block.cellVerts[cell],
+                localVertex,
+                replacement,
+                degenerate));
+    }
+    return minQuality == std::numeric_limits<float>::max() ? 0.0f : minQuality;
+}
+
+ProcessedSmoothingBlock processCaeOptimizationBlock(const MeshBlock& block,
+                                                     const std::vector<uint8_t>& globalBoundary,
+                                                     float lambda,
+                                                     bool preserveBoundary) {
+    const auto optimizeBegin = std::chrono::steady_clock::now();
+    std::vector<Vec3> optimized = block.vertsPos;
+    const LocalVertexCells vertexCells =
+        buildLocalVertexCells(static_cast<uint32_t>(block.vertsPos.size()), block.cellVerts);
+
+    std::vector<uint8_t> coreVertex(block.vertsPos.size(), 0);
+    for (uint32_t c = 0; c < block.coreCellCount && c < block.cellVerts.size(); ++c) {
+        for (uint32_t localVertex : block.cellVerts[c]) {
+            if (localVertex < coreVertex.size()) {
+                coreVertex[localVertex] = 1;
+            }
+        }
+    }
+
+    constexpr float kQualityEpsilon = 1.0e-6f;
+    for (uint32_t v = 0; v < block.vertsPos.size(); ++v) {
+        if (!coreVertex[v]) {
+            continue;
+        }
+        const uint32_t globalVertex = globalVertexId(block, v);
+        if (preserveBoundary && globalVertex < globalBoundary.size() && globalBoundary[globalVertex]) {
+            continue;
+        }
+        if (vertexCells.offsets[v] == vertexCells.offsets[v + 1]) {
+            continue;
+        }
+
+        const float currentMin = minIncidentScaledJacobian(block, vertexCells, v, nullptr);
+        float step = lambda;
+        for (uint32_t attempt = 0; attempt < 4; ++attempt) {
+            const Vec3 candidate = laplacianCandidateForVertex(block, v, step);
+            const float candidateMin = minIncidentScaledJacobian(block, vertexCells, v, &candidate);
+            if (candidateMin > 0.0f && candidateMin >= currentMin + kQualityEpsilon) {
+                optimized[v] = candidate;
+                break;
+            }
+            step *= 0.5f;
+        }
+    }
+
+    std::vector<uint8_t> emitted(block.vertsPos.size(), 0);
+    ProcessedSmoothingBlock processed;
+    for (uint32_t c = 0; c < block.coreCellCount && c < block.cellVerts.size(); ++c) {
+        for (uint32_t localVertex : block.cellVerts[c]) {
+            if (localVertex >= optimized.size() || emitted[localVertex]) {
+                continue;
+            }
+            emitted[localVertex] = 1;
+            processed.vertexIds.push_back(globalVertexId(block, localVertex));
+            processed.vertexPositions.push_back(optimized[localVertex]);
+        }
+    }
+    processed.smoothMs = elapsedMs(optimizeBegin, std::chrono::steady_clock::now());
+    return processed;
+}
+
+MeshBlock buildSingleMeshBlockForSmoothing(const std::vector<Vec3>& verts,
+                                           const std::vector<MeshBlock::Hex>& cells) {
+    MeshBlock block;
+    block.buildFromHexes(std::vector<Vec3>(verts.begin(), verts.end()),
+                         std::vector<MeshBlock::Hex>(cells.begin(), cells.end()));
+    block.blockId = 0;
+    block.coreCellCount = static_cast<uint32_t>(block.cellVerts.size());
+    return block;
+}
+
 } // namespace
 
 Mesh::Mesh(const std::string& meshFileName, const ClusteringParams& params) {
@@ -1134,6 +1464,275 @@ MeshSubdivisionWithBoundary Mesh::catmullClarkSubdivideGpuWithBoundary(MeshSubdi
     MeshSubdivisionWithBoundary result;
     result.mesh = catmullClarkSubdivideImpl(true, timing, nullptr, &result.boundaryFaces);
     return result;
+}
+
+Mesh Mesh::laplacianSmoothImpl(bool useGpu,
+                               uint32_t iterations,
+                               float lambda,
+                               bool preserveBoundary,
+                               MeshSmoothingTiming* timing) const {
+    MeshSmoothingTiming localTiming;
+    localTiming.iterations = iterations;
+    const auto totalBegin = std::chrono::steady_clock::now();
+
+    Mesh current = *this;
+    if (current.verts.empty() || current.hexes.empty() || iterations == 0 || lambda == 0.0f) {
+        localTiming.totalMs = elapsedMs(totalBegin, std::chrono::steady_clock::now());
+        if (timing != nullptr) {
+            *timing = localTiming;
+        }
+        return current;
+    }
+
+    const auto boundaryBegin = std::chrono::steady_clock::now();
+    const std::vector<uint8_t> globalBoundary =
+        computeGlobalBoundaryVertices(current.hexes, current.verts.size());
+    localTiming.buildBoundaryMs = elapsedMs(boundaryBegin, std::chrono::steady_clock::now());
+
+    for (uint32_t iteration = 0; iteration < iterations; ++iteration) {
+        const uint32_t activeClusterCount =
+            effectiveClusterCount(current.hexes.size(), current.clusteringParams);
+
+        if (activeClusterCount == 1) {
+            const auto buildBegin = std::chrono::steady_clock::now();
+            MeshBlock block = buildSingleMeshBlockForSmoothing(current.verts, current.hexes);
+            localTiming.buildBlocksMs += elapsedMs(buildBegin, std::chrono::steady_clock::now());
+
+            ProcessedSmoothingBlock processed =
+                processSmoothingBlock(block, globalBoundary, lambda, preserveBoundary, useGpu);
+            localTiming.smoothMs += processed.smoothMs;
+            ++localTiming.processedBlocks;
+
+            const auto mergeBegin = std::chrono::steady_clock::now();
+            std::vector<Vec3> nextVerts = current.verts;
+            for (std::size_t i = 0; i < processed.vertexIds.size(); ++i) {
+                const uint32_t vertex = processed.vertexIds[i];
+                if (vertex < nextVerts.size()) {
+                    nextVerts[vertex] = processed.vertexPositions[i];
+                }
+            }
+            current.verts = std::move(nextVerts);
+            localTiming.mergeMs += elapsedMs(mergeBegin, std::chrono::steady_clock::now());
+            continue;
+        }
+
+        const auto buildBegin = std::chrono::steady_clock::now();
+        std::vector<RawMeshBlock> rawBlocks =
+            buildClusteredRawMeshBlocks(current.verts, current.hexes, current.clusteringParams);
+        std::vector<MeshBlock> blocks;
+        blocks.reserve(rawBlocks.size());
+        for (RawMeshBlock& raw : rawBlocks) {
+            blocks.push_back(makeMeshBlockForSubdivision(std::move(raw)));
+        }
+        localTiming.buildBlocksMs += elapsedMs(buildBegin, std::chrono::steady_clock::now());
+
+        const uint32_t pipelineDepth = subdivisionPipelineDepth(false, blocks.size());
+        std::deque<std::future<ProcessedSmoothingBlock>> pendingBlocks;
+        std::size_t nextBlock = 0;
+        auto launchNextBlock = [&]() {
+            while (nextBlock < blocks.size() && blocks[nextBlock].cellVerts.empty()) {
+                ++nextBlock;
+            }
+            if (nextBlock >= blocks.size()) {
+                return;
+            }
+            pendingBlocks.push_back(std::async(
+                std::launch::async,
+                processSmoothingBlock,
+                std::cref(blocks[nextBlock]),
+                std::cref(globalBoundary),
+                lambda,
+                preserveBoundary,
+                useGpu));
+            ++nextBlock;
+        };
+
+        for (uint32_t i = 0; i < pipelineDepth; ++i) {
+            launchNextBlock();
+        }
+
+        std::vector<Vec3> accumulated(current.verts.size(), Vec3::Zero());
+        std::vector<uint32_t> counts(current.verts.size(), 0);
+        while (!pendingBlocks.empty()) {
+            ProcessedSmoothingBlock processed = pendingBlocks.front().get();
+            pendingBlocks.pop_front();
+            launchNextBlock();
+
+            localTiming.smoothMs += processed.smoothMs;
+            ++localTiming.processedBlocks;
+
+            const auto mergeBegin = std::chrono::steady_clock::now();
+            for (std::size_t i = 0; i < processed.vertexIds.size(); ++i) {
+                const uint32_t vertex = processed.vertexIds[i];
+                if (vertex >= accumulated.size()) {
+                    continue;
+                }
+                accumulated[vertex] += processed.vertexPositions[i];
+                ++counts[vertex];
+            }
+            localTiming.mergeMs += elapsedMs(mergeBegin, std::chrono::steady_clock::now());
+        }
+
+        const auto finalizeBegin = std::chrono::steady_clock::now();
+        std::vector<Vec3> nextVerts = current.verts;
+        for (std::size_t v = 0; v < nextVerts.size(); ++v) {
+            if (counts[v] > 0) {
+                nextVerts[v] = accumulated[v] / static_cast<float>(counts[v]);
+            }
+        }
+        current.verts = std::move(nextVerts);
+        localTiming.mergeMs += elapsedMs(finalizeBegin, std::chrono::steady_clock::now());
+    }
+
+    localTiming.totalMs = elapsedMs(totalBegin, std::chrono::steady_clock::now());
+    if (timing != nullptr) {
+        *timing = localTiming;
+    }
+    return current;
+}
+
+Mesh Mesh::laplacianSmoothCpu(uint32_t iterations,
+                              float lambda,
+                              bool preserveBoundary,
+                              MeshSmoothingTiming* timing) const {
+    return laplacianSmoothImpl(false, iterations, lambda, preserveBoundary, timing);
+}
+
+Mesh Mesh::laplacianSmoothGpu(uint32_t iterations,
+                              float lambda,
+                              bool preserveBoundary,
+                              MeshSmoothingTiming* timing) const {
+    return laplacianSmoothImpl(true, iterations, lambda, preserveBoundary, timing);
+}
+
+Mesh Mesh::caeOptimizeImpl(uint32_t iterations,
+                           float lambda,
+                           bool preserveBoundary,
+                           MeshSmoothingTiming* timing) const {
+    MeshSmoothingTiming localTiming;
+    localTiming.iterations = iterations;
+    const auto totalBegin = std::chrono::steady_clock::now();
+
+    Mesh current = *this;
+    if (current.verts.empty() || current.hexes.empty() || iterations == 0 || lambda == 0.0f) {
+        localTiming.totalMs = elapsedMs(totalBegin, std::chrono::steady_clock::now());
+        if (timing != nullptr) {
+            *timing = localTiming;
+        }
+        return current;
+    }
+
+    const auto boundaryBegin = std::chrono::steady_clock::now();
+    const std::vector<uint8_t> globalBoundary =
+        computeGlobalBoundaryVertices(current.hexes, current.verts.size());
+    localTiming.buildBoundaryMs = elapsedMs(boundaryBegin, std::chrono::steady_clock::now());
+
+    for (uint32_t iteration = 0; iteration < iterations; ++iteration) {
+        const uint32_t activeClusterCount =
+            effectiveClusterCount(current.hexes.size(), current.clusteringParams);
+
+        if (activeClusterCount == 1) {
+            const auto buildBegin = std::chrono::steady_clock::now();
+            MeshBlock block = buildSingleMeshBlockForSmoothing(current.verts, current.hexes);
+            localTiming.buildBlocksMs += elapsedMs(buildBegin, std::chrono::steady_clock::now());
+
+            ProcessedSmoothingBlock processed =
+                processCaeOptimizationBlock(block, globalBoundary, lambda, preserveBoundary);
+            localTiming.smoothMs += processed.smoothMs;
+            ++localTiming.processedBlocks;
+
+            const auto mergeBegin = std::chrono::steady_clock::now();
+            std::vector<Vec3> nextVerts = current.verts;
+            for (std::size_t i = 0; i < processed.vertexIds.size(); ++i) {
+                const uint32_t vertex = processed.vertexIds[i];
+                if (vertex < nextVerts.size()) {
+                    nextVerts[vertex] = processed.vertexPositions[i];
+                }
+            }
+            current.verts = std::move(nextVerts);
+            localTiming.mergeMs += elapsedMs(mergeBegin, std::chrono::steady_clock::now());
+            continue;
+        }
+
+        const auto buildBegin = std::chrono::steady_clock::now();
+        std::vector<RawMeshBlock> rawBlocks =
+            buildClusteredRawMeshBlocks(current.verts, current.hexes, current.clusteringParams);
+        std::vector<MeshBlock> blocks;
+        blocks.reserve(rawBlocks.size());
+        for (RawMeshBlock& raw : rawBlocks) {
+            blocks.push_back(makeMeshBlockForSubdivision(std::move(raw)));
+        }
+        localTiming.buildBlocksMs += elapsedMs(buildBegin, std::chrono::steady_clock::now());
+
+        const uint32_t pipelineDepth = subdivisionPipelineDepth(false, blocks.size());
+        std::deque<std::future<ProcessedSmoothingBlock>> pendingBlocks;
+        std::size_t nextBlock = 0;
+        auto launchNextBlock = [&]() {
+            while (nextBlock < blocks.size() && blocks[nextBlock].cellVerts.empty()) {
+                ++nextBlock;
+            }
+            if (nextBlock >= blocks.size()) {
+                return;
+            }
+            pendingBlocks.push_back(std::async(
+                std::launch::async,
+                processCaeOptimizationBlock,
+                std::cref(blocks[nextBlock]),
+                std::cref(globalBoundary),
+                lambda,
+                preserveBoundary));
+            ++nextBlock;
+        };
+
+        for (uint32_t i = 0; i < pipelineDepth; ++i) {
+            launchNextBlock();
+        }
+
+        std::vector<Vec3> accumulated(current.verts.size(), Vec3::Zero());
+        std::vector<uint32_t> counts(current.verts.size(), 0);
+        while (!pendingBlocks.empty()) {
+            ProcessedSmoothingBlock processed = pendingBlocks.front().get();
+            pendingBlocks.pop_front();
+            launchNextBlock();
+
+            localTiming.smoothMs += processed.smoothMs;
+            ++localTiming.processedBlocks;
+
+            const auto mergeBegin = std::chrono::steady_clock::now();
+            for (std::size_t i = 0; i < processed.vertexIds.size(); ++i) {
+                const uint32_t vertex = processed.vertexIds[i];
+                if (vertex >= accumulated.size()) {
+                    continue;
+                }
+                accumulated[vertex] += processed.vertexPositions[i];
+                ++counts[vertex];
+            }
+            localTiming.mergeMs += elapsedMs(mergeBegin, std::chrono::steady_clock::now());
+        }
+
+        const auto finalizeBegin = std::chrono::steady_clock::now();
+        std::vector<Vec3> nextVerts = current.verts;
+        for (std::size_t v = 0; v < nextVerts.size(); ++v) {
+            if (counts[v] > 0) {
+                nextVerts[v] = accumulated[v] / static_cast<float>(counts[v]);
+            }
+        }
+        current.verts = std::move(nextVerts);
+        localTiming.mergeMs += elapsedMs(finalizeBegin, std::chrono::steady_clock::now());
+    }
+
+    localTiming.totalMs = elapsedMs(totalBegin, std::chrono::steady_clock::now());
+    if (timing != nullptr) {
+        *timing = localTiming;
+    }
+    return current;
+}
+
+Mesh Mesh::caeOptimizeCpu(uint32_t iterations,
+                          float lambda,
+                          bool preserveBoundary,
+                          MeshSmoothingTiming* timing) const {
+    return caeOptimizeImpl(iterations, lambda, preserveBoundary, timing);
 }
 
 void Mesh::printSummary() const {

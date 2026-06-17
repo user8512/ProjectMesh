@@ -208,7 +208,7 @@ def main():
     if not level_timings and timings.get("total measured") is not None:
         level_timings = [{"level": 1, "user_compute_wall_ms": timings["total measured"]}]
 
-    mesh_size, subdivided_size = parse_mesh_sizes(output)
+    mesh_size, subdivided_size, _ = parse_mesh_sizes(output)
     script_total_ms = (time.perf_counter() - script_begin) * 1000.0
     wall_timings = {
         "script total": script_total_ms,

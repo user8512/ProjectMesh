@@ -1,5 +1,6 @@
 #include "Mesh.h"
 #include "MeshBlock.h"
+#include "MeshQuality.h"
 #include "clustering.h"
 
 #include <algorithm>
@@ -218,6 +219,66 @@ void printSubdivisionTiming(const meshblock::MeshSubdivisionTiming& timing) {
     std::cout << "    total measured:          " << timing.totalMs << " ms\n";
 }
 
+void printSmoothingTiming(const meshblock::MeshSmoothingTiming& timing) {
+    std::cout << "  smooth detail\n";
+    std::cout << "    iterations:              " << timing.iterations << '\n';
+    std::cout << "    processed blocks:        " << timing.processedBlocks << '\n';
+    std::cout << "    build boundary:          " << timing.buildBoundaryMs << " ms\n";
+    std::cout << "    build block structures:  " << timing.buildBlocksMs << " ms\n";
+    std::cout << "    smooth vertices:         " << timing.smoothMs << " ms\n";
+    std::cout << "    merge blocks:            " << timing.mergeMs << " ms\n";
+    std::cout << "    total measured:          " << timing.totalMs << " ms\n";
+}
+
+void printQualityResult(const char* name, const meshblock::quality::HexQualityResult& result) {
+    std::cout << "  " << name
+              << ": min " << result.minValue
+              << ", mean " << result.meanValue
+              << ", max " << result.maxValue
+              << ", inverted " << result.invertedCount
+              << ", degenerate " << result.degenerateCount
+              << '\n';
+}
+
+struct QualitySnapshot {
+    meshblock::quality::ScaledJacobianResult scaledJacobian;
+    meshblock::quality::AspectRatioResult aspectRatio;
+    meshblock::quality::SkewnessResult skewness;
+};
+
+QualitySnapshot computeQualitySnapshot(const meshblock::Mesh& mesh, bool useGpu) {
+    QualitySnapshot snapshot;
+    if (useGpu) {
+        snapshot.scaledJacobian = meshblock::quality::computeScaledJacobianGpu(
+            mesh.positions(),
+            mesh.cells());
+        snapshot.aspectRatio = meshblock::quality::computeAspectRatioGpu(
+            mesh.positions(),
+            mesh.cells());
+        snapshot.skewness = meshblock::quality::computeSkewnessGpu(
+            mesh.positions(),
+            mesh.cells());
+    } else {
+        snapshot.scaledJacobian = meshblock::quality::computeScaledJacobianCpu(
+            mesh.positions(),
+            mesh.cells());
+        snapshot.aspectRatio = meshblock::quality::computeAspectRatioCpu(
+            mesh.positions(),
+            mesh.cells());
+        snapshot.skewness = meshblock::quality::computeSkewnessCpu(
+            mesh.positions(),
+            mesh.cells());
+    }
+    return snapshot;
+}
+
+void printQualitySnapshot(const char* label, const QualitySnapshot& snapshot) {
+    std::cout << label << '\n';
+    printQualityResult("Scaled Jacobian", snapshot.scaledJacobian);
+    printQualityResult("Aspect Ratio", snapshot.aspectRatio);
+    printQualityResult("Skewness", snapshot.skewness);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -250,17 +311,43 @@ int main(int argc, char** argv) {
         const bool writeSubdividedMesh = hasFlag(argc, argv, "--subdivide");
         const bool profileSubdivision = hasFlag(argc, argv, "--profile-subdivide");
         const bool skipSubdivisionOutput = hasFlag(argc, argv, "--no-subdivide-output");
+        const bool writeSmoothedMesh = hasFlag(argc, argv, "--smooth");
+        const bool profileSmoothing = hasFlag(argc, argv, "--profile-smooth");
+        const bool skipSmoothingOutput = hasFlag(argc, argv, "--no-smooth-output");
+        const bool writeCaeOptimizedMesh = hasFlag(argc, argv, "--cae-optimize");
+        const bool profileCaeOptimization = hasFlag(argc, argv, "--profile-cae-optimize");
+        const bool caeQualityCompare = hasFlag(argc, argv, "--cae-quality-compare");
+        const bool skipCaeOutput = hasFlag(argc, argv, "--no-cae-output");
         const bool writeSourceMesh = hasFlag(argc, argv, "--write-source");
         const bool writeBlocks = hasFlag(argc, argv, "--write-blocks");
         const bool clusterOnly = hasFlag(argc, argv, "--cluster-only");
         const std::string subdividedMeshPath =
             optionValue(argc, argv, "--subdivide-output", "after_subdiv.mesh");
+        const std::string smoothedMeshPath =
+            optionValue(argc, argv, "--smooth-output", "after_smooth.mesh");
+        const std::string caeOptimizedMeshPath =
+            optionValue(argc, argv, "--cae-output", "after_cae_optimize.mesh");
         const std::string subdivideDevice =
             optionValue(argc, argv, "--subdivide-device", "cpu");
+        const std::string smoothDevice =
+            optionValue(argc, argv, "--smooth-device", subdivideDevice);
         const uint32_t subdivisionLevels = static_cast<uint32_t>(std::max<unsigned long>(
             1,
             std::stoul(optionValue(argc, argv, "--subdivision-levels", "1"))));
+        const uint32_t smoothingIterations = static_cast<uint32_t>(std::max<unsigned long>(
+            1,
+            std::stoul(optionValue(argc, argv, "--smooth-iterations", "1"))));
+        const float smoothingLambda = std::stof(optionValue(argc, argv, "--smooth-lambda", "0.5"));
+        const bool preserveSmoothingBoundary = !hasFlag(argc, argv, "--smooth-move-boundary");
+        const uint32_t caeIterations = static_cast<uint32_t>(std::max<unsigned long>(
+            1,
+            std::stoul(optionValue(argc, argv, "--cae-iterations", "1"))));
+        const float caeLambda = std::stof(optionValue(argc, argv, "--cae-lambda", "0.5"));
+        const bool preserveCaeBoundary = !hasFlag(argc, argv, "--cae-move-boundary");
+        const std::string qualityDevice = optionValue(argc, argv, "--quality-device", subdivideDevice);
         const bool runSubdivision = writeSubdividedMesh || profileSubdivision;
+        const bool runSmoothing = writeSmoothedMesh || profileSmoothing;
+        const bool runCaeOptimization = writeCaeOptimizedMesh || profileCaeOptimization || caeQualityCompare;
 
         std::vector<meshblock::Vec3> verts;
         std::vector<meshblock::MeshBlock::Hex> cells;
@@ -314,10 +401,14 @@ int main(int argc, char** argv) {
             return ok ? 0 : 2;
         }
 
-        if (writeBlocks || runSubdivision) {
+        if (writeBlocks || runSubdivision || runSmoothing || runCaeOptimization) {
             meshblock::Mesh meshForCompute(std::move(verts), std::move(cells), params);
-            const double globalIdsMs = meshForCompute.precomputeGlobalIds();
-            std::cout << "  build global ids: " << globalIdsMs << " ms\n";
+            if (runSubdivision) {
+                const double globalIdsMs = meshForCompute.precomputeGlobalIds();
+                std::cout << "  build global ids: " << globalIdsMs << " ms\n";
+            } else {
+                std::cout << "  build global ids: skipped\n";
+            }
 
             if (writeBlocks) {
                 const auto writeBlocksBegin = std::chrono::steady_clock::now();
@@ -328,6 +419,97 @@ int main(int argc, char** argv) {
                           << elapsedMs(writeBlocksBegin, writeBlocksEnd) << " ms\n";
             } else {
                 std::cout << "  blocks output: skipped\n";
+            }
+
+            if (!runSubdivision) {
+                if (!runSmoothing && !runCaeOptimization) {
+                    return ok ? 0 : 2;
+                }
+            }
+
+            if (runSmoothing) {
+                const auto smoothBegin = std::chrono::steady_clock::now();
+                meshblock::MeshSmoothingTiming smoothingTiming;
+                meshblock::Mesh smoothed = smoothDevice == "gpu"
+                    ? meshForCompute.laplacianSmoothGpu(
+                        smoothingIterations,
+                        smoothingLambda,
+                        preserveSmoothingBoundary,
+                        &smoothingTiming)
+                    : meshForCompute.laplacianSmoothCpu(
+                        smoothingIterations,
+                        smoothingLambda,
+                        preserveSmoothingBoundary,
+                        &smoothingTiming);
+                const auto smoothEnd = std::chrono::steady_clock::now();
+                std::cout << "  smoothed vertices: " << smoothed.positions().size() << '\n';
+                std::cout << "  smoothed cells:    " << smoothed.cells().size() << '\n';
+                if (writeSmoothedMesh && !skipSmoothingOutput) {
+                    const auto writeSmoothBegin = std::chrono::steady_clock::now();
+                    clearPathIfExists(smoothedMeshPath);
+                    smoothed.saveMeshFile(smoothedMeshPath);
+                    const auto writeSmoothEnd = std::chrono::steady_clock::now();
+                    std::cout << "  wrote smoothed mesh: " << smoothedMeshPath << '\n';
+                    std::cout << "  write smoothed mesh: "
+                              << elapsedMs(writeSmoothBegin, writeSmoothEnd) << " ms\n";
+                } else {
+                    std::cout << "  smoothed mesh output: skipped\n";
+                }
+                const double smoothWallMs = elapsedMs(smoothBegin, smoothEnd);
+                const double smoothComputeMs =
+                    smoothingTiming.totalMs > 0.0 ? smoothingTiming.totalMs : smoothWallMs;
+                std::cout << "  smooth mesh:     " << smoothComputeMs << " ms\n";
+                printSmoothingTiming(smoothingTiming);
+            }
+
+            if (runCaeOptimization) {
+                QualitySnapshot beforeQuality;
+                const bool compareQuality = caeQualityCompare;
+                if (compareQuality) {
+                    const auto qualityBegin = std::chrono::steady_clock::now();
+                    beforeQuality = computeQualitySnapshot(meshForCompute, qualityDevice == "gpu");
+                    const auto qualityEnd = std::chrono::steady_clock::now();
+                    printQualitySnapshot("Quality before", beforeQuality);
+                    std::cout << "  quality before:  "
+                              << elapsedMs(qualityBegin, qualityEnd) << " ms\n";
+                }
+
+                const auto optimizeBegin = std::chrono::steady_clock::now();
+                meshblock::MeshSmoothingTiming caeTiming;
+                meshblock::Mesh optimized = meshForCompute.caeOptimizeCpu(
+                    caeIterations,
+                    caeLambda,
+                    preserveCaeBoundary,
+                    &caeTiming);
+                const auto optimizeEnd = std::chrono::steady_clock::now();
+                std::cout << "  optimized vertices: " << optimized.positions().size() << '\n';
+                std::cout << "  optimized cells:    " << optimized.cells().size() << '\n';
+                if (writeCaeOptimizedMesh && !skipCaeOutput) {
+                    const auto writeCaeBegin = std::chrono::steady_clock::now();
+                    clearPathIfExists(caeOptimizedMeshPath);
+                    optimized.saveMeshFile(caeOptimizedMeshPath);
+                    const auto writeCaeEnd = std::chrono::steady_clock::now();
+                    std::cout << "  wrote optimized mesh: " << caeOptimizedMeshPath << '\n';
+                    std::cout << "  write optimized mesh: "
+                              << elapsedMs(writeCaeBegin, writeCaeEnd) << " ms\n";
+                } else {
+                    std::cout << "  optimized mesh output: skipped\n";
+                }
+                const double optimizeWallMs = elapsedMs(optimizeBegin, optimizeEnd);
+                const double optimizeComputeMs =
+                    caeTiming.totalMs > 0.0 ? caeTiming.totalMs : optimizeWallMs;
+                std::cout << "  optimize mesh:  " << optimizeComputeMs << " ms\n";
+                printSmoothingTiming(caeTiming);
+
+                if (compareQuality) {
+                    const auto qualityBegin = std::chrono::steady_clock::now();
+                    const QualitySnapshot afterQuality =
+                        computeQualitySnapshot(optimized, qualityDevice == "gpu");
+                    const auto qualityEnd = std::chrono::steady_clock::now();
+                    printQualitySnapshot("Quality after", afterQuality);
+                    std::cout << "  quality after:   "
+                              << elapsedMs(qualityBegin, qualityEnd) << " ms\n";
+                }
             }
 
             if (!runSubdivision) {

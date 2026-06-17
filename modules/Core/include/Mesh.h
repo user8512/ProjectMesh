@@ -27,6 +27,18 @@ struct MeshSubdivisionTiming {
     uint32_t pipelineDepth = 0;
 };
 
+struct MeshSmoothingTiming {
+    double totalMs = 0.0;
+    double buildBoundaryMs = 0.0;
+    double computeCellCentroidsMs = 0.0;
+    double aabbClusteringMs = 0.0;
+    double buildBlocksMs = 0.0;
+    double smoothMs = 0.0;
+    double mergeMs = 0.0;
+    uint32_t processedBlocks = 0;
+    uint32_t iterations = 0;
+};
+
 // 全局体网格容器。
 //
 // 主存储形式始终是“点坐标 + 六面体顶点索引”，与 .mesh 文件结构一致，
@@ -57,6 +69,18 @@ public:
     Mesh catmullClarkSubdivideGpu(std::vector<RawMeshBlock> rawBlocks,
                                   MeshSubdivisionTiming* timing) const;
     MeshSubdivisionWithBoundary catmullClarkSubdivideGpuWithBoundary(MeshSubdivisionTiming* timing = nullptr) const;
+    Mesh laplacianSmoothCpu(uint32_t iterations = 1,
+                            float lambda = 0.5f,
+                            bool preserveBoundary = true,
+                            MeshSmoothingTiming* timing = nullptr) const;
+    Mesh laplacianSmoothGpu(uint32_t iterations = 1,
+                            float lambda = 0.5f,
+                            bool preserveBoundary = true,
+                            MeshSmoothingTiming* timing = nullptr) const;
+    Mesh caeOptimizeCpu(uint32_t iterations = 1,
+                        float lambda = 0.5f,
+                        bool preserveBoundary = true,
+                        MeshSmoothingTiming* timing = nullptr) const;
     void clear();
     void printSummary() const;
 
@@ -77,6 +101,15 @@ private:
                                    MeshSubdivisionTiming* timing,
                                    std::vector<RawMeshBlock>* precomputedBlocks = nullptr,
                                    std::vector<std::array<uint32_t, 4>>* boundaryFaces = nullptr) const;
+    Mesh laplacianSmoothImpl(bool useGpu,
+                             uint32_t iterations,
+                             float lambda,
+                             bool preserveBoundary,
+                             MeshSmoothingTiming* timing) const;
+    Mesh caeOptimizeImpl(uint32_t iterations,
+                         float lambda,
+                         bool preserveBoundary,
+                         MeshSmoothingTiming* timing) const;
 };
 
 struct MeshSubdivisionWithBoundary {
