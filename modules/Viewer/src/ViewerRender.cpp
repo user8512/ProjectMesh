@@ -133,6 +133,10 @@ glm::vec3 colorForFace(const SourceFace& face, const std::vector<float>* cellSca
     return qualityColor((*cellScalars)[face.sourceCell]);
 }
 
+bool cellPassesMask(uint32_t cellId, const std::vector<uint8_t>* cellMask) {
+    return cellMask == nullptr || (cellId < cellMask->size() && (*cellMask)[cellId] != 0);
+}
+
 std::vector<WorkRange> makeWorkRanges(std::size_t count, std::size_t minItemsPerThread) {
     if (count == 0) {
         return {};
@@ -369,7 +373,8 @@ void rebuildRenderMesh(const RenderSource& source,
                        const ClipPlane& clip,
                        RenderMesh& render,
                        std::vector<uint8_t>& visibleCells,
-                       const std::vector<float>* cellScalars) {
+                       const std::vector<float>* cellScalars,
+                       const std::vector<uint8_t>* cellMask) {
     render.vertices.clear();
     render.triangleIndices.clear();
     render.lineIndices.clear();
@@ -399,8 +404,11 @@ void rebuildRenderMesh(const RenderSource& source,
             uint32_t localVisibleCells = 0;
             for (std::size_t cellId = begin; cellId < end; ++cellId) {
                 const MeshBlock::Hex& cell = cells[cellId];
-                bool visible = true;
+                bool visible = cellPassesMask(static_cast<uint32_t>(cellId), cellMask);
                 for (uint32_t v : cell) {
+                    if (!visible) {
+                        break;
+                    }
                     const float signedDistance = glm::dot(source.positions[v] - meshCenter, clip.normal) - clip.offset;
                     if (signedDistance < 0.0f) {
                         visible = false;
@@ -417,8 +425,18 @@ void rebuildRenderMesh(const RenderSource& source,
             render.visibleCells += count;
         }
     } else {
-        visibleCells.clear();
-        render.visibleCells = hasCells ? static_cast<uint32_t>(source.cells->size()) : 0;
+        if (hasCells && cellMask != nullptr) {
+            visibleCells.assign(source.cells->size(), 0);
+            for (std::size_t cellId = 0; cellId < source.cells->size(); ++cellId) {
+                if (cellPassesMask(static_cast<uint32_t>(cellId), cellMask)) {
+                    visibleCells[cellId] = 1;
+                    ++render.visibleCells;
+                }
+            }
+        } else {
+            visibleCells.clear();
+            render.visibleCells = hasCells ? static_cast<uint32_t>(source.cells->size()) : 0;
+        }
     }
 
     const auto visibleIncidentCountForFace = [&](const SourceFace& face) {
@@ -430,6 +448,18 @@ void rebuildRenderMesh(const RenderSource& source,
                 if (visibleIncidentCount > 1) {
                     break;
                 }
+            }
+        } else if (cellMask != nullptr) {
+            if (!source.faceCells.empty()) {
+                for (uint32_t i = 0; i < face.incidentCount; ++i) {
+                    const uint32_t cellId = source.faceCells[face.incidentOffset + i];
+                    visibleIncidentCount += cellPassesMask(cellId, cellMask) ? 1u : 0u;
+                    if (visibleIncidentCount > 1) {
+                        break;
+                    }
+                }
+            } else if (face.sourceCell != std::numeric_limits<uint32_t>::max()) {
+                visibleIncidentCount = cellPassesMask(face.sourceCell, cellMask) ? 1u : 0u;
             }
         } else {
             visibleIncidentCount = face.incidentCount;
@@ -528,7 +558,8 @@ void rebuildLargeClipRenderMesh(const RenderSource& surfaceSource,
                                 const std::vector<MeshBlock::Hex>& cells,
                                 const ClipPlane& clip,
                                 RenderMesh& render,
-                                const std::vector<float>* cellScalars) {
+                                const std::vector<float>* cellScalars,
+                                const std::vector<uint8_t>* cellMask) {
     render.vertices.clear();
     render.triangleIndices.clear();
     render.lineIndices.clear();
@@ -571,6 +602,9 @@ void rebuildLargeClipRenderMesh(const RenderSource& surfaceSource,
         localCandidates.reserve((end - begin) / 8);
         uint32_t localVisibleCells = 0;
         for (std::size_t cellId = begin; cellId < end; ++cellId) {
+            if (!cellPassesMask(static_cast<uint32_t>(cellId), cellMask)) {
+                continue;
+            }
             const MeshBlock::Hex& cell = cells[cellId];
             std::array<float, 8> distances{};
             bool allFront = true;
@@ -630,6 +664,9 @@ void rebuildLargeClipRenderMesh(const RenderSource& surfaceSource,
             std::vector<VisibleFaceSource>& out = localVisibleFaces[rangeId];
             out.reserve((end - begin) / 8);
             for (std::size_t cellId = begin; cellId < end; ++cellId) {
+                if (!cellPassesMask(static_cast<uint32_t>(cellId), cellMask)) {
+                    continue;
+                }
                 const MeshBlock::Hex& cell = cells[cellId];
                 bool allFront = true;
                 for (uint32_t vertexId : cell) {

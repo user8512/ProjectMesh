@@ -95,6 +95,8 @@ struct ViewerState {
     glm::vec3 wireColor = glm::vec3(0.0f);
     bool qualityEnabled = false;
     QualityMetric activeQualityMetric = QualityMetric::None;
+    bool qualityThresholdEnabled = false;
+    float qualityThreshold = 0.5f;
     bool smoothBoundary = false;
     std::string operationStatus = "Ready";
 };
@@ -217,6 +219,34 @@ void resetDisplaySettings(ViewerState& state) {
     state.wireColor = glm::vec3(0.0f);
     state.qualityEnabled = false;
     state.activeQualityMetric = QualityMetric::None;
+    state.qualityThresholdEnabled = false;
+    state.qualityThreshold = 0.5f;
+}
+
+float defaultQualityThreshold(QualityMetric metric) {
+    switch (metric) {
+    case QualityMetric::AspectRatio:
+        return 3.0f;
+    case QualityMetric::ScaledJacobian:
+    case QualityMetric::Skewness:
+        return 0.5f;
+    case QualityMetric::None:
+    default:
+        return 0.5f;
+    }
+}
+
+bool isWorseThanQualityThreshold(QualityMetric metric, float rawValue, float threshold) {
+    switch (metric) {
+    case QualityMetric::ScaledJacobian:
+        return rawValue < threshold;
+    case QualityMetric::AspectRatio:
+    case QualityMetric::Skewness:
+        return rawValue > threshold;
+    case QualityMetric::None:
+    default:
+        return false;
+    }
 }
 
 void retargetCameraToBounds(ViewerState& state, const Bounds& bounds) {
@@ -1063,6 +1093,7 @@ int main(int argc, char** argv) {
         bool hasScaledJacobian = false;
         bool hasAspectRatio = false;
         bool hasSkewness = false;
+        std::vector<uint8_t> qualityThresholdMask;
 
         auto clearQualityCache = [&]() {
             scaledJacobian = {};
@@ -1071,13 +1102,87 @@ int main(int argc, char** argv) {
             hasScaledJacobian = false;
             hasAspectRatio = false;
             hasSkewness = false;
+            qualityThresholdMask.clear();
+            state.qualityThresholdEnabled = false;
+        };
+
+        auto activeQualityRawValues = [&]() -> const std::vector<float>* {
+            if (!state.qualityEnabled) {
+                return nullptr;
+            }
+            if (state.activeQualityMetric == QualityMetric::ScaledJacobian && hasScaledJacobian) {
+                return &scaledJacobian.rawValues;
+            }
+            if (state.activeQualityMetric == QualityMetric::AspectRatio && hasAspectRatio) {
+                return &aspectRatio.rawValues;
+            }
+            if (state.activeQualityMetric == QualityMetric::Skewness && hasSkewness) {
+                return &skewness.rawValues;
+            }
+            return nullptr;
+        };
+
+        auto activeQualityDisplayValues = [&]() -> const std::vector<float>* {
+            if (!state.qualityEnabled) {
+                return nullptr;
+            }
+            if (state.activeQualityMetric == QualityMetric::ScaledJacobian && hasScaledJacobian) {
+                return &scaledJacobian.values;
+            }
+            if (state.activeQualityMetric == QualityMetric::AspectRatio && hasAspectRatio) {
+                return &aspectRatio.values;
+            }
+            if (state.activeQualityMetric == QualityMetric::Skewness && hasSkewness) {
+                return &skewness.values;
+            }
+            return nullptr;
+        };
+
+        auto refreshQualityThresholdMask = [&]() -> const std::vector<uint8_t>* {
+            if (!state.qualityThresholdEnabled || state.activeQualityMetric == QualityMetric::None) {
+                qualityThresholdMask.clear();
+                return nullptr;
+            }
+            const std::vector<float>* rawValues = activeQualityRawValues();
+            if (rawValues == nullptr) {
+                qualityThresholdMask.clear();
+                return nullptr;
+            }
+            qualityThresholdMask.assign(rawValues->size(), 0);
+            for (std::size_t cellId = 0; cellId < rawValues->size(); ++cellId) {
+                qualityThresholdMask[cellId] = isWorseThanQualityThreshold(
+                    state.activeQualityMetric,
+                    (*rawValues)[cellId],
+                    state.qualityThreshold) ? 1u : 0u;
+            }
+            return &qualityThresholdMask;
+        };
+
+        auto ensureThresholdClipSource = [&]() {
+            if (clipSource.positions.empty() || clipSource.cells != &document.mesh().cells()) {
+                clipSource = buildRenderSource(
+                    document.mesh().positions(),
+                    document.mesh().cells(),
+                    RenderSourceMode::FullClipping);
+            }
         };
 
         auto applyQualityValues = [&](const std::vector<float>& values) {
             state.surfaceColor = glm::vec3(1.0f);
+            const std::vector<uint8_t>* thresholdMask = refreshQualityThresholdMask();
             if (state.enableClip) {
                 const ClipPlane qualityClip = makeActiveClipPlane(state, renderSource.bounds);
-                if (shouldUseLargeClipPath(document.mesh())) {
+                if (thresholdMask != nullptr) {
+                    ensureThresholdClipSource();
+                    rebuildRenderMesh(
+                        clipSource,
+                        qualityClip,
+                        render,
+                        visibleCells,
+                        &values,
+                        thresholdMask);
+                    updateGpuMesh(gpu, render);
+                } else if (shouldUseLargeClipPath(document.mesh())) {
                     if (gpuClipperAvailable) {
                         destroyGpuClipper(gpuClipper);
                         gpuClipperAvailable = false;
@@ -1090,6 +1195,7 @@ int main(int argc, char** argv) {
                         qualityClip,
                         render,
                         &values);
+                    updateGpuMesh(gpu, render);
                 } else {
                     ensureClipResources(document.mesh(), clipSource, gpuClipper, gpuClipperAvailable);
                     if (gpuClipperAvailable) {
@@ -1110,11 +1216,16 @@ int main(int argc, char** argv) {
                     }
                 }
             } else {
-                renderSource = buildRenderSource(
-                    document.mesh().positions(),
-                    document.mesh().cells(),
-                    RenderSourceMode::SurfaceOnly);
-                rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells, &values);
+                if (thresholdMask != nullptr) {
+                    ensureThresholdClipSource();
+                    rebuildRenderMesh(clipSource, ClipPlane{}, render, visibleCells, &values, thresholdMask);
+                } else {
+                    renderSource = buildRenderSource(
+                        document.mesh().positions(),
+                        document.mesh().cells(),
+                        RenderSourceMode::SurfaceOnly);
+                    rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells, &values);
+                }
                 updateGpuMesh(gpu, render);
             }
         };
@@ -1710,6 +1821,8 @@ int main(int argc, char** argv) {
                         state.qualityEnabled = qualityEnabled;
                         if (!state.qualityEnabled) {
                             state.activeQualityMetric = QualityMetric::None;
+                            state.qualityThresholdEnabled = false;
+                            qualityThresholdMask.clear();
                             if (!state.enableClip) {
                                 rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
                                 updateGpuMesh(gpu, render);
@@ -1720,6 +1833,8 @@ int main(int argc, char** argv) {
                     } catch (const std::exception& e) {
                         state.qualityEnabled = false;
                         state.activeQualityMetric = QualityMetric::None;
+                        state.qualityThresholdEnabled = false;
+                        qualityThresholdMask.clear();
                         state.operationStatus = std::string("Quality failed: ") + e.what();
                         std::cerr << state.operationStatus << '\n';
                     }
@@ -1746,6 +1861,9 @@ int main(int argc, char** argv) {
                                     hasScaledJacobian = true;
                                 }
 
+                                if (state.activeQualityMetric != QualityMetric::ScaledJacobian) {
+                                    state.qualityThreshold = defaultQualityThreshold(QualityMetric::ScaledJacobian);
+                                }
                                 state.activeQualityMetric = QualityMetric::ScaledJacobian;
                                 applyQualityValues(scaledJacobian.values);
 
@@ -1795,6 +1913,9 @@ int main(int argc, char** argv) {
                                     hasSkewness = true;
                                 }
 
+                                if (state.activeQualityMetric != QualityMetric::Skewness) {
+                                    state.qualityThreshold = defaultQualityThreshold(QualityMetric::Skewness);
+                                }
                                 state.activeQualityMetric = QualityMetric::Skewness;
                                 applyQualityValues(skewness.values);
 
@@ -1827,6 +1948,9 @@ int main(int argc, char** argv) {
                                     hasAspectRatio = true;
                                 }
 
+                                if (state.activeQualityMetric != QualityMetric::AspectRatio) {
+                                    state.qualityThreshold = defaultQualityThreshold(QualityMetric::AspectRatio);
+                                }
                                 state.activeQualityMetric = QualityMetric::AspectRatio;
                                 applyQualityValues(aspectRatio.values);
 
@@ -1846,6 +1970,44 @@ int main(int argc, char** argv) {
                             }
                         }
                         ImGui::EndCombo();
+                    }
+                    if (state.activeQualityMetric != QualityMetric::None && activeQualityRawValues() != nullptr) {
+                        bool thresholdEnabled = state.qualityThresholdEnabled;
+                        if (ImGui::Checkbox("Quality threshold", &thresholdEnabled)) {
+                            try {
+                                state.qualityThresholdEnabled = thresholdEnabled;
+                                const std::vector<float>* values = activeQualityDisplayValues();
+                                if (values != nullptr) {
+                                    applyQualityValues(*values);
+                                }
+                                lastClipKey = ClipCacheKey{false, 999999.0f, glm::vec3(0.0f)};
+                            } catch (const std::exception& e) {
+                                state.qualityThresholdEnabled = false;
+                                qualityThresholdMask.clear();
+                                state.operationStatus = std::string("Quality threshold failed: ") + e.what();
+                                std::cerr << state.operationStatus << '\n';
+                            }
+                        }
+                        if (state.qualityThresholdEnabled) {
+                            ImGui::SameLine();
+                            ImGui::SetNextItemWidth(120.0f);
+                            if (ImGui::InputFloat("##QualityThresholdValue",
+                                                  &state.qualityThreshold,
+                                                  0.01f,
+                                                  0.1f,
+                                                  "%.4f")) {
+                                try {
+                                    const std::vector<float>* values = activeQualityDisplayValues();
+                                    if (values != nullptr) {
+                                        applyQualityValues(*values);
+                                    }
+                                    lastClipKey = ClipCacheKey{false, 999999.0f, glm::vec3(0.0f)};
+                                } catch (const std::exception& e) {
+                                    state.operationStatus = std::string("Quality threshold failed: ") + e.what();
+                                    std::cerr << state.operationStatus << '\n';
+                                }
+                            }
+                        }
                     }
                 }
                 if (qualityDisabled) {
@@ -1947,20 +2109,22 @@ int main(int argc, char** argv) {
                 ? makeActiveClipPlane(state, renderSource.bounds)
                 : ClipPlane{};
             const ClipCacheKey currentClipKey = makeClipCacheKey(currentClip);
-            const std::vector<float>* activeCellScalars = nullptr;
-            if (state.qualityEnabled) {
-                if (state.activeQualityMetric == QualityMetric::ScaledJacobian && hasScaledJacobian) {
-                    activeCellScalars = &scaledJacobian.values;
-                } else if (state.activeQualityMetric == QualityMetric::AspectRatio && hasAspectRatio) {
-                    activeCellScalars = &aspectRatio.values;
-                } else if (state.activeQualityMetric == QualityMetric::Skewness && hasSkewness) {
-                    activeCellScalars = &skewness.values;
-                }
-            }
+            const std::vector<float>* activeCellScalars = activeQualityDisplayValues();
+            const std::vector<uint8_t>* activeCellMask = refreshQualityThresholdMask();
             if (clipCacheChanged(lastClipKey, currentClipKey)) {
                 try {
                     if (currentClip.enabled) {
-                        if (shouldUseLargeClipPath(document.mesh())) {
+                        if (activeCellMask != nullptr) {
+                            ensureThresholdClipSource();
+                            rebuildRenderMesh(
+                                clipSource,
+                                currentClip,
+                                render,
+                                visibleCells,
+                                activeCellScalars,
+                                activeCellMask);
+                            updateGpuMesh(gpu, render);
+                        } else if (shouldUseLargeClipPath(document.mesh())) {
                             if (gpuClipperAvailable) {
                                 destroyGpuClipper(gpuClipper);
                                 gpuClipperAvailable = false;
@@ -1984,7 +2148,18 @@ int main(int argc, char** argv) {
                             }
                         }
                     } else {
-                        rebuildRenderMesh(renderSource, currentClip, render, visibleCells, activeCellScalars);
+                        if (activeCellMask != nullptr) {
+                            ensureThresholdClipSource();
+                            rebuildRenderMesh(
+                                clipSource,
+                                currentClip,
+                                render,
+                                visibleCells,
+                                activeCellScalars,
+                                activeCellMask);
+                        } else {
+                            rebuildRenderMesh(renderSource, currentClip, render, visibleCells, activeCellScalars);
+                        }
                         updateGpuMesh(gpu, render);
                     }
                     lastClipKey = currentClipKey;
