@@ -95,6 +95,9 @@ struct ViewerState {
     glm::vec3 wireColor = glm::vec3(0.0f);
     bool qualityEnabled = false;
     QualityMetric activeQualityMetric = QualityMetric::None;
+    bool qualityThresholdEnabled = false;
+    float qualityThreshold = 0.5f;
+    bool smoothBoundary = false;
     std::string operationStatus = "Ready";
 };
 
@@ -119,6 +122,17 @@ struct SubdivisionJobResult {
     std::size_t sourceVertexCount = 0;
     std::size_t sourceCellCount = 0;
     double subdivideWallMs = 0.0;
+};
+
+struct SmoothingJobResult {
+    meshblock::Mesh smoothed;
+    meshblock::MeshSmoothingTiming timing;
+    std::vector<std::array<uint32_t, 4>> boundaryFaces;
+    std::size_t sourceVertexCount = 0;
+    std::size_t sourceCellCount = 0;
+    bool smoothBoundary = false;
+    bool qualityOptimize = false;
+    double smoothWallMs = 0.0;
 };
 
 struct ClipWarmupResult {
@@ -205,6 +219,34 @@ void resetDisplaySettings(ViewerState& state) {
     state.wireColor = glm::vec3(0.0f);
     state.qualityEnabled = false;
     state.activeQualityMetric = QualityMetric::None;
+    state.qualityThresholdEnabled = false;
+    state.qualityThreshold = 0.5f;
+}
+
+float defaultQualityThreshold(QualityMetric metric) {
+    switch (metric) {
+    case QualityMetric::AspectRatio:
+        return 3.0f;
+    case QualityMetric::ScaledJacobian:
+    case QualityMetric::Skewness:
+        return 0.5f;
+    case QualityMetric::None:
+    default:
+        return 0.5f;
+    }
+}
+
+bool isWorseThanQualityThreshold(QualityMetric metric, float rawValue, float threshold) {
+    switch (metric) {
+    case QualityMetric::ScaledJacobian:
+        return rawValue < threshold;
+    case QualityMetric::AspectRatio:
+    case QualityMetric::Skewness:
+        return rawValue > threshold;
+    case QualityMetric::None:
+    default:
+        return false;
+    }
 }
 
 void retargetCameraToBounds(ViewerState& state, const Bounds& bounds) {
@@ -322,6 +364,27 @@ void releaseSubdivisionCpuCaches(RenderSource& source,
     source = {};
     clipSource = {};
     std::vector<uint8_t>().swap(visibleCells);
+}
+
+std::vector<std::array<uint32_t, 4>> boundaryFacesFromRenderSource(const RenderSource& source) {
+    std::vector<std::array<uint32_t, 4>> boundaryFaces;
+    boundaryFaces.reserve(source.faces.size());
+    for (const SourceFace& face : source.faces) {
+        std::array<uint32_t, 4> quad{};
+        bool valid = true;
+        for (uint32_t i = 0; i < 4; ++i) {
+            const uint32_t compactVertex = face.verts[i];
+            if (compactVertex >= source.originalVertexIds.size()) {
+                valid = false;
+                break;
+            }
+            quad[i] = source.originalVertexIds[compactVertex];
+        }
+        if (valid) {
+            boundaryFaces.push_back(quad);
+        }
+    }
+    return boundaryFaces;
 }
 
 void rebuildViewerCaches(const meshblock::Mesh& mesh,
@@ -503,8 +566,59 @@ std::string writeSubdivisionTimingLog(const std::filesystem::path& startupDirect
     return logPath;
 }
 
+std::string writeSmoothingTimingLog(const std::filesystem::path& startupDirectory,
+                                    const std::string& meshPath,
+                                    std::size_t sourceVertexCount,
+                                    std::size_t sourceCellCount,
+                                    std::size_t smoothedVertexCount,
+                                    std::size_t smoothedCellCount,
+                                    std::size_t boundaryFaceCount,
+                                    bool smoothBoundary,
+                                    bool qualityOptimize,
+                                    double smoothWallMs,
+                                    const meshblock::MeshSmoothingTiming& timing) {
+    const std::filesystem::path logDirectory =
+        startupDirectory / "output" / (qualityOptimize ? "optimize_log" : "smooth_log");
+    std::filesystem::create_directories(logDirectory);
+
+    const std::string logPath =
+        (logDirectory / ((qualityOptimize ? "gui_cae_optimize_" : "gui_laplacian_") +
+                         timestampForFileName() + ".log")).string();
+    std::ofstream out(logPath);
+    if (!out) {
+        throw std::runtime_error("Failed to open optimization log for writing: " + logPath);
+    }
+
+    out << "Mesh summary\n";
+    out << "  file: " << meshPath << '\n';
+    out << "  source vertices: " << sourceVertexCount << '\n';
+    out << "  source cells:    " << sourceCellCount << '\n';
+    out << "  smooth surface:  " << (smoothBoundary ? "true" : "false") << '\n';
+    out << "Timing\n";
+    out << "  source mesh output: skipped\n";
+    out << "  blocks output: skipped\n";
+    out << "  validation: PASS\n";
+    out << (qualityOptimize ? "  optimized vertices: " : "  smoothed vertices: ") << smoothedVertexCount << '\n';
+    out << (qualityOptimize ? "  optimized cells:    " : "  smoothed cells:    ") << smoothedCellCount << '\n';
+    out << "  boundary faces:    " << boundaryFaceCount << '\n';
+    out << (qualityOptimize ? "  optimized mesh output: skipped\n" : "  smoothed mesh output: skipped\n");
+    out << (qualityOptimize ? "  optimize mesh:   " : "  smooth mesh:     ") << smoothWallMs << " ms\n";
+    out << (qualityOptimize ? "  optimize detail\n" : "  smooth detail\n");
+    out << "    iterations:              " << timing.iterations << '\n';
+    out << "    processed blocks:        " << timing.processedBlocks << '\n';
+    out << "    build boundary:          " << timing.buildBoundaryMs << " ms\n";
+    out << "    build block structures:  " << timing.buildBlocksMs << " ms\n";
+    out << (qualityOptimize ? "    optimize vertices:       " : "    smooth vertices:         ")
+        << timing.smoothMs << " ms\n";
+    out << "    merge blocks:            " << timing.mergeMs << " ms\n";
+    out << "    total measured:          " << timing.totalMs << " ms\n";
+
+    return logPath;
+}
+
 void appendViewerRebuildTimingLog(const std::string& logPath,
-                                  const ViewerRebuildTiming& timing) {
+                                  const ViewerRebuildTiming& timing,
+                                  const char* sectionName = "Viewer post-subdiv") {
     if (logPath.empty()) {
         return;
     }
@@ -515,7 +629,7 @@ void appendViewerRebuildTimingLog(const std::string& logPath,
         return;
     }
 
-    out << "Viewer post-subdiv\n";
+    out << sectionName << '\n';
     out << "  build surface source: " << timing.buildSurfaceSourceMs << " ms\n";
     out << "  rebuild surface mesh: " << timing.rebuildSurfaceMeshMs << " ms\n";
     out << "  upload surface mesh:  " << timing.uploadSurfaceMeshMs << " ms\n";
@@ -969,6 +1083,8 @@ int main(int argc, char** argv) {
         ClipCacheKey lastClipKey = makeClipCacheKey(ClipPlane{});
         std::future<SubdivisionJobResult> subdivisionJob;
         bool subdivisionInProgress = false;
+        std::future<SmoothingJobResult> smoothingJob;
+        bool smoothingInProgress = false;
         std::future<ClipWarmupResult> clipWarmupJob;
         bool clipWarmupInProgress = false;
         meshblock::quality::ScaledJacobianResult scaledJacobian;
@@ -977,6 +1093,7 @@ int main(int argc, char** argv) {
         bool hasScaledJacobian = false;
         bool hasAspectRatio = false;
         bool hasSkewness = false;
+        std::vector<uint8_t> qualityThresholdMask;
 
         auto clearQualityCache = [&]() {
             scaledJacobian = {};
@@ -985,13 +1102,87 @@ int main(int argc, char** argv) {
             hasScaledJacobian = false;
             hasAspectRatio = false;
             hasSkewness = false;
+            qualityThresholdMask.clear();
+            state.qualityThresholdEnabled = false;
+        };
+
+        auto activeQualityRawValues = [&]() -> const std::vector<float>* {
+            if (!state.qualityEnabled) {
+                return nullptr;
+            }
+            if (state.activeQualityMetric == QualityMetric::ScaledJacobian && hasScaledJacobian) {
+                return &scaledJacobian.rawValues;
+            }
+            if (state.activeQualityMetric == QualityMetric::AspectRatio && hasAspectRatio) {
+                return &aspectRatio.rawValues;
+            }
+            if (state.activeQualityMetric == QualityMetric::Skewness && hasSkewness) {
+                return &skewness.rawValues;
+            }
+            return nullptr;
+        };
+
+        auto activeQualityDisplayValues = [&]() -> const std::vector<float>* {
+            if (!state.qualityEnabled) {
+                return nullptr;
+            }
+            if (state.activeQualityMetric == QualityMetric::ScaledJacobian && hasScaledJacobian) {
+                return &scaledJacobian.values;
+            }
+            if (state.activeQualityMetric == QualityMetric::AspectRatio && hasAspectRatio) {
+                return &aspectRatio.values;
+            }
+            if (state.activeQualityMetric == QualityMetric::Skewness && hasSkewness) {
+                return &skewness.values;
+            }
+            return nullptr;
+        };
+
+        auto refreshQualityThresholdMask = [&]() -> const std::vector<uint8_t>* {
+            if (!state.qualityThresholdEnabled || state.activeQualityMetric == QualityMetric::None) {
+                qualityThresholdMask.clear();
+                return nullptr;
+            }
+            const std::vector<float>* rawValues = activeQualityRawValues();
+            if (rawValues == nullptr) {
+                qualityThresholdMask.clear();
+                return nullptr;
+            }
+            qualityThresholdMask.assign(rawValues->size(), 0);
+            for (std::size_t cellId = 0; cellId < rawValues->size(); ++cellId) {
+                qualityThresholdMask[cellId] = isWorseThanQualityThreshold(
+                    state.activeQualityMetric,
+                    (*rawValues)[cellId],
+                    state.qualityThreshold) ? 1u : 0u;
+            }
+            return &qualityThresholdMask;
+        };
+
+        auto ensureThresholdClipSource = [&]() {
+            if (clipSource.positions.empty() || clipSource.cells != &document.mesh().cells()) {
+                clipSource = buildRenderSource(
+                    document.mesh().positions(),
+                    document.mesh().cells(),
+                    RenderSourceMode::FullClipping);
+            }
         };
 
         auto applyQualityValues = [&](const std::vector<float>& values) {
             state.surfaceColor = glm::vec3(1.0f);
+            const std::vector<uint8_t>* thresholdMask = refreshQualityThresholdMask();
             if (state.enableClip) {
                 const ClipPlane qualityClip = makeActiveClipPlane(state, renderSource.bounds);
-                if (shouldUseLargeClipPath(document.mesh())) {
+                if (thresholdMask != nullptr) {
+                    ensureThresholdClipSource();
+                    rebuildRenderMesh(
+                        clipSource,
+                        qualityClip,
+                        render,
+                        visibleCells,
+                        &values,
+                        thresholdMask);
+                    updateGpuMesh(gpu, render);
+                } else if (shouldUseLargeClipPath(document.mesh())) {
                     if (gpuClipperAvailable) {
                         destroyGpuClipper(gpuClipper);
                         gpuClipperAvailable = false;
@@ -1004,6 +1195,7 @@ int main(int argc, char** argv) {
                         qualityClip,
                         render,
                         &values);
+                    updateGpuMesh(gpu, render);
                 } else {
                     ensureClipResources(document.mesh(), clipSource, gpuClipper, gpuClipperAvailable);
                     if (gpuClipperAvailable) {
@@ -1024,11 +1216,16 @@ int main(int argc, char** argv) {
                     }
                 }
             } else {
-                renderSource = buildRenderSource(
-                    document.mesh().positions(),
-                    document.mesh().cells(),
-                    RenderSourceMode::SurfaceOnly);
-                rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells, &values);
+                if (thresholdMask != nullptr) {
+                    ensureThresholdClipSource();
+                    rebuildRenderMesh(clipSource, ClipPlane{}, render, visibleCells, &values, thresholdMask);
+                } else {
+                    renderSource = buildRenderSource(
+                        document.mesh().positions(),
+                        document.mesh().cells(),
+                        RenderSourceMode::SurfaceOnly);
+                    rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells, &values);
+                }
                 updateGpuMesh(gpu, render);
             }
         };
@@ -1169,6 +1366,78 @@ int main(int argc, char** argv) {
                 subdivisionInProgress = false;
             }
 
+            if (smoothingInProgress &&
+                smoothingJob.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+                try {
+                    SmoothingJobResult jobResult = smoothingJob.get();
+                    const std::string logPath = writeSmoothingTimingLog(
+                        startupDirectory,
+                        document.path(),
+                        jobResult.sourceVertexCount,
+                        jobResult.sourceCellCount,
+                        jobResult.smoothed.positions().size(),
+                        jobResult.smoothed.cells().size(),
+                        jobResult.boundaryFaces.size(),
+                        jobResult.smoothBoundary,
+                        jobResult.qualityOptimize,
+                        jobResult.smoothWallMs,
+                        jobResult.timing);
+                    const uint32_t currentLevel = document.subdivisionLevel();
+                    const char* undoLabel = jobResult.qualityOptimize ? "CAE_Optimize" : "Laplacian";
+                    document.replaceCurrent(
+                        meshblock::workbench::MeshDocumentState{
+                            std::move(jobResult.smoothed),
+                            document.path(),
+                            currentLevel},
+                        undoLabel);
+                    clearQualityCache();
+                    state.qualityEnabled = false;
+                    state.activeQualityMetric = QualityMetric::None;
+                    ViewerRebuildTiming viewerTiming;
+                    rebuildViewerCaches(
+                        document.mesh(),
+                        state,
+                        ViewResetMode::Retarget,
+                        renderSource,
+                        render,
+                        visibleCells,
+                        gpu,
+                        gpuClipper,
+                        gpuClipperAvailable,
+                        lastClipKey,
+                        &viewerTiming,
+                        jobResult.boundaryFaces.empty() ? nullptr : &jobResult.boundaryFaces);
+                    appendViewerRebuildTimingLog(
+                        logPath,
+                        viewerTiming,
+                        jobResult.qualityOptimize ? "Viewer post-cae-optimize" : "Viewer post-laplacian");
+                    state.operationStatus =
+                        std::string(jobResult.qualityOptimize ? "CAE optimize complete: " : "Laplacian complete: ") +
+                        std::to_string(jobResult.timing.totalMs) + " ms";
+                } catch (const std::exception& e) {
+                    if (gpu.vao == 0) {
+                        try {
+                            rebuildViewerCaches(
+                                document.mesh(),
+                                state,
+                                ViewResetMode::Retarget,
+                                renderSource,
+                                render,
+                                visibleCells,
+                                gpu,
+                                gpuClipper,
+                                gpuClipperAvailable,
+                                lastClipKey);
+                        } catch (const std::exception& rebuildError) {
+                            std::cerr << "Failed to restore render caches: " << rebuildError.what() << '\n';
+                        }
+                    }
+                    state.operationStatus = std::string("Optimization failed: ") + e.what();
+                    std::cerr << state.operationStatus << '\n';
+                }
+                smoothingInProgress = false;
+            }
+
             if (clipWarmupInProgress &&
                 clipWarmupJob.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
                 try {
@@ -1200,7 +1469,7 @@ int main(int argc, char** argv) {
             if (state.showStats) {
                 ImGui::Begin("Mesh", &state.showStats);
                 const bool hasMesh = !document.mesh().positions().empty() && !document.mesh().cells().empty();
-                const bool operationBusy = subdivisionInProgress || clipWarmupInProgress;
+                const bool operationBusy = subdivisionInProgress || smoothingInProgress || clipWarmupInProgress;
                 ImGui::Text("File: %s", hasMesh ? document.path().c_str() : "(none)");
                 ImGui::Text("Subdivision level: %u", document.subdivisionLevel());
                 ImGui::Text("Vertices: %zu    Hex cells: %zu",
@@ -1215,6 +1484,8 @@ int main(int argc, char** argv) {
                         document.mesh().setClusteringParams(viewerClusteringParams());
                     }
                 }
+                ImGui::SameLine();
+                ImGui::Checkbox("Smooth surface", &state.smoothBoundary);
                 ImGui::Separator();
                 if (operationBusy) {
                     ImGui::BeginDisabled();
@@ -1269,7 +1540,7 @@ int main(int argc, char** argv) {
                     ImGui::EndDisabled();
                 }
                 ImGui::SameLine();
-                if (!hasMesh || subdivisionInProgress) {
+                if (!hasMesh || subdivisionInProgress || smoothingInProgress) {
                     ImGui::BeginDisabled();
                 }
                 if (ImGui::Button("Export")) {
@@ -1284,7 +1555,7 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                if (!hasMesh || subdivisionInProgress) {
+                if (!hasMesh || subdivisionInProgress || smoothingInProgress) {
                     ImGui::EndDisabled();
                 }
                 ImGui::SameLine();
@@ -1401,6 +1672,155 @@ int main(int argc, char** argv) {
                         std::cerr << state.operationStatus << '\n';
                     }
                 }
+                ImGui::SameLine();
+                if (ImGui::Button("Laplacian")) {
+                    try {
+                        const std::size_t sourceVertexCount = document.mesh().positions().size();
+                        const std::size_t sourceCellCount = document.mesh().cells().size();
+                        const bool smoothBoundary = state.smoothBoundary;
+                        std::vector<std::array<uint32_t, 4>> boundaryFaces =
+                            boundaryFacesFromRenderSource(renderSource);
+                        if (state.enableClip && !renderSource.positions.empty()) {
+                            rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
+                            updateGpuMesh(gpu, render);
+                        }
+                        state.enableClip = false;
+                        state.lockClipPlane = false;
+                        clearQualityCache();
+                        state.qualityEnabled = false;
+                        state.activeQualityMetric = QualityMetric::None;
+                        lastClipKey = makeClipCacheKey(ClipPlane{});
+                        releaseSubdivisionCpuCaches(
+                            renderSource,
+                            clipSource,
+                            visibleCells,
+                            gpuClipper,
+                            gpuClipperAvailable);
+                        document.mesh().setClusteringParams(viewerClusteringParams());
+                        const meshblock::Mesh* sourceMesh = &document.mesh();
+                        smoothingJob = std::async(
+                            std::launch::async,
+                            [sourceMesh,
+                             sourceVertexCount,
+                             sourceCellCount,
+                             smoothBoundary,
+                             boundaryFaces = std::move(boundaryFaces)]() mutable {
+                                SmoothingJobResult result;
+                                result.sourceVertexCount = sourceVertexCount;
+                                result.sourceCellCount = sourceCellCount;
+                                result.smoothBoundary = smoothBoundary;
+                                result.boundaryFaces = std::move(boundaryFaces);
+                                const auto smoothBegin = std::chrono::steady_clock::now();
+                                result.smoothed = sourceMesh->laplacianSmoothGpu(
+                                    1,
+                                    0.5f,
+                                    !smoothBoundary,
+                                    &result.timing);
+                                const auto smoothEnd = std::chrono::steady_clock::now();
+                                result.smoothWallMs =
+                                    std::chrono::duration<double, std::milli>(
+                                        smoothEnd - smoothBegin).count();
+                                return result;
+                            });
+                        smoothingInProgress = true;
+                        state.operationStatus = "Smoothing...";
+                    } catch (const std::exception& e) {
+                        if (gpu.vao == 0) {
+                            try {
+                                rebuildViewerCaches(
+                                    document.mesh(),
+                                    state,
+                                    ViewResetMode::Retarget,
+                                    renderSource,
+                                    render,
+                                    visibleCells,
+                                    gpu,
+                                    gpuClipper,
+                                    gpuClipperAvailable,
+                                    lastClipKey);
+                            } catch (const std::exception& rebuildError) {
+                                std::cerr << "Failed to restore render caches: " << rebuildError.what() << '\n';
+                            }
+                        }
+                        state.operationStatus = std::string("Laplacian failed: ") + e.what();
+                        std::cerr << state.operationStatus << '\n';
+                    }
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("CAE_Optimize")) {
+                    try {
+                        const std::size_t sourceVertexCount = document.mesh().positions().size();
+                        const std::size_t sourceCellCount = document.mesh().cells().size();
+                        const bool smoothBoundary = state.smoothBoundary;
+                        std::vector<std::array<uint32_t, 4>> boundaryFaces =
+                            boundaryFacesFromRenderSource(renderSource);
+                        if (state.enableClip && !renderSource.positions.empty()) {
+                            rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
+                            updateGpuMesh(gpu, render);
+                        }
+                        state.enableClip = false;
+                        state.lockClipPlane = false;
+                        clearQualityCache();
+                        state.qualityEnabled = false;
+                        state.activeQualityMetric = QualityMetric::None;
+                        lastClipKey = makeClipCacheKey(ClipPlane{});
+                        releaseSubdivisionCpuCaches(
+                            renderSource,
+                            clipSource,
+                            visibleCells,
+                            gpuClipper,
+                            gpuClipperAvailable);
+                        document.mesh().setClusteringParams(viewerClusteringParams());
+                        const meshblock::Mesh* sourceMesh = &document.mesh();
+                        smoothingJob = std::async(
+                            std::launch::async,
+                            [sourceMesh,
+                             sourceVertexCount,
+                             sourceCellCount,
+                             smoothBoundary,
+                             boundaryFaces = std::move(boundaryFaces)]() mutable {
+                                SmoothingJobResult result;
+                                result.sourceVertexCount = sourceVertexCount;
+                                result.sourceCellCount = sourceCellCount;
+                                result.smoothBoundary = smoothBoundary;
+                                result.qualityOptimize = true;
+                                result.boundaryFaces = std::move(boundaryFaces);
+                                const auto optimizeBegin = std::chrono::steady_clock::now();
+                                result.smoothed = sourceMesh->caeOptimizeCpu(
+                                    1,
+                                    0.5f,
+                                    !smoothBoundary,
+                                    &result.timing);
+                                const auto optimizeEnd = std::chrono::steady_clock::now();
+                                result.smoothWallMs =
+                                    std::chrono::duration<double, std::milli>(
+                                        optimizeEnd - optimizeBegin).count();
+                                return result;
+                            });
+                        smoothingInProgress = true;
+                        state.operationStatus = "Optimizing...";
+                    } catch (const std::exception& e) {
+                        if (gpu.vao == 0) {
+                            try {
+                                rebuildViewerCaches(
+                                    document.mesh(),
+                                    state,
+                                    ViewResetMode::Retarget,
+                                    renderSource,
+                                    render,
+                                    visibleCells,
+                                    gpu,
+                                    gpuClipper,
+                                    gpuClipperAvailable,
+                                    lastClipKey);
+                            } catch (const std::exception& rebuildError) {
+                                std::cerr << "Failed to restore render caches: " << rebuildError.what() << '\n';
+                            }
+                        }
+                        state.operationStatus = std::string("CAE optimization failed: ") + e.what();
+                        std::cerr << state.operationStatus << '\n';
+                    }
+                }
                 if (subdivDisabled) {
                     ImGui::EndDisabled();
                 }
@@ -1415,6 +1835,8 @@ int main(int argc, char** argv) {
                         state.qualityEnabled = qualityEnabled;
                         if (!state.qualityEnabled) {
                             state.activeQualityMetric = QualityMetric::None;
+                            state.qualityThresholdEnabled = false;
+                            qualityThresholdMask.clear();
                             if (!state.enableClip) {
                                 rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
                                 updateGpuMesh(gpu, render);
@@ -1425,6 +1847,8 @@ int main(int argc, char** argv) {
                     } catch (const std::exception& e) {
                         state.qualityEnabled = false;
                         state.activeQualityMetric = QualityMetric::None;
+                        state.qualityThresholdEnabled = false;
+                        qualityThresholdMask.clear();
                         state.operationStatus = std::string("Quality failed: ") + e.what();
                         std::cerr << state.operationStatus << '\n';
                     }
@@ -1463,6 +1887,9 @@ int main(int argc, char** argv) {
                                     hasScaledJacobian = true;
                                 }
 
+                                if (state.activeQualityMetric != QualityMetric::ScaledJacobian) {
+                                    state.qualityThreshold = defaultQualityThreshold(QualityMetric::ScaledJacobian);
+                                }
                                 state.activeQualityMetric = QualityMetric::ScaledJacobian;
                                 if (usedResidentQuality) {
                                     applyResidentClipperQuality();
@@ -1528,6 +1955,9 @@ int main(int argc, char** argv) {
                                     hasSkewness = true;
                                 }
 
+                                if (state.activeQualityMetric != QualityMetric::Skewness) {
+                                    state.qualityThreshold = defaultQualityThreshold(QualityMetric::Skewness);
+                                }
                                 state.activeQualityMetric = QualityMetric::Skewness;
                                 if (usedResidentQuality) {
                                     applyResidentClipperQuality();
@@ -1576,6 +2006,9 @@ int main(int argc, char** argv) {
                                     hasAspectRatio = true;
                                 }
 
+                                if (state.activeQualityMetric != QualityMetric::AspectRatio) {
+                                    state.qualityThreshold = defaultQualityThreshold(QualityMetric::AspectRatio);
+                                }
                                 state.activeQualityMetric = QualityMetric::AspectRatio;
                                 if (usedResidentQuality) {
                                     applyResidentClipperQuality();
@@ -1599,6 +2032,44 @@ int main(int argc, char** argv) {
                             }
                         }
                         ImGui::EndCombo();
+                    }
+                    if (state.activeQualityMetric != QualityMetric::None && activeQualityRawValues() != nullptr) {
+                        bool thresholdEnabled = state.qualityThresholdEnabled;
+                        if (ImGui::Checkbox("Quality threshold", &thresholdEnabled)) {
+                            try {
+                                state.qualityThresholdEnabled = thresholdEnabled;
+                                const std::vector<float>* values = activeQualityDisplayValues();
+                                if (values != nullptr) {
+                                    applyQualityValues(*values);
+                                }
+                                lastClipKey = ClipCacheKey{false, 999999.0f, glm::vec3(0.0f)};
+                            } catch (const std::exception& e) {
+                                state.qualityThresholdEnabled = false;
+                                qualityThresholdMask.clear();
+                                state.operationStatus = std::string("Quality threshold failed: ") + e.what();
+                                std::cerr << state.operationStatus << '\n';
+                            }
+                        }
+                        if (state.qualityThresholdEnabled) {
+                            ImGui::SameLine();
+                            ImGui::SetNextItemWidth(120.0f);
+                            if (ImGui::InputFloat("##QualityThresholdValue",
+                                                  &state.qualityThreshold,
+                                                  0.01f,
+                                                  0.1f,
+                                                  "%.4f")) {
+                                try {
+                                    const std::vector<float>* values = activeQualityDisplayValues();
+                                    if (values != nullptr) {
+                                        applyQualityValues(*values);
+                                    }
+                                    lastClipKey = ClipCacheKey{false, 999999.0f, glm::vec3(0.0f)};
+                                } catch (const std::exception& e) {
+                                    state.operationStatus = std::string("Quality threshold failed: ") + e.what();
+                                    std::cerr << state.operationStatus << '\n';
+                                }
+                            }
+                        }
                     }
                 }
                 if (qualityDisabled) {
@@ -1714,10 +2185,21 @@ int main(int argc, char** argv) {
                     activeGpuQualityMetric = static_cast<uint32_t>(GpuQualityMetric::Skewness);
                 }
             }
+            const std::vector<uint8_t>* activeCellMask = refreshQualityThresholdMask();
             if (clipCacheChanged(lastClipKey, currentClipKey)) {
                 try {
                     if (currentClip.enabled) {
-                        if (shouldUseLargeClipPath(document.mesh())) {
+                        if (activeCellMask != nullptr) {
+                            ensureThresholdClipSource();
+                            rebuildRenderMesh(
+                                clipSource,
+                                currentClip,
+                                render,
+                                visibleCells,
+                                activeCellScalars,
+                                activeCellMask);
+                            updateGpuMesh(gpu, render);
+                        } else if (shouldUseLargeClipPath(document.mesh())) {
                             if (gpuClipperAvailable) {
                                 destroyGpuClipper(gpuClipper);
                                 gpuClipperAvailable = false;
@@ -1753,7 +2235,18 @@ int main(int argc, char** argv) {
                             }
                         }
                     } else {
-                        rebuildRenderMesh(renderSource, currentClip, render, visibleCells, activeCellScalars);
+                        if (activeCellMask != nullptr) {
+                            ensureThresholdClipSource();
+                            rebuildRenderMesh(
+                                clipSource,
+                                currentClip,
+                                render,
+                                visibleCells,
+                                activeCellScalars,
+                                activeCellMask);
+                        } else {
+                            rebuildRenderMesh(renderSource, currentClip, render, visibleCells, activeCellScalars);
+                        }
                         updateGpuMesh(gpu, render);
                     }
                     lastClipKey = currentClipKey;

@@ -343,7 +343,7 @@ def parse_timing(output):
 
 def user_compute_wall_ms(executable_wall_ms, timings):
     excluded = 0.0
-    for key in ("write subdivided mesh", "write source mesh", "write blocks"):
+    for key in ("write subdivided mesh", "write smoothed mesh", "write source mesh", "write blocks"):
         value = timings.get(key)
         if value is not None:
             excluded += value
@@ -355,6 +355,7 @@ def user_compute_wall_ms(executable_wall_ms, timings):
 def parse_mesh_sizes(output):
     mesh_size = {}
     subdivided_size = {}
+    smoothed_size = {}
     for line in output.splitlines():
         stripped = line.strip()
         if stripped.startswith("source vertices:"):
@@ -365,7 +366,11 @@ def parse_mesh_sizes(output):
             subdivided_size["vertices"] = int(stripped.split(":", 1)[1].strip())
         elif stripped.startswith("subdivided cells:"):
             subdivided_size["cells"] = int(stripped.split(":", 1)[1].strip())
-    return mesh_size, subdivided_size
+        elif stripped.startswith("smoothed vertices:"):
+            smoothed_size["vertices"] = int(stripped.split(":", 1)[1].strip())
+        elif stripped.startswith("smoothed cells:"):
+            smoothed_size["cells"] = int(stripped.split(":", 1)[1].strip())
+    return mesh_size, subdivided_size, smoothed_size
 
 
 def single_level_user_timing_ms(timings):
@@ -393,7 +398,7 @@ def print_memory_summary(memory_metrics):
     print(f"  samples: {memory_metrics.get('samples', 0)}")
 
 
-def print_concise_timing(mesh_size, subdivided_size, timings, wall_timings, detail_path, memory_metrics=None):
+def print_concise_timing(mesh_size, subdivided_size, smoothed_size, timings, wall_timings, detail_path, memory_metrics=None):
     if mesh_size:
         print("Mesh")
         if "vertices" in mesh_size:
@@ -406,8 +411,14 @@ def print_concise_timing(mesh_size, subdivided_size, timings, wall_timings, deta
             print(f"  vertices: {subdivided_size['vertices']}")
         if "cells" in subdivided_size:
             print(f"  cells: {subdivided_size['cells']}")
+    if smoothed_size:
+        print("Smoothed Mesh")
+        if "vertices" in smoothed_size:
+            print(f"  vertices: {smoothed_size['vertices']}")
+        if "cells" in smoothed_size:
+            print(f"  cells: {smoothed_size['cells']}")
     print("Timing")
-    for key in ("read mesh", "clustering", "subdivide mesh"):
+    for key in ("read mesh", "clustering", "smooth mesh", "subdivide mesh"):
         value = timings.get(key)
         if value is not None:
             print(f"  {key}: {value} ms")
@@ -476,6 +487,33 @@ def main():
         help="Write the subdivided global mesh under output/.",
     )
     parser.add_argument(
+        "--profile-smooth",
+        action="store_true",
+        help="Run Laplacian smoothing timing on the input mesh.",
+    )
+    parser.add_argument(
+        "--write-smooth",
+        action="store_true",
+        help="Write the smoothed global mesh under output/.",
+    )
+    parser.add_argument(
+        "--smooth-iterations",
+        type=int,
+        default=1,
+        help="Number of Laplacian smoothing iterations.",
+    )
+    parser.add_argument(
+        "--smooth-lambda",
+        type=float,
+        default=0.5,
+        help="Laplacian smoothing relaxation factor.",
+    )
+    parser.add_argument(
+        "--smooth-move-boundary",
+        action="store_true",
+        help="Move physical boundary vertices during smoothing. Defaults to preserving them.",
+    )
+    parser.add_argument(
         "--write-source",
         action="store_true",
         help="Write source.mesh. Disabled by default because it is output overhead, not compute time.",
@@ -536,6 +574,7 @@ def main():
     blocks_dir = output_root / "blocks"
     output_mesh = output_root / "source.mesh"
     subdiv_mesh = output_root / "after_subdiv.mesh"
+    smooth_mesh = output_root / "after_smooth.mesh"
     log_path = output_root / "pipeline.log"
     detail_path = output_root / "timing_detail.txt"
     build_log_path = output_root / "build.log"
@@ -549,6 +588,7 @@ def main():
         if args.write_blocks:
             clean_path(blocks_dir)
         clean_path(subdiv_mesh)
+        clean_path(smooth_mesh)
         clean_path(log_path)
         clean_path(detail_path)
         clean_path(build_log_path)
@@ -596,6 +636,25 @@ def main():
     if args.cluster_only:
         cmd += ["--cluster-only"]
     run_subdivision = not args.no_profile_subdiv and not args.cluster_only
+    run_smoothing = (args.profile_smooth or args.write_smooth) and not args.cluster_only
+    if run_smoothing:
+        cmd += [
+            "--profile-smooth",
+            "--smooth-iterations",
+            str(args.smooth_iterations),
+            "--smooth-lambda",
+            str(args.smooth_lambda),
+            "--smooth-output",
+            str(smooth_mesh),
+            "--smooth-device",
+            args.device,
+        ]
+        if args.write_smooth:
+            cmd += ["--smooth"]
+        else:
+            cmd += ["--no-smooth-output"]
+        if args.smooth_move_boundary:
+            cmd += ["--smooth-move-boundary"]
     if args.write_subdiv or run_subdivision:
         if run_subdivision:
             cmd += ["--profile-subdivide"]
@@ -631,7 +690,7 @@ def main():
     log_path.write_text(output, encoding="utf-8")
     detail_path.write_text(output, encoding="utf-8")
     timings = parse_timing(output)
-    mesh_size, subdivided_size = parse_mesh_sizes(output)
+    mesh_size, subdivided_size, smoothed_size = parse_mesh_sizes(output)
     script_total_ms = (time.perf_counter() - script_begin) * 1000.0
     user_compute_ms = user_compute_wall_ms(executable_wall_ms, timings)
     wall_timings = {
@@ -643,8 +702,9 @@ def main():
         # C++ measures this around Mesh::catmullClarkSubdivide*() itself,
         # i.e. from entering the subdivision entrypoint to returning the mesh.
         "subdivide entry": timings.get("subdivide mesh"),
+        "smooth entry": timings.get("smooth mesh"),
     }
-    print_concise_timing(mesh_size, subdivided_size, timings, wall_timings, detail_path, memory_metrics)
+    print_concise_timing(mesh_size, subdivided_size, smoothed_size, timings, wall_timings, detail_path, memory_metrics)
 
     summary = {
         "input": str(input_path),
@@ -656,8 +716,10 @@ def main():
         "output_mesh": str(output_mesh) if args.write_source else None,
         "blocks_dir": str(blocks_dir) if args.write_blocks else None,
         "subdivided_mesh": str(subdiv_mesh) if args.write_subdiv and not args.no_subdiv_output else None,
+        "smoothed_mesh": str(smooth_mesh) if args.write_smooth else None,
         "mesh_size": mesh_size,
         "subdivided_mesh_size": subdivided_size,
+        "smoothed_mesh_size": smoothed_size,
         "timing_ms": timings,
         "wall_timing_ms": wall_timings,
         "memory": memory_metrics,

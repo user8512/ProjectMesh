@@ -106,13 +106,15 @@ void rebuildRenderMesh(const RenderSource& source,
                        const ClipPlane& clip,
                        RenderMesh& render,
                        std::vector<uint8_t>& visibleCells,
-                       const std::vector<float>* cellScalars = nullptr);
+                       const std::vector<float>* cellScalars = nullptr,
+                       const std::vector<uint8_t>* cellMask = nullptr);
 void rebuildLargeClipRenderMesh(const RenderSource& surfaceSource,
                                 const std::vector<Vec3>& positions,
                                 const std::vector<MeshBlock::Hex>& cells,
                                 const ClipPlane& clip,
                                 RenderMesh& render,
-                                const std::vector<float>* cellScalars = nullptr);
+                                const std::vector<float>* cellScalars = nullptr,
+                                const std::vector<uint8_t>* cellMask = nullptr);
 
 GpuMesh uploadRenderMesh(const RenderMesh& render);
 void updateGpuMesh(GpuMesh& gpu, const RenderMesh& render);
