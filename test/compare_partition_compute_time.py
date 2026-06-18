@@ -90,6 +90,8 @@ def parse_meshblock_output(output, operation):
             or data["full_operation_ms"]
         )
         data["representative_metric"] = "after_block_build"
+        data["block_build_metric_ms"] = data.get("build_block_structures_ms")
+        data["block_build_metric_name"] = "build_block_structures"
     elif operation == "smooth":
         data["full_operation_ms"] = (
             data.get("smooth_total_measured_ms")
@@ -102,6 +104,13 @@ def parse_meshblock_output(output, operation):
             or data["full_operation_ms"]
         )
         data["representative_metric"] = "smooth_vertices"
+        raw_build = data.get("build_block_structures_ms")
+        if raw_build is not None:
+            data["block_build_metric_ms"] = max(
+                0.0,
+                raw_build - data.get("centroids_ms", 0.0) - data.get("partition_ms", 0.0),
+            )
+            data["block_build_metric_name"] = "build_block_structures_minus_centroids_partition"
     return data
 
 
@@ -191,6 +200,9 @@ def average_results(results):
             "representative_ms": mean(item.get("representative_ms") for item in items),
             "full_operation_ms": mean(item["timing"].get("full_operation_ms") for item in items),
             "partition_ms": mean(item["timing"].get("partition_ms") for item in items),
+            "block_build_ms": mean(
+                item["timing"].get("block_build_metric_ms") for item in items
+            ),
             "runs": len(items),
         }
     return averages
@@ -206,9 +218,10 @@ def print_table(averages):
     print("Representative metric")
     print("  rep_ms subdivide: after block build")
     print("  rep_ms smooth: smooth vertices")
+    print("  block_build_ms: comparable block construction time, excluding centroids/partition")
     print(
         f"{'operation':>12} {'method':>16} {'rep_ms':>14} "
-        f"{'partition_ms':>14} {'full_ms':>14} {'ratio_vs_basic':>16}"
+        f"{'partition_ms':>14} {'block_build_ms':>16} {'full_ms':>14} {'ratio_vs_basic':>16}"
     )
     for operation in ("subdivide", "smooth"):
         basic = averages.get(f"kmeans-basic:{operation}", {})
@@ -222,14 +235,16 @@ def print_table(averages):
         for method, values, method_ratio in rows:
             rep = values.get("representative_ms")
             partition = values.get("partition_ms")
+            block_build = values.get("block_build_ms")
             full = values.get("full_operation_ms")
             rep_text = f"{rep:.3f}" if rep is not None else "n/a"
             partition_text = f"{partition:.3f}" if partition is not None else "n/a"
+            block_build_text = f"{block_build:.3f}" if block_build is not None else "n/a"
             full_text = f"{full:.3f}" if full is not None else "n/a"
             ratio_text = f"{method_ratio:.3f}" if method_ratio is not None else "n/a"
             print(
                 f"{operation:>12} {method:>16} {rep_text:>14} "
-                f"{partition_text:>14} {full_text:>14} {ratio_text:>16}"
+                f"{partition_text:>14} {block_build_text:>16} {full_text:>14} {ratio_text:>16}"
             )
 
 
