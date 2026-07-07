@@ -1,18 +1,15 @@
 #include "MeshSmoothingCuda.cuh"
+#include "MeshBlockDeviceConnectivityCuda.cuh"
 
 #include <cuda_runtime.h>
+#include <thrust/device_vector.h>
 
+#include <memory>
 #include <stdexcept>
 #include <string>
 
 namespace meshblock {
 namespace {
-
-struct DeviceVec3 {
-    float x;
-    float y;
-    float z;
-};
 
 void checkCuda(cudaError_t error, const char* context) {
     if (error != cudaSuccess) {
@@ -31,29 +28,28 @@ T* copyToDevice(const std::vector<T>& host, const char* context) {
     return device;
 }
 
-std::vector<DeviceVec3> packPositions(const std::vector<Vec3>& positions) {
-    std::vector<DeviceVec3> packed;
+std::vector<CudaVec3> packPositions(const std::vector<Vec3>& positions) {
+    std::vector<CudaVec3> packed;
     packed.reserve(positions.size());
     for (const Vec3& p : positions) {
-        packed.push_back(DeviceVec3{p[0], p[1], p[2]});
+        packed.push_back(CudaVec3{p[0], p[1], p[2]});
     }
     return packed;
 }
 
-std::vector<Vec3> unpackPositions(const std::vector<DeviceVec3>& positions) {
+std::vector<Vec3> unpackPositions(const std::vector<CudaVec3>& positions) {
     std::vector<Vec3> unpacked;
     unpacked.reserve(positions.size());
-    for (const DeviceVec3& p : positions) {
+    for (const CudaVec3& p : positions) {
         unpacked.push_back(Vec3(p.x, p.y, p.z));
     }
     return unpacked;
 }
 
-std::vector<uint32_t> packedEdges(const std::vector<MeshBlock::EdgeVerts>& edges) {
-    std::vector<uint32_t> packed(edges.size() * 2);
+std::vector<CudaEdge> packedEdges(const std::vector<MeshBlock::EdgeVerts>& edges) {
+    std::vector<CudaEdge> packed(edges.size());
     for (std::size_t e = 0; e < edges.size(); ++e) {
-        packed[e * 2 + 0] = edges[e][0];
-        packed[e * 2 + 1] = edges[e][1];
+        packed[e] = CudaEdge{edges[e][0], edges[e][1]};
     }
     return packed;
 }
@@ -74,8 +70,8 @@ __device__ uint32_t decodeIndex(int32_t encoded) {
     return encoded >= 0 ? static_cast<uint32_t>(encoded) : static_cast<uint32_t>(-encoded - 1);
 }
 
-__global__ void laplacianSmoothKernel(const DeviceVec3* positions,
-                                      const uint32_t* edgeVerts,
+__global__ void laplacianSmoothKernel(const CudaVec3* positions,
+                                      const CudaEdge* edgeVerts,
                                       const uint32_t* vertEdgesOffset,
                                       const int32_t* vertEdges,
                                       const uint32_t* globalVertIds,
@@ -84,7 +80,7 @@ __global__ void laplacianSmoothKernel(const DeviceVec3* positions,
                                       uint32_t globalBoundaryCount,
                                       float lambda,
                                       uint8_t preserveBoundary,
-                                      DeviceVec3* output) {
+                                      CudaVec3* output) {
     const uint32_t v = blockIdx.x * blockDim.x + threadIdx.x;
     if (v >= vertexCount) {
         return;
@@ -105,12 +101,12 @@ __global__ void laplacianSmoothKernel(const DeviceVec3* positions,
         return;
     }
 
-    DeviceVec3 sum{0.0f, 0.0f, 0.0f};
+    CudaVec3 sum{0.0f, 0.0f, 0.0f};
     uint32_t neighborCount = 0;
     for (uint32_t p = begin; p < end; ++p) {
         const uint32_t edge = decodeIndex(vertEdges[p]);
-        const uint32_t a = edgeVerts[edge * 2 + 0];
-        const uint32_t b = edgeVerts[edge * 2 + 1];
+        const uint32_t a = edgeVerts[edge].v[0];
+        const uint32_t b = edgeVerts[edge].v[1];
         const uint32_t other = a == v ? b : a;
         if (other >= vertexCount) {
             continue;
@@ -127,9 +123,9 @@ __global__ void laplacianSmoothKernel(const DeviceVec3* positions,
     }
 
     const float invCount = 1.0f / static_cast<float>(neighborCount);
-    const DeviceVec3 average{sum.x * invCount, sum.y * invCount, sum.z * invCount};
-    const DeviceVec3 p = positions[v];
-    output[v] = DeviceVec3{
+    const CudaVec3 average{sum.x * invCount, sum.y * invCount, sum.z * invCount};
+    const CudaVec3 p = positions[v];
+    output[v] = CudaVec3{
         p.x + lambda * (average.x - p.x),
         p.y + lambda * (average.y - p.y),
         p.z + lambda * (average.z - p.z),
@@ -138,38 +134,70 @@ __global__ void laplacianSmoothKernel(const DeviceVec3* positions,
 
 } // namespace
 
+struct MeshSmoothingDeviceBoundary {
+    thrust::device_vector<uint8_t> values;
+};
+
+std::shared_ptr<MeshSmoothingDeviceBoundary> uploadSmoothingBoundaryMask(
+    const std::vector<uint8_t>& globalBoundary) {
+    auto boundary = std::make_shared<MeshSmoothingDeviceBoundary>();
+    boundary->values = globalBoundary;
+    return boundary;
+}
+
 std::vector<Vec3> laplacianSmoothCudaBlock(const MeshBlock& block,
-                                           const std::vector<uint8_t>& globalBoundary,
+                                           const std::shared_ptr<MeshSmoothingDeviceBoundary>& deviceBoundary,
+                                           uint32_t globalBoundaryCount,
                                            float lambda,
                                            bool preserveBoundary) {
     if (block.vertsPos.empty()) {
         return {};
     }
 
-    const std::vector<DeviceVec3> hostPositions = packPositions(block.vertsPos);
-    const std::vector<uint32_t> hostEdgeVerts = packedEdges(block.edgeVerts);
     const std::vector<uint32_t> hostGlobalIds = packedGlobalIds(block);
 
-    DeviceVec3* devicePositions = nullptr;
-    DeviceVec3* deviceOutput = nullptr;
-    uint32_t* deviceEdgeVerts = nullptr;
+    const bool useResidentConnectivity =
+        block.deviceConnectivity != nullptr &&
+        block.deviceConnectivity->vertexCount == block.vertsPos.size() &&
+        !block.deviceConnectivity->verts.empty() &&
+        !block.deviceConnectivity->edgeVerts.empty() &&
+        !block.deviceConnectivity->vertEdgesOffset.empty() &&
+        !block.deviceConnectivity->vertEdges.empty();
+
+    std::vector<CudaVec3> hostPositions;
+    std::vector<CudaEdge> hostEdgeVerts;
+    CudaVec3* devicePositions = nullptr;
+    CudaVec3* deviceOutput = nullptr;
+    CudaEdge* deviceEdgeVerts = nullptr;
     uint32_t* deviceVertEdgesOffset = nullptr;
     int32_t* deviceVertEdges = nullptr;
     uint32_t* deviceGlobalIds = nullptr;
-    uint8_t* deviceGlobalBoundary = nullptr;
 
     try {
-        devicePositions = copyToDevice(hostPositions, "cudaMemcpy smoothing positions");
-        deviceEdgeVerts = copyToDevice(hostEdgeVerts, "cudaMemcpy smoothing edgeVerts");
-        deviceVertEdgesOffset = copyToDevice(block.vertEdgesOffset, "cudaMemcpy smoothing vertEdgesOffset");
-        deviceVertEdges = copyToDevice(block.vertEdges, "cudaMemcpy smoothing vertEdges");
+        if (useResidentConnectivity) {
+            MeshBlockDeviceConnectivity& cache = *block.deviceConnectivity;
+            devicePositions = thrust::raw_pointer_cast(cache.verts.data());
+            deviceEdgeVerts = thrust::raw_pointer_cast(cache.edgeVerts.data());
+            deviceVertEdgesOffset = thrust::raw_pointer_cast(cache.vertEdgesOffset.data());
+            deviceVertEdges = thrust::raw_pointer_cast(cache.vertEdges.data());
+        } else {
+            hostPositions = packPositions(block.vertsPos);
+            hostEdgeVerts = packedEdges(block.edgeVerts);
+            devicePositions = copyToDevice(hostPositions, "cudaMemcpy smoothing positions");
+            deviceEdgeVerts = copyToDevice(hostEdgeVerts, "cudaMemcpy smoothing edgeVerts");
+            deviceVertEdgesOffset = copyToDevice(block.vertEdgesOffset, "cudaMemcpy smoothing vertEdgesOffset");
+            deviceVertEdges = copyToDevice(block.vertEdges, "cudaMemcpy smoothing vertEdges");
+        }
         deviceGlobalIds = copyToDevice(hostGlobalIds, "cudaMemcpy smoothing global ids");
-        deviceGlobalBoundary = copyToDevice(globalBoundary, "cudaMemcpy smoothing boundary");
-        checkCuda(cudaMalloc(&deviceOutput, hostPositions.size() * sizeof(DeviceVec3)),
+        const uint8_t* deviceGlobalBoundary =
+            deviceBoundary != nullptr && !deviceBoundary->values.empty()
+                ? thrust::raw_pointer_cast(deviceBoundary->values.data())
+                : nullptr;
+        checkCuda(cudaMalloc(&deviceOutput, block.vertsPos.size() * sizeof(CudaVec3)),
                   "cudaMalloc smoothing output");
 
         constexpr uint32_t kBlockSize = 256;
-        const uint32_t vertexCount = static_cast<uint32_t>(hostPositions.size());
+        const uint32_t vertexCount = static_cast<uint32_t>(block.vertsPos.size());
         const uint32_t gridSize = (vertexCount + kBlockSize - 1u) / kBlockSize;
         laplacianSmoothKernel<<<gridSize, kBlockSize>>>(
             devicePositions,
@@ -179,38 +207,52 @@ std::vector<Vec3> laplacianSmoothCudaBlock(const MeshBlock& block,
             deviceGlobalIds,
             deviceGlobalBoundary,
             vertexCount,
-            static_cast<uint32_t>(globalBoundary.size()),
+            globalBoundaryCount,
             lambda,
             preserveBoundary ? 1 : 0,
             deviceOutput);
         checkCuda(cudaGetLastError(), "laplacian smoothing kernel launch");
         checkCuda(cudaDeviceSynchronize(), "laplacian smoothing kernel");
 
-        std::vector<DeviceVec3> hostOutput(hostPositions.size());
+        std::vector<CudaVec3> hostOutput(block.vertsPos.size());
         checkCuda(cudaMemcpy(hostOutput.data(),
                              deviceOutput,
-                             hostOutput.size() * sizeof(DeviceVec3),
+                             hostOutput.size() * sizeof(CudaVec3),
                              cudaMemcpyDeviceToHost),
                   "cudaMemcpy smoothing output");
 
         cudaFree(deviceOutput);
-        cudaFree(deviceGlobalBoundary);
         cudaFree(deviceGlobalIds);
-        cudaFree(deviceVertEdges);
-        cudaFree(deviceVertEdgesOffset);
-        cudaFree(deviceEdgeVerts);
-        cudaFree(devicePositions);
+        if (!useResidentConnectivity) {
+            cudaFree(deviceVertEdges);
+            cudaFree(deviceVertEdgesOffset);
+            cudaFree(deviceEdgeVerts);
+            cudaFree(devicePositions);
+        }
         return unpackPositions(hostOutput);
     } catch (...) {
         cudaFree(deviceOutput);
-        cudaFree(deviceGlobalBoundary);
         cudaFree(deviceGlobalIds);
-        cudaFree(deviceVertEdges);
-        cudaFree(deviceVertEdgesOffset);
-        cudaFree(deviceEdgeVerts);
-        cudaFree(devicePositions);
+        if (!useResidentConnectivity) {
+            cudaFree(deviceVertEdges);
+            cudaFree(deviceVertEdgesOffset);
+            cudaFree(deviceEdgeVerts);
+            cudaFree(devicePositions);
+        }
         throw;
     }
+}
+
+std::vector<Vec3> laplacianSmoothCudaBlock(const MeshBlock& block,
+                                           const std::vector<uint8_t>& globalBoundary,
+                                           float lambda,
+                                           bool preserveBoundary) {
+    return laplacianSmoothCudaBlock(
+        block,
+        uploadSmoothingBoundaryMask(globalBoundary),
+        static_cast<uint32_t>(globalBoundary.size()),
+        lambda,
+        preserveBoundary);
 }
 
 } // namespace meshblock

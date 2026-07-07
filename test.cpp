@@ -223,10 +223,16 @@ void printSmoothingTiming(const meshblock::MeshSmoothingTiming& timing) {
     std::cout << "  smooth detail\n";
     std::cout << "    iterations:              " << timing.iterations << '\n';
     std::cout << "    processed blocks:        " << timing.processedBlocks << '\n';
+    std::cout << "    pipeline depth:          " << timing.pipelineDepth << '\n';
     std::cout << "    build boundary:          " << timing.buildBoundaryMs << " ms\n";
+    std::cout << "    compute cell centroids:  " << timing.computeCellCentroidsMs << " ms\n";
+    std::cout << "    partition:               " << timing.aabbClusteringMs << " ms\n";
     std::cout << "    build block structures:  " << timing.buildBlocksMs << " ms\n";
+    std::cout << "    block build TCSR/TCSC:   " << timing.buildTcsrTcscMs << " ms\n";
     std::cout << "    smooth vertices:         " << timing.smoothMs << " ms\n";
+    std::cout << "    smooth block sum:        " << timing.smoothBlockSumMs << " ms\n";
     std::cout << "    merge blocks:            " << timing.mergeMs << " ms\n";
+    std::cout << "    after block build:       " << timing.afterBlockBuildToFinishMs << " ms\n";
     std::cout << "    total measured:          " << timing.totalMs << " ms\n";
 }
 

@@ -354,7 +354,7 @@ def main():
 
     try:
         rows = []
-        for method in ("kmeans-basic", "topology-aware"):
+        for method in ("kmeans-basic", "topology-aware", "topology-repair"):
             result = run_partition(root, exe, mesh_path, output_root, args.clusters, args, method)
             metrics = compute_metrics(result["blocks_dir"], adjacency)
             rows.append({"method": method, **result, **metrics})

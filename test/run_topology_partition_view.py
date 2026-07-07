@@ -217,6 +217,7 @@ def main():
     runs = [
         ("kmeans-basic", "Basic KMeans"),
         ("topology-aware", "Topology-aware KMeans"),
+        ("topology-repair", "Topology-repair KMeans"),
     ]
     results = [
         (display_name, *run_partition(exe, root, mesh_path, output_root, args, method, display_name))

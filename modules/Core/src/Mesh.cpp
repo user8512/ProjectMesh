@@ -1,8 +1,6 @@
 #include "Mesh.h"
 #include "MeshBlockSubdivision.h"
-#ifdef PROJECTMESH_ENABLE_CUDA
 #include "MeshSmoothingCuda.cuh"
-#endif
 
 #include <algorithm>
 #include <array>
@@ -808,10 +806,13 @@ struct ProcessedSmoothingBlock {
     std::vector<uint32_t> vertexIds;
     std::vector<Vec3> vertexPositions;
     double smoothMs = 0.0;
+    std::chrono::steady_clock::time_point smoothBeginTime{};
+    std::chrono::steady_clock::time_point smoothEndTime{};
 };
 
 ProcessedSmoothingBlock processSmoothingBlock(const MeshBlock& block,
                                                const std::vector<uint8_t>& globalBoundary,
+                                               const std::shared_ptr<MeshSmoothingDeviceBoundary>& deviceBoundary,
                                                float lambda,
                                                bool preserveBoundary,
                                                bool useGpu) {
@@ -826,7 +827,16 @@ ProcessedSmoothingBlock processSmoothingBlock(const MeshBlock& block,
 
     if (runGpuKernel) {
 #ifdef PROJECTMESH_ENABLE_CUDA
-        smoothed = laplacianSmoothCudaBlock(block, globalBoundary, lambda, preserveBoundary);
+        if (deviceBoundary != nullptr) {
+            smoothed = laplacianSmoothCudaBlock(
+                block,
+                deviceBoundary,
+                static_cast<uint32_t>(globalBoundary.size()),
+                lambda,
+                preserveBoundary);
+        } else {
+            smoothed = laplacianSmoothCudaBlock(block, globalBoundary, lambda, preserveBoundary);
+        }
 #endif
     } else {
         smoothed = block.vertsPos;
@@ -883,7 +893,9 @@ ProcessedSmoothingBlock processSmoothingBlock(const MeshBlock& block,
         }
     }
 
-    processed.smoothMs = elapsedMs(smoothBegin, std::chrono::steady_clock::now());
+    processed.smoothBeginTime = smoothBegin;
+    processed.smoothEndTime = std::chrono::steady_clock::now();
+    processed.smoothMs = elapsedMs(smoothBegin, processed.smoothEndTime);
     return processed;
 }
 
@@ -1515,17 +1527,34 @@ Mesh Mesh::laplacianSmoothImpl(bool useGpu,
         computeGlobalBoundaryVertices(current.hexes, current.verts.size());
     localTiming.buildBoundaryMs = elapsedMs(boundaryBegin, std::chrono::steady_clock::now());
 
+    std::shared_ptr<MeshSmoothingDeviceBoundary> deviceBoundary;
+#ifdef PROJECTMESH_ENABLE_CUDA
+    if (useGpu) {
+        deviceBoundary = uploadSmoothingBoundaryMask(globalBoundary);
+    }
+#endif
+
     for (uint32_t iteration = 0; iteration < iterations; ++iteration) {
         const uint32_t activeClusterCount =
             effectiveClusterCount(current.hexes.size(), current.clusteringParams);
 
         if (activeClusterCount == 1) {
             const auto buildBegin = std::chrono::steady_clock::now();
-            MeshBlock block = buildSingleMeshBlockForSmoothing(current.verts, current.hexes);
+            MeshBlock block = useGpu
+                ? buildSingleMeshBlockDirect(current.verts, current.hexes, true)
+                : buildSingleMeshBlockForSmoothing(current.verts, current.hexes);
             localTiming.buildBlocksMs += elapsedMs(buildBegin, std::chrono::steady_clock::now());
 
+            const auto afterBlockBuildBegin = std::chrono::steady_clock::now();
             ProcessedSmoothingBlock processed =
-                processSmoothingBlock(block, globalBoundary, lambda, preserveBoundary, useGpu);
+                processSmoothingBlock(
+                    block,
+                    globalBoundary,
+                    deviceBoundary,
+                    lambda,
+                    preserveBoundary,
+                    useGpu);
+            localTiming.smoothBlockSumMs += processed.smoothMs;
             localTiming.smoothMs += processed.smoothMs;
             ++localTiming.processedBlocks;
 
@@ -1539,52 +1568,71 @@ Mesh Mesh::laplacianSmoothImpl(bool useGpu,
             }
             current.verts = std::move(nextVerts);
             localTiming.mergeMs += elapsedMs(mergeBegin, std::chrono::steady_clock::now());
+            localTiming.afterBlockBuildToFinishMs +=
+                elapsedMs(afterBlockBuildBegin, std::chrono::steady_clock::now());
             continue;
         }
 
-        const auto buildBegin = std::chrono::steady_clock::now();
-        std::vector<RawMeshBlock> rawBlocks =
-            buildClusteredRawMeshBlocks(current.verts, current.hexes, current.clusteringParams);
-        std::vector<MeshBlock> blocks;
-        blocks.reserve(rawBlocks.size());
-        for (RawMeshBlock& raw : rawBlocks) {
-            blocks.push_back(makeMeshBlockForSubdivision(std::move(raw)));
+        std::vector<std::future<ProcessedSmoothingBlock>> pendingBlocks;
+        std::mutex pendingMutex;
+        const auto blockPipelineBegin = std::chrono::steady_clock::now();
+        ClusteredMeshBlockBuildTiming blockBuildTiming =
+            buildClusteredMeshBlocksStreaming(
+                current.verts,
+                current.hexes,
+                current.clusteringParams,
+                [&](MeshBlock&& block) {
+                    if (block.cellVerts.empty()) {
+                        return;
+                    }
+                    std::future<ProcessedSmoothingBlock> task = std::async(
+                        std::launch::async,
+                        [block = std::move(block),
+                         &globalBoundary,
+                         deviceBoundary,
+                         lambda,
+                         preserveBoundary,
+                         useGpu]() {
+                            return processSmoothingBlock(
+                                block,
+                                globalBoundary,
+                                deviceBoundary,
+                                lambda,
+                                preserveBoundary,
+                                useGpu);
+                        });
+                    std::lock_guard<std::mutex> lock(pendingMutex);
+                    pendingBlocks.push_back(std::move(task));
+                });
+
+        localTiming.computeCellCentroidsMs += blockBuildTiming.computeCellCentroidsMs;
+        localTiming.aabbClusteringMs += blockBuildTiming.aabbClusteringMs;
+        localTiming.buildBlocksMs += blockBuildTiming.buildBlockStructuresMs;
+        localTiming.buildTcsrTcscMs += blockBuildTiming.buildMeshBlocksMs;
+
+        std::vector<std::future<ProcessedSmoothingBlock>> tasks;
+        {
+            std::lock_guard<std::mutex> lock(pendingMutex);
+            tasks = std::move(pendingBlocks);
         }
-        localTiming.buildBlocksMs += elapsedMs(buildBegin, std::chrono::steady_clock::now());
+        localTiming.pipelineDepth = std::max<uint32_t>(
+            localTiming.pipelineDepth,
+            static_cast<uint32_t>(tasks.size()));
 
-        const uint32_t pipelineDepth = subdivisionPipelineDepth(false, blocks.size());
-        std::deque<std::future<ProcessedSmoothingBlock>> pendingBlocks;
-        std::size_t nextBlock = 0;
-        auto launchNextBlock = [&]() {
-            while (nextBlock < blocks.size() && blocks[nextBlock].cellVerts.empty()) {
-                ++nextBlock;
-            }
-            if (nextBlock >= blocks.size()) {
-                return;
-            }
-            pendingBlocks.push_back(std::async(
-                std::launch::async,
-                processSmoothingBlock,
-                std::cref(blocks[nextBlock]),
-                std::cref(globalBoundary),
-                lambda,
-                preserveBoundary,
-                useGpu));
-            ++nextBlock;
-        };
-
-        for (uint32_t i = 0; i < pipelineDepth; ++i) {
-            launchNextBlock();
-        }
-
+        const auto afterBlockBuildBegin = std::chrono::steady_clock::now();
         std::vector<Vec3> accumulated(current.verts.size(), Vec3::Zero());
         std::vector<uint32_t> counts(current.verts.size(), 0);
-        while (!pendingBlocks.empty()) {
-            ProcessedSmoothingBlock processed = pendingBlocks.front().get();
-            pendingBlocks.pop_front();
-            launchNextBlock();
+        std::chrono::steady_clock::time_point smoothWallBegin{};
+        std::chrono::steady_clock::time_point smoothWallEnd{};
+        for (std::future<ProcessedSmoothingBlock>& task : tasks) {
+            ProcessedSmoothingBlock processed = task.get();
 
-            localTiming.smoothMs += processed.smoothMs;
+            localTiming.smoothBlockSumMs += processed.smoothMs;
+            expandTimingRange(
+                processed.smoothBeginTime,
+                processed.smoothEndTime,
+                smoothWallBegin,
+                smoothWallEnd);
             ++localTiming.processedBlocks;
 
             const auto mergeBegin = std::chrono::steady_clock::now();
@@ -1598,6 +1646,13 @@ Mesh Mesh::laplacianSmoothImpl(bool useGpu,
             }
             localTiming.mergeMs += elapsedMs(mergeBegin, std::chrono::steady_clock::now());
         }
+        if (smoothWallBegin != std::chrono::steady_clock::time_point{} &&
+            smoothWallEnd != std::chrono::steady_clock::time_point{}) {
+            localTiming.smoothMs += elapsedMs(smoothWallBegin, smoothWallEnd);
+        }
+        if (tasks.empty()) {
+            localTiming.smoothMs += elapsedMs(blockPipelineBegin, std::chrono::steady_clock::now());
+        }
 
         const auto finalizeBegin = std::chrono::steady_clock::now();
         std::vector<Vec3> nextVerts = current.verts;
@@ -1608,6 +1663,8 @@ Mesh Mesh::laplacianSmoothImpl(bool useGpu,
         }
         current.verts = std::move(nextVerts);
         localTiming.mergeMs += elapsedMs(finalizeBegin, std::chrono::steady_clock::now());
+        localTiming.afterBlockBuildToFinishMs +=
+            elapsedMs(afterBlockBuildBegin, std::chrono::steady_clock::now());
     }
 
     localTiming.totalMs = elapsedMs(totalBegin, std::chrono::steady_clock::now());

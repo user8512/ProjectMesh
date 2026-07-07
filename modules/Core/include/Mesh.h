@@ -33,9 +33,13 @@ struct MeshSmoothingTiming {
     double computeCellCentroidsMs = 0.0;
     double aabbClusteringMs = 0.0;
     double buildBlocksMs = 0.0;
+    double buildTcsrTcscMs = 0.0;
     double smoothMs = 0.0;
+    double smoothBlockSumMs = 0.0;
     double mergeMs = 0.0;
+    double afterBlockBuildToFinishMs = 0.0;
     uint32_t processedBlocks = 0;
+    uint32_t pipelineDepth = 0;
     uint32_t iterations = 0;
 };
 

@@ -8,6 +8,9 @@ from pathlib import Path
 from run_full_pipeline import clean_path, configure_command, executable_path, timed_run_command
 
 
+METHODS = ("single-block", "kmeans-basic", "topology-aware", "topology-repair")
+
+
 def resolve_mesh_path(root, mesh_arg):
     path = Path(mesh_arg)
     if path.exists():
@@ -99,28 +102,36 @@ def parse_meshblock_output(output, operation):
             or data.get("smooth_mesh_ms")
         )
         data["representative_ms"] = (
-            data.get("smooth_smooth_vertices_ms")
+            data.get("smooth_after_block_build_ms")
+            or data.get("after_block_build_ms")
+            or data.get("smooth_smooth_vertices_ms")
             or data.get("smooth_vertices_ms")
             or data["full_operation_ms"]
         )
-        data["representative_metric"] = "smooth_vertices"
+        data["representative_metric"] = "after_block_build"
         raw_build = data.get("build_block_structures_ms")
         if raw_build is not None:
-            data["block_build_metric_ms"] = max(
-                0.0,
-                raw_build - data.get("centroids_ms", 0.0) - data.get("partition_ms", 0.0),
-            )
-            data["block_build_metric_name"] = "build_block_structures_minus_centroids_partition"
+            data["block_build_metric_ms"] = raw_build
+            data["block_build_metric_name"] = "build_block_structures"
     return data
 
 
 def method_env(method, args):
     env = os.environ.copy()
-    env["PROJECTMESH_PARTITION_METHOD"] = method
     env["PROJECTMESH_TRACE_CLUSTERING"] = "1"
     env["PROJECTMESH_KMEANS_ITERATIONS"] = str(args.kmeans_iterations)
     env["PROJECTMESH_KMEANS_CONVERGENCE_EPSILON"] = str(args.kmeans_convergence_epsilon)
+    if method == "single-block":
+        env["PROJECTMESH_DISABLE_SINGLE_BLOCK_FAST_PATH"] = "0"
+    else:
+        env["PROJECTMESH_PARTITION_METHOD"] = method
     return env
+
+
+def method_cluster_arg(method, args):
+    if method == "single-block":
+        return "1"
+    return args.clusters
 
 
 def base_command(exe, mesh_path, case_dir, clusters, args):
@@ -142,7 +153,8 @@ def run_operation(exe, root, mesh_path, output_root, method, operation, run_inde
     clean_path(case_dir)
     case_dir.mkdir(parents=True, exist_ok=True)
 
-    cmd = base_command(exe, mesh_path, case_dir, args.clusters, args)
+    clusters = method_cluster_arg(method, args)
+    cmd = base_command(exe, mesh_path, case_dir, clusters, args)
     if operation == "subdivide":
         cmd += [
             "--profile-subdivide",
@@ -176,6 +188,7 @@ def run_operation(exe, root, mesh_path, output_root, method, operation, run_inde
         "method": method,
         "operation": operation,
         "run": run_index,
+        "clusters": clusters,
         "command": [str(item) for item in cmd],
         "executable_wall_ms": executable_wall_ms,
         "timing": timing,
@@ -203,6 +216,9 @@ def average_results(results):
             "block_build_ms": mean(
                 item["timing"].get("block_build_metric_ms") for item in items
             ),
+            "smooth_block_sum_ms": mean(
+                item["timing"].get("smooth_block_sum_ms") for item in items
+            ),
             "runs": len(items),
         }
     return averages
@@ -216,35 +232,41 @@ def ratio(numerator, denominator):
 
 def print_table(averages):
     print("Representative metric")
+    print("  single-block: clusters=1, no partitioning, forced single-block fast path")
     print("  rep_ms subdivide: after block build")
-    print("  rep_ms smooth: smooth vertices")
-    print("  block_build_ms: comparable block construction time, excluding centroids/partition")
+    print("  rep_ms smooth: after block build")
+    print("  smooth_sum_ms: summed per-block smooth work, useful for parallelism/overlap diagnostics")
+    print("  block_build_ms: comparable block structure construction time")
     print(
         f"{'operation':>12} {'method':>16} {'rep_ms':>14} "
-        f"{'partition_ms':>14} {'block_build_ms':>16} {'full_ms':>14} {'ratio_vs_basic':>16}"
+        f"{'partition_ms':>14} {'block_build_ms':>16} {'smooth_sum_ms':>16} {'full_ms':>14} "
+        f"{'ratio_vs_single':>16} {'ratio_vs_basic':>16}"
     )
     for operation in ("subdivide", "smooth"):
+        single = averages.get(f"single-block:{operation}", {})
         basic = averages.get(f"kmeans-basic:{operation}", {})
-        topology = averages.get(f"topology-aware:{operation}", {})
+        single_rep = single.get("representative_ms")
         basic_rep = basic.get("representative_ms")
-        topology_rep = topology.get("representative_ms")
-        rows = (
-            ("kmeans-basic", basic, 1.0 if basic_rep is not None else None),
-            ("topology-aware", topology, ratio(topology_rep, basic_rep)),
-        )
-        for method, values, method_ratio in rows:
+        for method in METHODS:
+            values = averages.get(f"{method}:{operation}", {})
             rep = values.get("representative_ms")
             partition = values.get("partition_ms")
             block_build = values.get("block_build_ms")
+            smooth_sum = values.get("smooth_block_sum_ms")
             full = values.get("full_operation_ms")
+            ratio_to_single = ratio(rep, single_rep)
+            ratio_to_basic = ratio(rep, basic_rep)
             rep_text = f"{rep:.3f}" if rep is not None else "n/a"
             partition_text = f"{partition:.3f}" if partition is not None else "n/a"
             block_build_text = f"{block_build:.3f}" if block_build is not None else "n/a"
+            smooth_sum_text = f"{smooth_sum:.3f}" if smooth_sum is not None else "n/a"
             full_text = f"{full:.3f}" if full is not None else "n/a"
-            ratio_text = f"{method_ratio:.3f}" if method_ratio is not None else "n/a"
+            single_ratio_text = f"{ratio_to_single:.3f}" if ratio_to_single is not None else "n/a"
+            basic_ratio_text = f"{ratio_to_basic:.3f}" if ratio_to_basic is not None else "n/a"
             print(
                 f"{operation:>12} {method:>16} {rep_text:>14} "
-                f"{partition_text:>14} {block_build_text:>16} {full_text:>14} {ratio_text:>16}"
+                f"{partition_text:>14} {block_build_text:>16} {smooth_sum_text:>16} {full_text:>14} "
+                f"{single_ratio_text:>16} {basic_ratio_text:>16}"
             )
 
 
@@ -252,8 +274,8 @@ def main():
     script_begin = time.perf_counter()
     parser = argparse.ArgumentParser(
         description=(
-            "Compare downstream CC subdivision and Laplacian smoothing time after "
-            "basic KMeans vs topology-aware KMeans partitioning."
+            "Compare CC subdivision and Laplacian smoothing time for no partitioning, "
+            "basic KMeans, topology-aware KMeans, and topology-repair partitioning."
         )
     )
     parser.add_argument("mesh", help="Input .mesh path or bare name under input/.")
@@ -329,7 +351,7 @@ def main():
 
     results = []
     for run_index in range(1, args.repeat + 1):
-        for method in ("kmeans-basic", "topology-aware"):
+        for method in METHODS:
             for operation in ("subdivide", "smooth"):
                 results.append(
                     run_operation(
@@ -356,6 +378,7 @@ def main():
     print("Settings")
     print(f"  device: {args.device}")
     print(f"  clusters: {args.clusters}")
+    print("  single-block baseline: clusters=1")
     print(f"  repeat: {args.repeat}")
     print_table(averages)
     print(f"[summary] {summary_path}")
@@ -363,7 +386,9 @@ def main():
     summary = {
         "input": str(mesh_path),
         "device": args.device,
+        "methods": list(METHODS),
         "clusters": args.clusters,
+        "single_block_baseline_clusters": "1",
         "target_cells_per_block": args.target_cells_per_block,
         "single_block_max_cells": args.single_block_max_cells,
         "subdivision_levels": args.subdivision_levels,
@@ -375,7 +400,9 @@ def main():
         "repeat": args.repeat,
         "representative_metric": (
             "rep_ms keeps the prior representative proxy: subdivide uses after block build, "
-            "smooth uses smooth vertices. full_operation_ms records the printed 'subdivide mesh' "
+            "smooth also uses after block build. smooth_vertices_ms and smooth_block_sum_ms are "
+            "diagnostic fields; smooth_block_sum_ms records summed per-block "
+            "smooth work. full_operation_ms records the printed 'subdivide mesh' "
             "/ 'smooth mesh' operation time, which excludes mesh read and optional output but "
             "includes partitioning, block construction, compute, and merge."
         ),

@@ -155,6 +155,45 @@ double envDoubleOrDefault(const char* name, double fallback) {
     return end == value ? fallback : parsed;
 }
 
+uint32_t countChangedLabels(const std::vector<uint32_t>& before,
+                            const std::vector<uint32_t>& after) {
+    const std::size_t count = std::min(before.size(), after.size());
+    uint32_t changed = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (before[i] != after[i]) {
+            ++changed;
+        }
+    }
+    return changed;
+}
+
+double labelCountCoefficientOfVariation(const std::vector<uint32_t>& labels,
+                                        uint32_t clusterCount) {
+    if (labels.empty() || clusterCount == 0) {
+        return 0.0;
+    }
+
+    std::vector<double> counts(clusterCount, 0.0);
+    for (uint32_t label : labels) {
+        if (label < clusterCount) {
+            counts[label] += 1.0;
+        }
+    }
+
+    const double mean = static_cast<double>(labels.size()) / static_cast<double>(clusterCount);
+    if (mean <= 0.0) {
+        return 0.0;
+    }
+
+    double variance = 0.0;
+    for (double count : counts) {
+        const double delta = count - mean;
+        variance += delta * delta;
+    }
+    variance /= static_cast<double>(clusterCount);
+    return std::sqrt(variance) / mean;
+}
+
 BlockPartitionMethod effectivePartitionMethod(const ClusteringParams& params) {
     const char* value = std::getenv("PROJECTMESH_PARTITION_METHOD");
     if (value == nullptr || value[0] == '\0') {
@@ -168,6 +207,10 @@ BlockPartitionMethod effectivePartitionMethod(const ClusteringParams& params) {
     if (method == "kmeans-basic" || method == "basic-kmeans" ||
         method == "basic" || method == "2") {
         return BlockPartitionMethod::BasicKMeans;
+    }
+    if (method == "topology-repair" || method == "repair" ||
+        method == "kmeans-repair" || method == "3") {
+        return BlockPartitionMethod::TopologyRepair;
     }
     if (method == "kmeans" || method == "KMEANS" ||
         method == "topology" || method == "topology-aware" || method == "1") {
@@ -704,6 +747,151 @@ std::vector<uint32_t> refineBoundaryLabels(
 // cellIds[begin, end) 琛ㄧず褰撳墠鑺傜偣鍖呭惈鐨?cell銆?
 // leafCount 琛ㄧず璇ヨ妭鐐规渶缁堥渶瑕佸垏鎴愬灏戜釜鍙跺瓙鍧椼€?
 // 鍒囧垎绛栫暐涓烘渶闀胯酱 + 鎸夌洰鏍囧彾瀛愭暟閲忔瘮渚嬭繘琛?nth_element 涓綅鏁板垏鍒嗐€?
+std::vector<uint32_t> refineTopologyRepairLabels(
+    std::vector<uint32_t> labels,
+    const std::vector<std::vector<uint32_t>>& adjacency,
+    uint32_t clusterCount,
+    const ClusteringParams& params,
+    uint32_t* changedOut = nullptr) {
+    if (labels.empty() || clusterCount <= 1) {
+        if (changedOut != nullptr) {
+            *changedOut = 0;
+        }
+        return labels;
+    }
+
+    const uint32_t iterations = std::max<uint32_t>(
+        1,
+        envUnsignedOrDefault(
+            "PROJECTMESH_TOPOLOGY_REPAIR_ITERATIONS",
+            std::max<uint32_t>(3, params.boundaryRefinementIterations)));
+    const uint32_t maxMovesPerIteration =
+        envUnsignedOrDefault("PROJECTMESH_TOPOLOGY_REPAIR_MAX_MOVES", 0);
+    const double balanceTolerance = std::max(
+        0.05,
+        envDoubleOrDefault(
+            "PROJECTMESH_TOPOLOGY_REPAIR_BALANCE_TOLERANCE",
+            params.boundaryRefinementBalanceTolerance));
+    const double cutWeight =
+        envDoubleOrDefault("PROJECTMESH_TOPOLOGY_REPAIR_CUT_WEIGHT", 4.0);
+    const double balanceWeight =
+        envDoubleOrDefault("PROJECTMESH_TOPOLOGY_REPAIR_BALANCE_WEIGHT", 3.0);
+    const double minScore =
+        envDoubleOrDefault("PROJECTMESH_TOPOLOGY_REPAIR_MIN_SCORE", 1.0);
+    const double targetSize =
+        static_cast<double>(labels.size()) / static_cast<double>(clusterCount);
+    const double minCount = std::max(1.0, targetSize * (1.0 - balanceTolerance));
+    const double maxCount = targetSize * (1.0 + balanceTolerance);
+
+    std::vector<uint32_t> counts(clusterCount, 0);
+    uint32_t totalChanged = 0;
+
+    for (uint32_t iter = 0; iter < iterations; ++iter) {
+        std::fill(counts.begin(), counts.end(), 0);
+        for (uint32_t label : labels) {
+            if (label < clusterCount) {
+                ++counts[label];
+            }
+        }
+
+        uint32_t changedThisIter = 0;
+        for (uint32_t cell = 0; cell < labels.size(); ++cell) {
+            const uint32_t from = labels[cell];
+            if (from >= clusterCount ||
+                counts[from] <= 1 ||
+                static_cast<double>(counts[from] - 1) < minCount) {
+                continue;
+            }
+
+            uint32_t currentContact = 0;
+            std::array<uint32_t, 6> candidateLabels{};
+            std::array<uint32_t, 6> candidateContacts{};
+            uint32_t candidateCount = 0;
+
+            for (uint32_t nb : adjacency[cell]) {
+                const uint32_t nbLabel = labels[nb];
+                if (nbLabel >= clusterCount) {
+                    continue;
+                }
+                if (nbLabel == from) {
+                    ++currentContact;
+                    continue;
+                }
+
+                bool found = false;
+                for (uint32_t i = 0; i < candidateCount; ++i) {
+                    if (candidateLabels[i] == nbLabel) {
+                        ++candidateContacts[i];
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found && candidateCount < candidateLabels.size()) {
+                    candidateLabels[candidateCount] = nbLabel;
+                    candidateContacts[candidateCount] = 1;
+                    ++candidateCount;
+                }
+            }
+
+            if (candidateCount == 0) {
+                continue;
+            }
+
+            uint32_t bestTo = from;
+            double bestScore = 0.0;
+            for (uint32_t i = 0; i < candidateCount; ++i) {
+                const uint32_t to = candidateLabels[i];
+                if (static_cast<double>(counts[to] + 1) > maxCount) {
+                    continue;
+                }
+
+                const int cutGain =
+                    static_cast<int>(candidateContacts[i]) - static_cast<int>(currentContact);
+                const double beforeBalance =
+                    std::abs(static_cast<double>(counts[from]) - targetSize) +
+                    std::abs(static_cast<double>(counts[to]) - targetSize);
+                const double afterBalance =
+                    std::abs(static_cast<double>(counts[from] - 1) - targetSize) +
+                    std::abs(static_cast<double>(counts[to] + 1) - targetSize);
+                const double balanceGain = beforeBalance - afterBalance;
+                if (cutGain < 0 || (cutGain == 0 && balanceGain <= 0.0)) {
+                    continue;
+                }
+
+                const double score =
+                    cutWeight * static_cast<double>(cutGain) +
+                    balanceWeight * balanceGain;
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestTo = to;
+                }
+            }
+
+            if (bestTo == from || bestScore < minScore) {
+                continue;
+            }
+
+            labels[cell] = bestTo;
+            --counts[from];
+            ++counts[bestTo];
+            ++changedThisIter;
+            ++totalChanged;
+            if (maxMovesPerIteration > 0 && changedThisIter >= maxMovesPerIteration) {
+                break;
+            }
+        }
+
+        if (changedThisIter == 0) {
+            break;
+        }
+    }
+
+    if (changedOut != nullptr) {
+        *changedOut = totalChanged;
+    }
+    return labels;
+}
+
 void splitAabbNode(std::vector<uint32_t>& cellIds,
                    uint32_t begin,
                    uint32_t end,
@@ -1143,10 +1331,16 @@ std::vector<uint32_t> topologyAwareKMeansPartitionCentroids(
     const double epsilon = 1.0e-6;
     uint32_t assigned = k;
     std::vector<uint32_t> nextFrontier;
-    std::vector<uint32_t> candidateLabels;
-    std::vector<uint32_t> candidateContacts;
-    candidateLabels.reserve(6);
-    candidateContacts.reserve(6);
+    std::vector<std::pair<uint32_t, uint32_t>> assignments;
+    std::vector<uint32_t> assignmentLabels;
+    std::vector<uint8_t> deferredFrontier;
+    const uint32_t topologyWorkerCount = std::max<uint32_t>(
+        1,
+        envUnsignedOrDefault(
+            "PROJECTMESH_TOPOLOGY_GROW_THREADS",
+            std::thread::hardware_concurrency()));
+    const uint32_t parallelFrontierThreshold =
+        envUnsignedOrDefault("PROJECTMESH_TOPOLOGY_GROW_PARALLEL_FRONTIER", 32768);
 
     while (assigned < centroids.size()) {
         if (frontier.empty()) {
@@ -1166,70 +1360,117 @@ std::vector<uint32_t> topologyAwareKMeansPartitionCentroids(
         }
 
         nextFrontier.clear();
-        std::vector<std::pair<uint32_t, uint32_t>> assignments;
+        assignments.clear();
         assignments.reserve(frontier.size());
+        assignmentLabels.assign(frontier.size(), invalid);
+        deferredFrontier.assign(frontier.size(), 0);
 
         for (uint32_t cell : frontier) {
             inFrontier[cell] = 0;
-            if (labels[cell] != invalid) {
-                continue;
-            }
+        }
 
-            candidateLabels.clear();
-            candidateContacts.clear();
-            for (uint32_t nb : adjacency[cell]) {
-                const uint32_t nbLabel = labels[nb];
-                if (nbLabel < k) {
+        auto computeFrontierRange = [&](const WorkRange& range) {
+            for (uint32_t i = range.begin; i < range.end; ++i) {
+                const uint32_t cell = frontier[i];
+                if (labels[cell] != invalid) {
+                    continue;
+                }
+
+                std::array<uint32_t, 6> candidateLabels{};
+                std::array<uint32_t, 6> candidateContacts{};
+                uint32_t candidateCount = 0;
+                for (uint32_t nb : adjacency[cell]) {
+                    const uint32_t nbLabel = labels[nb];
+                    if (nbLabel >= k) {
+                        continue;
+                    }
                     bool found = false;
-                    for (uint32_t i = 0; i < candidateLabels.size(); ++i) {
-                        if (candidateLabels[i] == nbLabel) {
-                            ++candidateContacts[i];
+                    for (uint32_t candidate = 0; candidate < candidateCount; ++candidate) {
+                        if (candidateLabels[candidate] == nbLabel) {
+                            ++candidateContacts[candidate];
                             found = true;
                             break;
                         }
                     }
-                    if (!found) {
-                        candidateLabels.push_back(nbLabel);
-                        candidateContacts.push_back(1);
+                    if (!found && candidateCount < candidateLabels.size()) {
+                        candidateLabels[candidateCount] = nbLabel;
+                        candidateContacts[candidateCount] = 1;
+                        ++candidateCount;
                     }
                 }
-            }
 
-            if (candidateLabels.empty()) {
-                nextFrontier.push_back(cell);
-                inFrontier[cell] = 1;
-                continue;
-            }
-
-            uint32_t bestLabel = 0;
-            double bestEnergy = std::numeric_limits<double>::max();
-            const double degree = static_cast<double>(adjacency[cell].size());
-            for (uint32_t candidate = 0; candidate < candidateLabels.size(); ++candidate) {
-                const uint32_t label = candidateLabels[candidate];
-                const uint32_t contact = candidateContacts[candidate];
-
-                const double seedDistance = (centroids[cell] - centroids[seeds[label]]).squaredNorm() * invDiag2;
-                const double boundary = degree - 2.0 * static_cast<double>(contact);
-                const double tip = 1.0 / (static_cast<double>(contact * contact) + epsilon);
-                const double centroidDistance =
-                    (centroids[cell] - blockCentroids[label]).squaredNorm() * invDiag2;
-                const double overload =
-                    std::max(0.0, static_cast<double>(counts[label]) / targetSize - 1.0);
-                const double sizePenalty = overload * overload;
-                const double energy =
-                    params.partitionSeedWeight * seedDistance +
-                    params.partitionBoundaryWeight * boundary +
-                    params.partitionTipWeight * tip +
-                    params.partitionCentroidWeight * centroidDistance +
-                    params.partitionSizeWeight * sizePenalty;
-
-                if (energy < bestEnergy ||
-                    (energy == bestEnergy && counts[label] < counts[bestLabel])) {
-                    bestEnergy = energy;
-                    bestLabel = label;
+                if (candidateCount == 0) {
+                    deferredFrontier[i] = 1;
+                    continue;
                 }
+
+                uint32_t bestLabel = candidateLabels[0];
+                double bestEnergy = std::numeric_limits<double>::max();
+                const double degree = static_cast<double>(adjacency[cell].size());
+                for (uint32_t candidate = 0; candidate < candidateCount; ++candidate) {
+                    const uint32_t label = candidateLabels[candidate];
+                    const uint32_t contact = candidateContacts[candidate];
+
+                    const double seedDistance =
+                        (centroids[cell] - centroids[seeds[label]]).squaredNorm() * invDiag2;
+                    const double boundary = degree - 2.0 * static_cast<double>(contact);
+                    const double tip = 1.0 / (static_cast<double>(contact * contact) + epsilon);
+                    const double centroidDistance =
+                        (centroids[cell] - blockCentroids[label]).squaredNorm() * invDiag2;
+                    const double overload =
+                        std::max(0.0, static_cast<double>(counts[label]) / targetSize - 1.0);
+                    const double sizePenalty = overload * overload;
+                    const double energy =
+                        params.partitionSeedWeight * seedDistance +
+                        params.partitionBoundaryWeight * boundary +
+                        params.partitionTipWeight * tip +
+                        params.partitionCentroidWeight * centroidDistance +
+                        params.partitionSizeWeight * sizePenalty;
+
+                    if (energy < bestEnergy ||
+                        (energy == bestEnergy && counts[label] < counts[bestLabel])) {
+                        bestEnergy = energy;
+                        bestLabel = label;
+                    }
+                }
+                assignmentLabels[i] = bestLabel;
             }
-            assignments.push_back({cell, bestLabel});
+        };
+
+        const uint32_t frontierCount = static_cast<uint32_t>(frontier.size());
+        const bool useParallel =
+            frontierCount >= parallelFrontierThreshold && topologyWorkerCount > 1;
+        const std::vector<WorkRange> ranges = makeWorkRanges(
+            frontierCount,
+            useParallel ? topologyWorkerCount : 1);
+        if (ranges.size() <= 1) {
+            if (!ranges.empty()) {
+                computeFrontierRange(ranges[0]);
+            }
+        } else {
+            std::vector<std::thread> workers;
+            workers.reserve(ranges.size() - 1);
+            for (std::size_t i = 1; i < ranges.size(); ++i) {
+                workers.emplace_back([&, i]() {
+                    computeFrontierRange(ranges[i]);
+                });
+            }
+            computeFrontierRange(ranges[0]);
+            for (std::thread& worker : workers) {
+                worker.join();
+            }
+        }
+
+        for (uint32_t i = 0; i < frontierCount; ++i) {
+            const uint32_t cell = frontier[i];
+            if (deferredFrontier[i]) {
+                if (labels[cell] == invalid && !inFrontier[cell]) {
+                    inFrontier[cell] = 1;
+                    nextFrontier.push_back(cell);
+                }
+            } else if (assignmentLabels[i] != invalid) {
+                assignments.push_back({cell, assignmentLabels[i]});
+            }
         }
 
         if (assignments.empty()) {
@@ -1291,6 +1532,58 @@ std::vector<uint32_t> partitionCentroids(const std::vector<Vec3>& centroids,
     }
     if (method == BlockPartitionMethod::BasicKMeans) {
         return basicKMeansPartitionCentroids(centroids, clusterCount, params);
+    }
+    if (method == BlockPartitionMethod::TopologyRepair) {
+        const auto kmeansBegin = std::chrono::steady_clock::now();
+        std::vector<uint32_t> labels =
+            basicKMeansPartitionCentroids(centroids, clusterCount, params);
+        const std::vector<uint32_t> kmeansLabels = labels;
+        const auto kmeansEnd = std::chrono::steady_clock::now();
+
+        const auto adjacencyBegin = std::chrono::steady_clock::now();
+        if (adjacency.empty()) {
+            adjacency = buildCellFaceAdjacency(cells);
+        }
+        const auto adjacencyEnd = std::chrono::steady_clock::now();
+
+        const auto connectedBegin = std::chrono::steady_clock::now();
+        labels = enforceConnectedLabels(std::move(labels), adjacency, clusterCount);
+        const uint32_t connectedChanged = countChangedLabels(kmeansLabels, labels);
+        const double repairedCv = labelCountCoefficientOfVariation(labels, clusterCount);
+        const auto connectedEnd = std::chrono::steady_clock::now();
+
+        const auto refineBegin = std::chrono::steady_clock::now();
+        const std::vector<uint32_t> connectedLabels = labels;
+        uint32_t repairRefinementMoves = 0;
+        labels = refineTopologyRepairLabels(
+            std::move(labels),
+            adjacency,
+            clusterCount,
+            params,
+            &repairRefinementMoves);
+        const uint32_t refinementChanged = countChangedLabels(connectedLabels, labels);
+        const auto refineEnd = std::chrono::steady_clock::now();
+
+        const auto connected2Begin = std::chrono::steady_clock::now();
+        const std::vector<uint32_t> refinedLabels = labels;
+        labels = enforceConnectedLabels(std::move(labels), adjacency, clusterCount);
+        const uint32_t connected2Changed = countChangedLabels(refinedLabels, labels);
+        const auto connected2End = std::chrono::steady_clock::now();
+
+        if (clusteringTraceEnabled()) {
+            std::cerr << "  topology repair kmeans:    " << elapsedMs(kmeansBegin, kmeansEnd) << " ms\n";
+            std::cerr << "  topology repair adjacency: " << elapsedMs(adjacencyBegin, adjacencyEnd) << " ms\n";
+            std::cerr << "  topology repair connected: " << elapsedMs(connectedBegin, connectedEnd) << " ms\n";
+            std::cerr << "  topology repair refinement: " << elapsedMs(refineBegin, refineEnd) << " ms\n";
+            std::cerr << "  topology repair connected2: " << elapsedMs(connected2Begin, connected2End) << " ms\n";
+            std::cerr << "  topology repair connected changed: " << connectedChanged << '\n';
+            std::cerr << "  topology repair refinement moves: " << repairRefinementMoves << '\n';
+            std::cerr << "  topology repair refinement changed: " << refinementChanged << '\n';
+            std::cerr << "  topology repair connected2 changed: " << connected2Changed << '\n';
+            std::cerr << "  topology repair total changed: " << countChangedLabels(kmeansLabels, labels) << '\n';
+            std::cerr << "  topology repair cv: " << repairedCv << '\n';
+        }
+        return labels;
     }
 
     const auto adjacencyBegin = std::chrono::steady_clock::now();

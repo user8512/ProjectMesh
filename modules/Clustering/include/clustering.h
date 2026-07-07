@@ -14,6 +14,7 @@ enum class BlockPartitionMethod : uint32_t {
     Aabb = 0,
     TopologyAwareKMeans = 1,
     BasicKMeans = 2,
+    TopologyRepair = 3,
 };
 
 struct ClusteringParams {
