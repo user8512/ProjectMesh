@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cctype>
 #include <cstdio>
 #include <exception>
 #include <fstream>
@@ -20,6 +21,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
+
+#ifdef PROJECTMESH_ENABLE_CUDA
+#include <cuda_profiler_api.h>
 #endif
 
 namespace {
@@ -114,6 +119,13 @@ std::string optionValue(int argc,
 
 bool isFlagArgument(const char* arg) {
     return arg != nullptr && arg[0] == '-';
+}
+
+bool isUnsignedInteger(const std::string& value) {
+    return !value.empty() &&
+        std::all_of(value.begin(), value.end(), [](unsigned char c) {
+            return std::isdigit(c) != 0;
+        });
 }
 
 void clearPathIfExists(const std::string& path) {
@@ -230,6 +242,119 @@ void printSmoothingTiming(const meshblock::MeshSmoothingTiming& timing) {
     std::cout << "    total measured:          " << timing.totalMs << " ms\n";
 }
 
+std::size_t selectProfileBlockIndex(const std::vector<meshblock::MeshBlock>& blocks,
+                                    const std::string& selector) {
+    if (blocks.empty()) {
+        throw std::runtime_error("No blocks available for subdivision block kernel profiling");
+    }
+
+    if (selector == "largest") {
+        std::size_t best = 0;
+        for (std::size_t i = 1; i < blocks.size(); ++i) {
+            if (blocks[i].coreCellCount > blocks[best].coreCellCount) {
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    if (!isUnsignedInteger(selector)) {
+        throw std::runtime_error("--profile-block-index must be 'largest' or a zero-based block index");
+    }
+
+    const std::size_t index = static_cast<std::size_t>(std::stoull(selector));
+    if (index >= blocks.size()) {
+        throw std::runtime_error("--profile-block-index is out of range");
+    }
+    return index;
+}
+
+void runSubdivisionBlockKernelProfile(const std::vector<meshblock::Vec3>& verts,
+                                      const std::vector<meshblock::MeshBlock::Hex>& cells,
+                                      const meshblock::ClusteringParams& params,
+                                      bool useGpu,
+                                      const std::string& blockSelector,
+                                      uint32_t warmup,
+                                      uint32_t repeat) {
+    if (repeat == 0) {
+        throw std::runtime_error("--profile-repeat must be >= 1");
+    }
+
+    const auto buildBegin = std::chrono::steady_clock::now();
+    meshblock::ClusteredMeshBlockBuildResult blockBuild =
+        meshblock::buildClusteredMeshBlocksWithTiming(verts, cells, params);
+    const auto buildEnd = std::chrono::steady_clock::now();
+    if (blockBuild.blocks.empty()) {
+        throw std::runtime_error("Subdivision block kernel profiling produced no blocks");
+    }
+
+    const std::size_t blockIndex = selectProfileBlockIndex(blockBuild.blocks, blockSelector);
+    const meshblock::MeshBlock& block = blockBuild.blocks[blockIndex];
+
+    std::cout << "Subdivision Block Kernel Profile\n";
+    std::cout << "  profile device:          " << (useGpu ? "gpu" : "cpu") << '\n';
+    std::cout << "  blocks built:            " << blockBuild.blocks.size() << '\n';
+    std::cout << "  selected block index:    " << blockIndex << '\n';
+    std::cout << "  selected block id:       " << block.blockId << '\n';
+    std::cout << "  selected core cells:     " << block.coreCellCount << '\n';
+    std::cout << "  selected local cells:    " << block.cellVerts.size() << '\n';
+    std::cout << "  selected local vertices: " << block.vertsPos.size() << '\n';
+    std::cout << "  warmup iterations:       " << warmup << '\n';
+    std::cout << "  measured iterations:     " << repeat << '\n';
+    std::cout << "Timing\n";
+    std::cout << "  build profile blocks:    " << elapsedMs(buildBegin, buildEnd) << " ms\n";
+    std::cout << "  compute cell centroids:  " << blockBuild.timing.computeCellCentroidsMs << " ms\n";
+    std::cout << "  AABB clustering:         " << blockBuild.timing.aabbClusteringMs << " ms\n";
+    std::cout << "  build block structures:  " << blockBuild.timing.buildBlockStructuresMs << " ms\n";
+
+    volatile std::size_t consumedVertices = 0;
+    volatile std::size_t consumedCells = 0;
+    for (uint32_t i = 0; i < warmup; ++i) {
+        meshblock::MeshBlockSubdivisionResult result = useGpu
+            ? meshblock::catmullClarkSubdivideGpuRaw(block, nullptr)
+            : meshblock::catmullClarkSubdivideCpuRaw(block, nullptr);
+        consumedVertices += result.verts.size();
+        consumedCells += result.cells.size();
+    }
+
+    meshblock::MeshBlockSubdivisionTiming totalTiming;
+
+#ifdef PROJECTMESH_ENABLE_CUDA
+    if (useGpu) {
+        cudaProfilerStart();
+    }
+#endif
+
+    const auto repeatBegin = std::chrono::steady_clock::now();
+    for (uint32_t i = 0; i < repeat; ++i) {
+        meshblock::MeshBlockSubdivisionTiming iterationTiming;
+        meshblock::MeshBlockSubdivisionResult result = useGpu
+            ? meshblock::catmullClarkSubdivideGpuRaw(block, &iterationTiming)
+            : meshblock::catmullClarkSubdivideCpuRaw(block, &iterationTiming);
+        totalTiming.add(iterationTiming);
+        consumedVertices += result.verts.size();
+        consumedCells += result.cells.size();
+    }
+    const auto repeatEnd = std::chrono::steady_clock::now();
+
+#ifdef PROJECTMESH_ENABLE_CUDA
+    if (useGpu) {
+        cudaProfilerStop();
+    }
+#endif
+
+    const double repeatWallMs = elapsedMs(repeatBegin, repeatEnd);
+    const double divisor = static_cast<double>(repeat);
+    std::cout << "  repeat wall:             " << repeatWallMs << " ms\n";
+    std::cout << "  avg repeat wall:         " << repeatWallMs / divisor << " ms\n";
+    std::cout << "  avg block total:         " << totalTiming.totalMs / divisor << " ms\n";
+    std::cout << "  avg block point compute: " << totalTiming.pointComputeMs / divisor << " ms\n";
+    std::cout << "  avg block child topology:" << totalTiming.childTopologyMs / divisor << " ms\n";
+    std::cout << "  avg block GPU download:  " << totalTiming.gpuDownloadMs / divisor << " ms\n";
+    std::cout << "  consumed vertices:       " << consumedVertices << '\n';
+    std::cout << "  consumed cells:          " << consumedCells << '\n';
+}
+
 void printQualityResult(const char* name, const meshblock::quality::HexQualityResult& result) {
     std::cout << "  " << name
               << ": min " << result.minValue
@@ -321,6 +446,15 @@ int main(int argc, char** argv) {
         const bool writeSourceMesh = hasFlag(argc, argv, "--write-source");
         const bool writeBlocks = hasFlag(argc, argv, "--write-blocks");
         const bool clusterOnly = hasFlag(argc, argv, "--cluster-only");
+        const bool profileSubdivisionBlockKernel =
+            hasFlag(argc, argv, "--profile-subdivide-block-kernel");
+        const std::string profileBlockIndex =
+            optionValue(argc, argv, "--profile-block-index", "largest");
+        const uint32_t profileRepeat = static_cast<uint32_t>(std::max<unsigned long>(
+            1,
+            std::stoul(optionValue(argc, argv, "--profile-repeat", "100"))));
+        const uint32_t profileWarmup = static_cast<uint32_t>(std::stoul(
+            optionValue(argc, argv, "--profile-warmup", "5")));
         const std::string subdividedMeshPath =
             optionValue(argc, argv, "--subdivide-output", "after_subdiv.mesh");
         const std::string smoothedMeshPath =
@@ -398,6 +532,18 @@ int main(int argc, char** argv) {
             const auto clusterEnd = std::chrono::steady_clock::now();
             printRawBlockSummary(rawBlocks);
             std::cout << "  cluster only:     " << elapsedMs(clusterBegin, clusterEnd) << " ms\n";
+            return ok ? 0 : 2;
+        }
+
+        if (profileSubdivisionBlockKernel) {
+            runSubdivisionBlockKernelProfile(
+                verts,
+                cells,
+                params,
+                subdivideDevice == "gpu",
+                profileBlockIndex,
+                profileWarmup,
+                profileRepeat);
             return ok ? 0 : 2;
         }
 

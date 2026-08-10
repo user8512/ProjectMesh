@@ -179,6 +179,7 @@ if(PROJECTMESH_BUILD_VIEWER)
         PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/modules/Viewer/include"
             "${CMAKE_CURRENT_SOURCE_DIR}/external/glm"
+            "${CMAKE_CURRENT_SOURCE_DIR}/external/glfw/deps"
     )
     target_link_libraries(meshblock_viewer
         PRIVATE

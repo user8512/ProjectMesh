@@ -16,6 +16,9 @@
 #include <imgui_impl_glfw.h>
 #include <imgui_impl_opengl3.h>
 
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include <stb_image_write.h>
+
 #include <glm/glm.hpp>
 #include <glm/ext/matrix_projection.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -470,6 +473,13 @@ bool hasFileExtension(const std::string& path) {
     return dot != std::string::npos && (slash == std::string::npos || dot > slash);
 }
 
+std::string withPngExtension(std::string path) {
+    if (!path.empty() && !hasFileExtension(path)) {
+        path += ".png";
+    }
+    return path;
+}
+
 std::string withMeshExtension(std::string path) {
     if (!path.empty() && !hasFileExtension(path)) {
         path += ".mesh";
@@ -506,6 +516,34 @@ std::string timestampForFileName() {
     std::ostringstream out;
     out << std::put_time(&localTime, "%Y%m%d_%H%M%S");
     return out.str();
+}
+
+void writeScreenshotPng(const std::string& path, int width, int height) {
+    if (width <= 0 || height <= 0) {
+        throw std::runtime_error("Screenshot size is invalid");
+    }
+
+    const std::string outputPath = withPngExtension(path);
+    std::filesystem::create_directories(std::filesystem::path(outputPath).parent_path());
+
+    std::vector<uint8_t> pixels(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3u);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadBuffer(GL_BACK);
+    glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+
+    std::vector<uint8_t> flipped(pixels.size());
+    const std::size_t rowBytes = static_cast<std::size_t>(width) * 3u;
+    for (int y = 0; y < height; ++y) {
+        const std::size_t src = static_cast<std::size_t>(height - 1 - y) * rowBytes;
+        const std::size_t dst = static_cast<std::size_t>(y) * rowBytes;
+        std::copy(pixels.begin() + static_cast<std::ptrdiff_t>(src),
+                  pixels.begin() + static_cast<std::ptrdiff_t>(src + rowBytes),
+                  flipped.begin() + static_cast<std::ptrdiff_t>(dst));
+    }
+
+    if (stbi_write_png(outputPath.c_str(), width, height, 3, flipped.data(), width * 3) == 0) {
+        throw std::runtime_error("Failed to write screenshot PNG: " + outputPath);
+    }
 }
 
 std::string writeSubdivisionTimingLog(const std::filesystem::path& startupDirectory,
@@ -1087,6 +1125,8 @@ int main(int argc, char** argv) {
         bool smoothingInProgress = false;
         std::future<ClipWarmupResult> clipWarmupJob;
         bool clipWarmupInProgress = false;
+        bool screenshotPending = false;
+        std::string pendingScreenshotPath;
         meshblock::quality::ScaledJacobianResult scaledJacobian;
         meshblock::quality::AspectRatioResult aspectRatio;
         meshblock::quality::SkewnessResult skewness;
@@ -2097,6 +2137,15 @@ int main(int argc, char** argv) {
                         updateGpuMesh(gpu, render);
                     }
                 }
+                ImGui::SameLine();
+                if (ImGui::Button("Screenshot")) {
+                    const std::filesystem::path screenshotDirectory =
+                        startupDirectory / "output" / "screenshots";
+                    pendingScreenshotPath =
+                        (screenshotDirectory / ("viewer_screenshot_" + timestampForFileName() + ".png")).string();
+                    screenshotPending = true;
+                    state.operationStatus = "Screenshot pending...";
+                }
                 if (!hasMesh || operationBusy) {
                     ImGui::EndDisabled();
                 }
@@ -2187,39 +2236,56 @@ int main(int argc, char** argv) {
                 glm::translate(glm::mat4(1.0f), -modelCenter);
             const glm::mat4 mvp = proj * view * model;
 
-            glViewport(0, 0, width, height);
-            glClearColor(0.12f, 0.14f, 0.16f, 1.0f);
-            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            auto drawMeshScene = [&](const glm::vec3& clearColor) {
+                glViewport(0, 0, width, height);
+                glClearColor(clearColor.r, clearColor.g, clearColor.b, 1.0f);
+                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-            glUseProgram(program);
-            glUniformMatrix4fv(glGetUniformLocation(program, "uMvp"), 1, GL_FALSE, glm::value_ptr(mvp));
-            glUniformMatrix4fv(glGetUniformLocation(program, "uModel"), 1, GL_FALSE, glm::value_ptr(model));
-            glUniform3fv(glGetUniformLocation(program, "uCameraPosition"), 1, glm::value_ptr(eye));
-            glBindVertexArray(gpu.vao);
+                glUseProgram(program);
+                glUniformMatrix4fv(glGetUniformLocation(program, "uMvp"), 1, GL_FALSE, glm::value_ptr(mvp));
+                glUniformMatrix4fv(glGetUniformLocation(program, "uModel"), 1, GL_FALSE, glm::value_ptr(model));
+                glUniform3fv(glGetUniformLocation(program, "uCameraPosition"), 1, glm::value_ptr(eye));
+                glBindVertexArray(gpu.vao);
 
-            if (state.showSurface && gpu.triangleIndexCount > 0) {
-                const glm::vec3 surfaceTint =
-                    state.qualityEnabled && state.activeQualityMetric != QualityMetric::None
-                        ? glm::vec3(1.0f)
-                        : state.surfaceColor;
-                glUniform3fv(glGetUniformLocation(program, "uColor"), 1, glm::value_ptr(surfaceTint));
-                glUniform1i(glGetUniformLocation(program, "uUseLighting"), 1);
-                glVertexArrayElementBuffer(gpu.vao, gpu.triangleEbo);
-                glEnable(GL_POLYGON_OFFSET_FILL);
-                glPolygonOffset(1.0f, 1.0f);
-                glDrawElements(GL_TRIANGLES, gpu.triangleIndexCount, GL_UNSIGNED_INT, nullptr);
-                glDisable(GL_POLYGON_OFFSET_FILL);
+                if (state.showSurface && gpu.triangleIndexCount > 0) {
+                    const glm::vec3 surfaceTint =
+                        state.qualityEnabled && state.activeQualityMetric != QualityMetric::None
+                            ? glm::vec3(1.0f)
+                            : state.surfaceColor;
+                    glUniform3fv(glGetUniformLocation(program, "uColor"), 1, glm::value_ptr(surfaceTint));
+                    glUniform1i(glGetUniformLocation(program, "uUseLighting"), 1);
+                    glVertexArrayElementBuffer(gpu.vao, gpu.triangleEbo);
+                    glEnable(GL_POLYGON_OFFSET_FILL);
+                    glPolygonOffset(1.0f, 1.0f);
+                    glDrawElements(GL_TRIANGLES, gpu.triangleIndexCount, GL_UNSIGNED_INT, nullptr);
+                    glDisable(GL_POLYGON_OFFSET_FILL);
+                }
+
+                if (state.showWireframe && gpu.lineIndexCount > 0) {
+                    glUniform3fv(glGetUniformLocation(program, "uColor"), 1, glm::value_ptr(state.wireColor));
+                    glUniform1i(glGetUniformLocation(program, "uUseLighting"), 0);
+                    glLineWidth(state.lineWidth);
+                    glDepthFunc(GL_LEQUAL);
+                    glVertexArrayElementBuffer(gpu.vao, gpu.lineEbo);
+                    glDrawElements(GL_LINES, gpu.lineIndexCount, GL_UNSIGNED_INT, nullptr);
+                    glDepthFunc(GL_LESS);
+                }
+            };
+
+            if (screenshotPending) {
+                try {
+                    drawMeshScene(glm::vec3(1.0f));
+                    writeScreenshotPng(pendingScreenshotPath, width, height);
+                    state.operationStatus = "Screenshot saved: " + pendingScreenshotPath;
+                } catch (const std::exception& e) {
+                    state.operationStatus = std::string("Screenshot failed: ") + e.what();
+                    std::cerr << state.operationStatus << '\n';
+                }
+                screenshotPending = false;
+                pendingScreenshotPath.clear();
             }
 
-            if (state.showWireframe && gpu.lineIndexCount > 0) {
-                glUniform3fv(glGetUniformLocation(program, "uColor"), 1, glm::value_ptr(state.wireColor));
-                glUniform1i(glGetUniformLocation(program, "uUseLighting"), 0);
-                glLineWidth(state.lineWidth);
-                glDepthFunc(GL_LEQUAL);
-                glVertexArrayElementBuffer(gpu.vao, gpu.lineEbo);
-                glDrawElements(GL_LINES, gpu.lineIndexCount, GL_UNSIGNED_INT, nullptr);
-                glDepthFunc(GL_LESS);
-            }
+            drawMeshScene(glm::vec3(0.12f, 0.14f, 0.16f));
 
             drawQualityLegend(state.qualityEnabled ? state.activeQualityMetric : QualityMetric::None, width, height);
             drawAxisOverlay(view, state.modelRotation, width, height);
