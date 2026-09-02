@@ -531,6 +531,22 @@ void expandTimingRange(std::chrono::steady_clock::time_point begin,
     }
 }
 
+void copyBlockBuildTiming(const ClusteredMeshBlockBuildTiming& buildTiming,
+                          MeshSubdivisionTiming& timing) {
+    timing.computeCellCentroidsMs = buildTiming.computeCellCentroidsMs;
+    timing.aabbClusteringMs = buildTiming.aabbClusteringMs;
+    timing.buildBlocksMs = buildTiming.buildBlockStructuresMs;
+    timing.coreListBuildMs = buildTiming.coreListBuildMs;
+    timing.vertexCellAdjacencyMs = buildTiming.vertexCellAdjacencyMs;
+    timing.rawBlockPackingMs = buildTiming.rawBlockPackingMs;
+    timing.connectivityInputUploadMs = buildTiming.connectivityInputUploadMs;
+    timing.localEntityConstructionMs = buildTiming.localEntityConstructionMs;
+    timing.topDownHostMaterializeMs = buildTiming.topDownHostMaterializeMs;
+    timing.tcscConstructionMs = buildTiming.tcscConstructionMs;
+    timing.totalConnectivityMs = buildTiming.totalConnectivityMs;
+    timing.blocks.buildTcsrTcscMs = buildTiming.buildMeshBlocksMs;
+}
+
 uint32_t parallelGlobalIdsThreadCount() {
     const uint32_t hardwareThreads = std::max(1u, std::thread::hardware_concurrency());
     return std::min<uint32_t>(4, hardwareThreads);
@@ -1196,10 +1212,7 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
                     pendingBlocks.push_back(std::move(task));
                 });
 
-        localTiming.computeCellCentroidsMs = blockBuildTiming.computeCellCentroidsMs;
-        localTiming.aabbClusteringMs = blockBuildTiming.aabbClusteringMs;
-        localTiming.buildBlocksMs = blockBuildTiming.buildBlockStructuresMs;
-        localTiming.blocks.buildTcsrTcscMs = blockBuildTiming.buildMeshBlocksMs;
+        copyBlockBuildTiming(blockBuildTiming, localTiming);
 
         std::vector<std::future<ProcessedSubdivisionBlock>> tasks;
         {
@@ -1271,6 +1284,14 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
         const auto buildBlocksEnd = std::chrono::steady_clock::now();
         localTiming.buildBlocksMs = elapsedMs(buildBlocksBegin, buildBlocksEnd);
         localTiming.blocks.buildTcsrTcscMs = localTiming.buildBlocksMs;
+        if (!inputBlocks.empty()) {
+            const MeshBlockBuildTiming& blockTiming = inputBlocks.back().lastBuildTiming;
+            localTiming.connectivityInputUploadMs = blockTiming.connectivityInputUploadMs;
+            localTiming.localEntityConstructionMs = blockTiming.localEntityConstructionMs;
+            localTiming.topDownHostMaterializeMs = blockTiming.topDownHostMaterializeMs;
+            localTiming.tcscConstructionMs = blockTiming.tcscConstructionMs;
+            localTiming.totalConnectivityMs = blockTiming.totalConnectivityMs;
+        }
     } else if (precomputedBlocks != nullptr) {
         const auto buildBlocksBegin = std::chrono::steady_clock::now();
         inputBlocks.reserve(precomputedBlocks->size());
@@ -1284,10 +1305,7 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
         ClusteredMeshBlockBuildResult blockBuild =
             buildClusteredMeshBlocksWithTiming(verts, hexes, clusteringParams);
         inputBlocks = std::move(blockBuild.blocks);
-        localTiming.computeCellCentroidsMs = blockBuild.timing.computeCellCentroidsMs;
-        localTiming.aabbClusteringMs = blockBuild.timing.aabbClusteringMs;
-        localTiming.buildBlocksMs = blockBuild.timing.buildBlockStructuresMs;
-        localTiming.blocks.buildTcsrTcscMs = blockBuild.timing.buildMeshBlocksMs;
+        copyBlockBuildTiming(blockBuild.timing, localTiming);
     }
 
     const std::size_t singleBlock = onlyNonEmptyBlockIndex(inputBlocks);

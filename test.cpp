@@ -216,19 +216,27 @@ void printSubdivisionTiming(const meshblock::MeshSubdivisionTiming& timing) {
     std::cout << "  subdivide detail\n";
     std::cout << "    processed blocks:        " << timing.processedBlocks << '\n';
     std::cout << "    pipeline depth:          " << timing.pipelineDepth << '\n';
-    std::cout << "    compute cell centroids:  " << timing.computeCellCentroidsMs << " ms\n";
-    std::cout << "    AABB clustering:         " << timing.aabbClusteringMs << " ms\n";
-    std::cout << "    build block structures:  " << timing.buildBlocksMs << " ms\n";
-    std::cout << "    block total:             " << blocks.totalMs << " ms\n";
-    std::cout << "    block point compute:     " << blocks.pointComputeMs << " ms\n";
-    std::cout << "    block child topology:    " << blocks.childTopologyMs << " ms\n";
-    std::cout << "    block GPU download:      " << blocks.gpuDownloadMs << " ms\n";
-    std::cout << "    block build TCSR/TCSC:   " << blocks.buildTcsrTcscMs << " ms\n";
-    std::cout << "    block local/global remap: " << blocks.localGlobalRemapMs << " ms\n";
-    std::cout << "    merge/dedup:             " << timing.mergeDedupMs << " ms\n";
-    std::cout << "    final raw assembly:      " << timing.finalRawAssemblyMs << " ms\n";
-    std::cout << "    after block build:       " << timing.afterBlockBuildToFinishMs << " ms\n";
-    std::cout << "    total measured:          " << timing.totalMs << " ms\n";
+    std::cout << "    compute cell centroids [wall]:  " << timing.computeCellCentroidsMs << " ms\n";
+    std::cout << "    AABB clustering [wall]:         " << timing.aabbClusteringMs << " ms\n";
+    std::cout << "    build block structures [wall]:  " << timing.buildBlocksMs << " ms\n";
+    std::cout << "    Pk core lists [wall]:           " << timing.coreListBuildMs << " ms\n";
+    std::cout << "    Pk vertex-cell adjacency [wall]:" << timing.vertexCellAdjacencyMs << " ms\n";
+    std::cout << "    Pk raw block packing [sum]:     " << timing.rawBlockPackingMs << " ms\n";
+    std::cout << "    Lk input upload [sum]:          " << timing.connectivityInputUploadMs << " ms\n";
+    std::cout << "    Lk local entities [sum]:        " << timing.localEntityConstructionMs << " ms\n";
+    std::cout << "    Lk top-down materialize [sum]:  " << timing.topDownHostMaterializeMs << " ms\n";
+    std::cout << "    Ok TCSC/operators [sum]:        " << timing.tcscConstructionMs << " ms\n";
+    std::cout << "    Lk/Ok connectivity total [sum]: " << timing.totalConnectivityMs << " ms\n";
+    std::cout << "    block total [wall]:             " << blocks.totalMs << " ms\n";
+    std::cout << "    block point compute [span]:     " << blocks.pointComputeMs << " ms\n";
+    std::cout << "    block child topology [sum]:     " << blocks.childTopologyMs << " ms\n";
+    std::cout << "    block GPU download [sum]:       " << blocks.gpuDownloadMs << " ms\n";
+    std::cout << "    block build TCSR/TCSC [wall]:   " << blocks.buildTcsrTcscMs << " ms\n";
+    std::cout << "    block local/global remap [max]: " << blocks.localGlobalRemapMs << " ms\n";
+    std::cout << "    merge/dedup [sum]:              " << timing.mergeDedupMs << " ms\n";
+    std::cout << "    final raw assembly [wall]:      " << timing.finalRawAssemblyMs << " ms\n";
+    std::cout << "    after block build [wall]:       " << timing.afterBlockBuildToFinishMs << " ms\n";
+    std::cout << "    total measured [wall]:          " << timing.totalMs << " ms\n";
 }
 
 void printSmoothingTiming(const meshblock::MeshSmoothingTiming& timing) {

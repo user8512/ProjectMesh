@@ -21,6 +21,14 @@ TIMING_KEYS = {
     "compute cell centroids": "compute_cell_centroids_ms",
     "AABB clustering": "aabb_clustering_ms",
     "build block structures": "build_block_structures_ms",
+    "Pk core lists": "pk_core_lists_ms",
+    "Pk vertex-cell adjacency": "pk_vertex_cell_adjacency_ms",
+    "Pk raw block packing": "pk_raw_block_packing_ms",
+    "Lk input upload": "lk_input_upload_ms",
+    "Lk local entities": "lk_local_entities_ms",
+    "Lk top-down materialize": "lk_top_down_materialize_ms",
+    "Ok TCSC/operators": "ok_tcsc_operators_ms",
+    "Lk/Ok connectivity total": "lk_ok_connectivity_total_ms",
     "block total": "block_total_ms",
     "block point compute": "block_point_compute_ms",
     "block child topology": "block_child_topology_ms",
@@ -54,6 +62,14 @@ CSV_FIELDS = [
     "compute_cell_centroids_ms",
     "aabb_clustering_ms",
     "build_block_structures_ms",
+    "pk_core_lists_ms",
+    "pk_vertex_cell_adjacency_ms",
+    "pk_raw_block_packing_ms",
+    "lk_input_upload_ms",
+    "lk_local_entities_ms",
+    "lk_top_down_materialize_ms",
+    "ok_tcsc_operators_ms",
+    "lk_ok_connectivity_total_ms",
     "block_build_tcsr_tcsc_ms",
     "block_point_compute_ms",
     "block_child_topology_ms",
@@ -66,6 +82,7 @@ CSV_FIELDS = [
     "after_block_build_ms",
     "subdivide_total_measured_ms",
     "subdivide_mesh_ms",
+    "wall_excluding_read_ms",
     "user_compute_wall_ms",
     "test_executable_wall_ms",
     "peak_cpu_working_set_mb",
@@ -73,6 +90,8 @@ CSV_FIELDS = [
     "peak_gpu_memory_mb",
     "gpu_memory_source",
     "wall_ratio_vs_unblocked",
+    "subdivide_ratio_vs_unblocked",
+    "subdivide_speedup_vs_unblocked",
     "gpu_memory_ratio_vs_unblocked",
     "gpu_memory_reduction_percent_vs_unblocked",
 ]
@@ -104,6 +123,7 @@ def parse_subdivision_output(output):
             continue
 
         key, value = stripped.split(":", 1)
+        key = key.split("[", 1)[0].strip()
         value = value.strip()
         if key == "source vertices":
             data["source_vertices"] = int(value)
@@ -311,12 +331,27 @@ def row_for_case(model, device, case, baseline_row=None):
         "gpu_memory_source": memory.get("gpu_memory_source"),
     }
     row.update(timing)
+    if isinstance(row.get("user_compute_wall_ms"), (int, float)):
+        read_ms = row.get("read_mesh_ms")
+        if isinstance(read_ms, (int, float)):
+            row["wall_excluding_read_ms"] = max(0.0, row["user_compute_wall_ms"] - read_ms)
 
     if baseline_row is not None:
         baseline_wall = baseline_row.get("user_compute_wall_ms")
         wall_value = row.get("user_compute_wall_ms")
         if isinstance(baseline_wall, (int, float)) and baseline_wall > 0 and isinstance(wall_value, (int, float)):
             row["wall_ratio_vs_unblocked"] = wall_value / baseline_wall
+
+        baseline_subdivide = baseline_row.get("subdivide_total_measured_ms")
+        subdivide_value = row.get("subdivide_total_measured_ms")
+        if (
+            isinstance(baseline_subdivide, (int, float))
+            and baseline_subdivide > 0
+            and isinstance(subdivide_value, (int, float))
+            and subdivide_value > 0
+        ):
+            row["subdivide_ratio_vs_unblocked"] = subdivide_value / baseline_subdivide
+            row["subdivide_speedup_vs_unblocked"] = baseline_subdivide / subdivide_value
 
         baseline_gpu = baseline_row.get("peak_gpu_memory_mb")
         gpu_value = row.get("peak_gpu_memory_mb")
@@ -342,24 +377,37 @@ def write_text_summary(path, rows, detail_root):
     lines.append("Note: component timings are diagnostic costs. In blocked mode, CPU preparation,")
     lines.append("CPU remapping/assembly, GPU kernels, and transfers can overlap across in-flight")
     lines.append("blocks, so component timings are not additive and do not reconstruct wall time.")
+    lines.append("Pk/Lk/Ok sub-steps are accumulated over processed blocks; block/TCSR build and")
+    lines.append("subdivision wall remain elapsed wall-clock stage timings.")
     lines.append("")
     for row in rows:
         lines.append(f"Case: {row['case']}")
         lines.append(f"  blocks: {count_or_blank(row.get('processed_blocks'))}")
         lines.append(f"  pipeline depth: {count_or_blank(row.get('pipeline_depth'))}")
-        lines.append(f"  user compute wall: {value_or_blank(row.get('user_compute_wall_ms'))} ms")
-        lines.append(f"  subdivision measured: {value_or_blank(row.get('subdivide_total_measured_ms'))} ms")
+        lines.append(f"  subdivision wall (excludes mesh read/global-id prepass): {value_or_blank(row.get('subdivide_total_measured_ms'))} ms")
+        lines.append(f"  wall excluding mesh read: {value_or_blank(row.get('wall_excluding_read_ms'))} ms")
+        lines.append(f"  process wall including mesh read: {value_or_blank(row.get('user_compute_wall_ms'))} ms")
         lines.append(f"  peak GPU memory: {value_or_blank(row.get('peak_gpu_memory_mb'))} MiB")
         lines.append(f"  peak CPU working set: {value_or_blank(row.get('peak_cpu_working_set_mb'))} MB")
-        lines.append(f"  partitioning: {value_or_blank(row.get('partitioning_ms'))} ms")
-        lines.append(f"  block/TCSR build: {value_or_blank(row.get('block_build_tcsr_tcsc_ms'))} ms")
-        lines.append(f"  GPU point compute: {value_or_blank(row.get('block_point_compute_ms'))} ms")
-        lines.append(f"  child topology: {value_or_blank(row.get('block_child_topology_ms'))} ms")
-        lines.append(f"  GPU download: {value_or_blank(row.get('block_gpu_download_ms'))} ms")
-        lines.append(f"  CPU local/global remap: {value_or_blank(row.get('block_local_global_remap_ms'))} ms")
-        lines.append(f"  assembly: {value_or_blank(row.get('assembly_ms'))} ms")
+        lines.append(f"  partitioning [wall]: {value_or_blank(row.get('partitioning_ms'))} ms")
+        lines.append(f"  Pk core lists [wall]: {value_or_blank(row.get('pk_core_lists_ms'))} ms")
+        lines.append(f"  Pk vertex-cell adjacency [wall]: {value_or_blank(row.get('pk_vertex_cell_adjacency_ms'))} ms")
+        lines.append(f"  Pk raw block packing [sum]: {value_or_blank(row.get('pk_raw_block_packing_ms'))} ms")
+        lines.append(f"  Lk input upload [sum]: {value_or_blank(row.get('lk_input_upload_ms'))} ms")
+        lines.append(f"  Lk local entities [sum]: {value_or_blank(row.get('lk_local_entities_ms'))} ms")
+        lines.append(f"  Lk top-down materialize [sum]: {value_or_blank(row.get('lk_top_down_materialize_ms'))} ms")
+        lines.append(f"  Ok TCSC/operators [sum]: {value_or_blank(row.get('ok_tcsc_operators_ms'))} ms")
+        lines.append(f"  Lk/Ok connectivity total [sum]: {value_or_blank(row.get('lk_ok_connectivity_total_ms'))} ms")
+        lines.append(f"  block/TCSR build [wall]: {value_or_blank(row.get('block_build_tcsr_tcsc_ms'))} ms")
+        lines.append(f"  GPU point compute [span]: {value_or_blank(row.get('block_point_compute_ms'))} ms")
+        lines.append(f"  child topology [sum]: {value_or_blank(row.get('block_child_topology_ms'))} ms")
+        lines.append(f"  GPU download [sum]: {value_or_blank(row.get('block_gpu_download_ms'))} ms")
+        lines.append(f"  CPU local/global remap [max]: {value_or_blank(row.get('block_local_global_remap_ms'))} ms")
+        lines.append(f"  assembly [sum]: {value_or_blank(row.get('assembly_ms'))} ms")
         if row.get("wall_ratio_vs_unblocked") not in (None, ""):
-            lines.append(f"  wall ratio vs unblocked: {value_or_blank(row.get('wall_ratio_vs_unblocked'))}")
+            lines.append(f"  process-wall ratio vs unblocked: {value_or_blank(row.get('wall_ratio_vs_unblocked'))}")
+        if row.get("subdivide_speedup_vs_unblocked") not in (None, ""):
+            lines.append(f"  subdivision speedup vs unblocked: {value_or_blank(row.get('subdivide_speedup_vs_unblocked'))}x")
         if row.get("gpu_memory_reduction_percent_vs_unblocked") not in (None, ""):
             lines.append(
                 "  GPU memory reduction vs unblocked: "
@@ -503,8 +551,9 @@ def main():
     for row in rows:
         print(f"{row['case']}")
         print(f"  blocks: {count_or_blank(row.get('processed_blocks'))}")
-        print(f"  user compute wall: {value_or_blank(row.get('user_compute_wall_ms'))} ms")
-        print(f"  subdivide measured: {value_or_blank(row.get('subdivide_total_measured_ms'))} ms")
+        print(f"  subdivision wall: {value_or_blank(row.get('subdivide_total_measured_ms'))} ms")
+        print(f"  wall excluding read: {value_or_blank(row.get('wall_excluding_read_ms'))} ms")
+        print(f"  process wall incl. read: {value_or_blank(row.get('user_compute_wall_ms'))} ms")
         print(f"  peak GPU memory: {value_or_blank(row.get('peak_gpu_memory_mb'))} MiB")
         print(f"  peak CPU working set: {value_or_blank(row.get('peak_cpu_working_set_mb'))} MB")
     blocked_blocks = rows[1].get("processed_blocks") if len(rows) > 1 else None

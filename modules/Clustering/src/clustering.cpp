@@ -187,7 +187,18 @@ uint32_t chooseRawBlockThreadCount(uint32_t clusterCount,
 }
 
 // 鍏潰浣撲綋蹇冿紝鐢ㄤ簬 AABB 绌洪棿鍒囧垎銆?
-MeshBlock buildMeshBlockFromRaw(RawMeshBlock raw, bool deviceResidentCompute = false) {
+void addMeshBlockBuildTiming(ClusteredMeshBlockBuildTiming& timing,
+                             const MeshBlockBuildTiming& blockTiming) {
+    timing.connectivityInputUploadMs += blockTiming.connectivityInputUploadMs;
+    timing.localEntityConstructionMs += blockTiming.localEntityConstructionMs;
+    timing.topDownHostMaterializeMs += blockTiming.topDownHostMaterializeMs;
+    timing.tcscConstructionMs += blockTiming.tcscConstructionMs;
+    timing.totalConnectivityMs += blockTiming.totalConnectivityMs;
+}
+
+MeshBlock buildMeshBlockFromRaw(RawMeshBlock raw,
+                                bool deviceResidentCompute = false,
+                                ClusteredMeshBlockBuildTiming* timing = nullptr) {
     MeshBlock block;
     if (deviceResidentCompute) {
         block.buildFromHexesForGpuCompute(
@@ -199,6 +210,9 @@ MeshBlock buildMeshBlockFromRaw(RawMeshBlock raw, bool deviceResidentCompute = f
     block.coreCellCount = raw.coreCellCount;
     block.globalVertIds = std::move(raw.globalVertIds);
     block.globalCellIds = std::move(raw.globalCellIds);
+    if (timing != nullptr) {
+        addMeshBlockBuildTiming(*timing, block.lastBuildTiming);
+    }
     return block;
 }
 
@@ -984,7 +998,11 @@ ClusteredMeshBlockBuildResult buildClusteredMeshBlocksWithTiming(
 
     if (activeClusterCount == 1) {
         const auto meshBlockBegin = std::chrono::steady_clock::now();
-        result.blocks.push_back(buildMeshBlockFromRaw(buildSingleRawMeshBlock(verts, cells), true));
+        const auto rawBegin = std::chrono::steady_clock::now();
+        RawMeshBlock raw = buildSingleRawMeshBlock(verts, cells);
+        const auto rawEnd = std::chrono::steady_clock::now();
+        result.timing.rawBlockPackingMs = elapsedMs(rawBegin, rawEnd);
+        result.blocks.push_back(buildMeshBlockFromRaw(std::move(raw), true, &result.timing));
         const auto meshBlockEnd = std::chrono::steady_clock::now();
         result.timing.buildMeshBlocksMs = elapsedMs(meshBlockBegin, meshBlockEnd);
         result.timing.buildBlockStructuresMs = result.timing.buildMeshBlocksMs;
@@ -1042,14 +1060,18 @@ ClusteredMeshBlockBuildResult buildClusteredMeshBlocksWithTiming(
         coreCells[labels[c]].push_back(c);
     }
     const auto coreEnd = std::chrono::steady_clock::now();
+    result.timing.coreListBuildMs = elapsedMs(coreBegin, coreEnd);
 
     const auto vertexCellsBegin = std::chrono::steady_clock::now();
     const VertexCellAdjacency vertexCells =
         buildVertexCells(static_cast<uint32_t>(verts.size()), cells);
     const auto vertexCellsEnd = std::chrono::steady_clock::now();
+    result.timing.vertexCellAdjacencyMs = elapsedMs(vertexCellsBegin, vertexCellsEnd);
 
     std::vector<MeshBlock> blockSlots(clusterCount);
     std::vector<uint8_t> blockPresent(clusterCount, 0);
+    ClusteredMeshBlockBuildTiming aggregateBlockTiming;
+    std::mutex aggregateTimingMutex;
 
     const auto meshBlockBegin = std::chrono::steady_clock::now();
     const uint32_t buildThreads = chooseRawBlockThreadCount(clusterCount, verts.size(), cells.size());
@@ -1061,11 +1083,14 @@ ClusteredMeshBlockBuildResult buildClusteredMeshBlocksWithTiming(
         std::vector<uint32_t> touchedLocalVerts;
         std::vector<uint32_t> cellStamp(cells.size(), 0);
 
+        ClusteredMeshBlockBuildTiming localBlockTiming;
+        double localRawPackingMs = 0.0;
         for (uint32_t cluster = range.begin; cluster < range.end; ++cluster) {
             if (coreCells[cluster].empty()) {
                 continue;
             }
 
+            const auto rawBegin = std::chrono::steady_clock::now();
             RawMeshBlock raw = buildRawBlockForCluster(
                 cluster,
                 coreCells,
@@ -1077,9 +1102,18 @@ ClusteredMeshBlockBuildResult buildClusteredMeshBlocksWithTiming(
                 vertexLocal,
                 touchedLocalVerts,
                 cellStamp);
-            blockSlots[cluster] = buildMeshBlockFromRaw(std::move(raw), true);
+            const auto rawEnd = std::chrono::steady_clock::now();
+            localRawPackingMs += elapsedMs(rawBegin, rawEnd);
+            blockSlots[cluster] = buildMeshBlockFromRaw(std::move(raw), true, &localBlockTiming);
             blockPresent[cluster] = 1;
         }
+        std::lock_guard<std::mutex> lock(aggregateTimingMutex);
+        aggregateBlockTiming.rawBlockPackingMs += localRawPackingMs;
+        aggregateBlockTiming.connectivityInputUploadMs += localBlockTiming.connectivityInputUploadMs;
+        aggregateBlockTiming.localEntityConstructionMs += localBlockTiming.localEntityConstructionMs;
+        aggregateBlockTiming.topDownHostMaterializeMs += localBlockTiming.topDownHostMaterializeMs;
+        aggregateBlockTiming.tcscConstructionMs += localBlockTiming.tcscConstructionMs;
+        aggregateBlockTiming.totalConnectivityMs += localBlockTiming.totalConnectivityMs;
     };
 
     if (ranges.size() <= 1) {
@@ -1107,6 +1141,12 @@ ClusteredMeshBlockBuildResult buildClusteredMeshBlocksWithTiming(
     }
     result.timing.buildMeshBlocksMs = elapsedMs(meshBlockBegin, meshBlockEnd);
     result.timing.buildBlockStructuresMs = elapsedMs(coreBegin, meshBlockEnd);
+    result.timing.rawBlockPackingMs = aggregateBlockTiming.rawBlockPackingMs;
+    result.timing.connectivityInputUploadMs = aggregateBlockTiming.connectivityInputUploadMs;
+    result.timing.localEntityConstructionMs = aggregateBlockTiming.localEntityConstructionMs;
+    result.timing.topDownHostMaterializeMs = aggregateBlockTiming.topDownHostMaterializeMs;
+    result.timing.tcscConstructionMs = aggregateBlockTiming.tcscConstructionMs;
+    result.timing.totalConnectivityMs = aggregateBlockTiming.totalConnectivityMs;
     result.timing.totalMs = elapsedMs(totalBegin, std::chrono::steady_clock::now());
 
     if (trace) {
@@ -1143,7 +1183,11 @@ ClusteredMeshBlockBuildTiming buildClusteredMeshBlocksStreaming(
 
     if (activeClusterCount == 1) {
         const auto meshBlockBegin = std::chrono::steady_clock::now();
-        onBlockReady(buildMeshBlockFromRaw(buildSingleRawMeshBlock(verts, cells), true));
+        const auto rawBegin = std::chrono::steady_clock::now();
+        RawMeshBlock raw = buildSingleRawMeshBlock(verts, cells);
+        const auto rawEnd = std::chrono::steady_clock::now();
+        timing.rawBlockPackingMs = elapsedMs(rawBegin, rawEnd);
+        onBlockReady(buildMeshBlockFromRaw(std::move(raw), true, &timing));
         const auto meshBlockEnd = std::chrono::steady_clock::now();
         timing.buildMeshBlocksMs = elapsedMs(meshBlockBegin, meshBlockEnd);
         timing.buildBlockStructuresMs = timing.buildMeshBlocksMs;
@@ -1201,27 +1245,34 @@ ClusteredMeshBlockBuildTiming buildClusteredMeshBlocksStreaming(
         coreCells[labels[c]].push_back(c);
     }
     const auto coreEnd = std::chrono::steady_clock::now();
+    timing.coreListBuildMs = elapsedMs(coreBegin, coreEnd);
 
     const auto vertexCellsBegin = std::chrono::steady_clock::now();
     const VertexCellAdjacency vertexCells =
         buildVertexCells(static_cast<uint32_t>(verts.size()), cells);
     const auto vertexCellsEnd = std::chrono::steady_clock::now();
+    timing.vertexCellAdjacencyMs = elapsedMs(vertexCellsBegin, vertexCellsEnd);
 
     const auto meshBlockBegin = std::chrono::steady_clock::now();
     const uint32_t buildThreads = chooseRawBlockThreadCount(clusterCount, verts.size(), cells.size());
     const std::vector<WorkRange> ranges = makeWorkRanges(clusterCount, buildThreads);
     const uint32_t invalidIndex = std::numeric_limits<uint32_t>::max();
+    ClusteredMeshBlockBuildTiming aggregateBlockTiming;
+    std::mutex aggregateTimingMutex;
 
     auto buildRange = [&](const WorkRange& range) {
         std::vector<uint32_t> vertexLocal(verts.size(), invalidIndex);
         std::vector<uint32_t> touchedLocalVerts;
         std::vector<uint32_t> cellStamp(cells.size(), 0);
+        ClusteredMeshBlockBuildTiming localBlockTiming;
+        double localRawPackingMs = 0.0;
 
         for (uint32_t cluster = range.begin; cluster < range.end; ++cluster) {
             if (coreCells[cluster].empty()) {
                 continue;
             }
 
+            const auto rawBegin = std::chrono::steady_clock::now();
             RawMeshBlock raw = buildRawBlockForCluster(
                 cluster,
                 coreCells,
@@ -1233,8 +1284,17 @@ ClusteredMeshBlockBuildTiming buildClusteredMeshBlocksStreaming(
                 vertexLocal,
                 touchedLocalVerts,
                 cellStamp);
-            onBlockReady(buildMeshBlockFromRaw(std::move(raw), true));
+            const auto rawEnd = std::chrono::steady_clock::now();
+            localRawPackingMs += elapsedMs(rawBegin, rawEnd);
+            onBlockReady(buildMeshBlockFromRaw(std::move(raw), true, &localBlockTiming));
         }
+        std::lock_guard<std::mutex> lock(aggregateTimingMutex);
+        aggregateBlockTiming.rawBlockPackingMs += localRawPackingMs;
+        aggregateBlockTiming.connectivityInputUploadMs += localBlockTiming.connectivityInputUploadMs;
+        aggregateBlockTiming.localEntityConstructionMs += localBlockTiming.localEntityConstructionMs;
+        aggregateBlockTiming.topDownHostMaterializeMs += localBlockTiming.topDownHostMaterializeMs;
+        aggregateBlockTiming.tcscConstructionMs += localBlockTiming.tcscConstructionMs;
+        aggregateBlockTiming.totalConnectivityMs += localBlockTiming.totalConnectivityMs;
     };
 
     if (ranges.size() <= 1) {
@@ -1256,6 +1316,12 @@ ClusteredMeshBlockBuildTiming buildClusteredMeshBlocksStreaming(
 
     timing.buildMeshBlocksMs = elapsedMs(meshBlockBegin, meshBlockEnd);
     timing.buildBlockStructuresMs = elapsedMs(coreBegin, meshBlockEnd);
+    timing.rawBlockPackingMs = aggregateBlockTiming.rawBlockPackingMs;
+    timing.connectivityInputUploadMs = aggregateBlockTiming.connectivityInputUploadMs;
+    timing.localEntityConstructionMs = aggregateBlockTiming.localEntityConstructionMs;
+    timing.topDownHostMaterializeMs = aggregateBlockTiming.topDownHostMaterializeMs;
+    timing.tcscConstructionMs = aggregateBlockTiming.tcscConstructionMs;
+    timing.totalConnectivityMs = aggregateBlockTiming.totalConnectivityMs;
     timing.totalMs = elapsedMs(totalBegin, std::chrono::steady_clock::now());
 
     if (trace) {

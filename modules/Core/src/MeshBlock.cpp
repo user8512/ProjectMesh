@@ -332,6 +332,7 @@ void MeshBlock::clear() {
     edgeOnSurf.clear();
     faceOnSurf.clear();
     deviceConnectivity.reset();
+    lastBuildTiming = {};
     duplicateCellVerts = 0;
     invalidFaceOrientation = 0;
     sharedFaceOrientationConflicts = 0;

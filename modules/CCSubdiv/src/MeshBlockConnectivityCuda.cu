@@ -14,6 +14,7 @@
 #include <thrust/transform.h>
 
 #include <algorithm>
+#include <chrono>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -21,6 +22,11 @@
 
 namespace meshblock {
 namespace {
+
+double elapsedMs(std::chrono::steady_clock::time_point begin,
+                 std::chrono::steady_clock::time_point end) {
+    return std::chrono::duration<double, std::milli>(end - begin).count();
+}
 
 struct FaceOcc {
     uint32_t key[4];
@@ -597,9 +603,12 @@ uint32_t blocksFor(uint32_t count) {
 } // namespace
 
 void buildConnectivityCuda(MeshBlock& block, bool keepHostConnectivity) {
+    MeshBlockBuildTiming timing;
+    const auto totalBegin = std::chrono::steady_clock::now();
     const uint32_t vertexCount = static_cast<uint32_t>(block.vertsPos.size());
     const uint32_t cellCount = static_cast<uint32_t>(block.cellVerts.size());
     if (vertexCount == 0 || cellCount == 0) {
+        block.lastBuildTiming = timing;
         return;
     }
 
@@ -612,8 +621,12 @@ void buildConnectivityCuda(MeshBlock& block, bool keepHostConnectivity) {
 
     uint32_t* deviceCells = nullptr;
     try {
+        const auto uploadBegin = std::chrono::steady_clock::now();
         deviceCells = copyToDevice(flatCells, "cudaMemcpy cells");
+        const auto uploadEnd = std::chrono::steady_clock::now();
+        timing.connectivityInputUploadMs = elapsedMs(uploadBegin, uploadEnd);
 
+        const auto localEntityBegin = std::chrono::steady_clock::now();
         const uint32_t faceOccCount = cellCount * 6u;
         thrust::device_vector<FaceOcc> faceOccs(faceOccCount);
         generateFaceOccsKernel<<<blocksFor(faceOccCount), 256>>>(
@@ -687,7 +700,10 @@ void buildConnectivityCuda(MeshBlock& block, bool keepHostConnectivity) {
             thrust::raw_pointer_cast(faceEdges.data()),
             edgeRefCount);
         checkCuda(cudaGetLastError(), "fillEdgesAndFaceEdgesKernel launch");
+        const auto localEntityEnd = std::chrono::steady_clock::now();
+        timing.localEntityConstructionMs = elapsedMs(localEntityBegin, localEntityEnd);
 
+        const auto hostMaterializeBegin = std::chrono::steady_clock::now();
         thrust::host_vector<CudaEdge> hostEdges = edges;
         block.edgeVerts.resize(hostEdges.size());
         for (std::size_t e = 0; e < hostEdges.size(); ++e) {
@@ -704,9 +720,12 @@ void buildConnectivityCuda(MeshBlock& block, bool keepHostConnectivity) {
         fillNumsFromOffsets(block.edgeVertsOffset, block.edgeNums);
         fillNumsFromOffsets(block.faceEdgesOffset, block.faceEdgesNums);
         fillNumsFromOffsets(block.cellFacesOffset, block.cellFacesNums);
+        const auto hostMaterializeEnd = std::chrono::steady_clock::now();
+        timing.topDownHostMaterializeMs = elapsedMs(hostMaterializeBegin, hostMaterializeEnd);
 
         // Explicit TCSR -> TCSC GPU stage: transpose top-down adjacency and
         // derive bottom-up adjacency/surface flags before downstream compute.
+        const auto tcscBegin = std::chrono::steady_clock::now();
         buildTcscFromTcsrCuda(
             block,
             edges,
@@ -717,9 +736,15 @@ void buildConnectivityCuda(MeshBlock& block, bool keepHostConnectivity) {
             faceCount,
             cellCount,
             keepHostConnectivity);
+        const auto tcscEnd = std::chrono::steady_clock::now();
+        timing.tcscConstructionMs = elapsedMs(tcscBegin, tcscEnd);
+        timing.totalConnectivityMs = elapsedMs(totalBegin, std::chrono::steady_clock::now());
+        block.lastBuildTiming = timing;
 
         cudaFree(deviceCells);
     } catch (...) {
+        timing.totalConnectivityMs = elapsedMs(totalBegin, std::chrono::steady_clock::now());
+        block.lastBuildTiming = timing;
         cudaFree(deviceCells);
         throw;
     }

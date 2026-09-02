@@ -45,6 +45,14 @@ struct ClusteredMeshBlockBuildTiming {
     double aabbClusteringMs = 0.0;
     double buildBlockStructuresMs = 0.0;
     double buildMeshBlocksMs = 0.0;
+    double coreListBuildMs = 0.0;
+    double vertexCellAdjacencyMs = 0.0;
+    double rawBlockPackingMs = 0.0;
+    double connectivityInputUploadMs = 0.0;
+    double localEntityConstructionMs = 0.0;
+    double topDownHostMaterializeMs = 0.0;
+    double tcscConstructionMs = 0.0;
+    double totalConnectivityMs = 0.0;
 };
 
 struct ClusteredMeshBlockBuildResult {

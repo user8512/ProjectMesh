@@ -33,6 +33,14 @@ struct MeshBlockStats {
     uint32_t ribbonCells = 0;
 };
 
+struct MeshBlockBuildTiming {
+    double totalConnectivityMs = 0.0;
+    double connectivityInputUploadMs = 0.0;
+    double localEntityConstructionMs = 0.0;
+    double topDownHostMaterializeMs = 0.0;
+    double tcscConstructionMs = 0.0;
+};
+
 // MeshBlock 表示一个局部六面体网格块。
 //
 // 当前工程约定：
@@ -137,6 +145,7 @@ public:
     // the canonical/debug representation; CUDA subdivision consumes this cache
     // when available to avoid downloading TCSR/TCSC and uploading it again.
     std::shared_ptr<MeshBlockDeviceConnectivity> deviceConnectivity;
+    MeshBlockBuildTiming lastBuildTiming;
 
     // 构建阶段记录的基础合法性计数，用于快速发现输入网格或朝向问题。
     uint32_t duplicateCellVerts = 0;
