@@ -1,0 +1,60 @@
+Mesh summary
+  source vertices: 7512316
+  source cells:    7307392
+  blocks:          0
+  total core cells:   0
+  total ribbon cells: 0
+  total block cells:  0
+Timing
+  read mesh:        52601.7 ms
+  source mesh output: skipped
+  validation: PASS
+  build global ids: 4708.63 ms
+  blocks output: skipped
+  kmeans iterations: 8
+  topology repair kmeans:    547.012 ms
+  topology repair adjacency: 1572.57 ms
+  topology repair connected: 1410.31 ms
+  topology repair refinement: 337.512 ms
+  topology repair connected2: 717.81 ms
+  topology repair connected changed: 230680
+  topology repair refinement moves: 20611
+  topology repair refinement changed: 20608
+  topology repair connected2 changed: 0
+  topology repair total changed: 251286
+  topology repair cv: 0.336113
+clustering detail
+  centroids:       522.181 ms
+  partition:       4594.52 ms
+  face adjacency:  0.007 ms
+  connected pass1: 0.0003 ms
+  refinement:      0.0003 ms
+  connected pass2: 0.0001 ms
+  core lists:      47.2859 ms
+  vertex cells:    344.337 ms
+  mesh block threads: 9
+  mesh blocks:     3605.96 ms
+  total:           9121.36 ms
+  subdivided vertices: 59274840
+  subdivided cells:    58459136
+  subdivided mesh output: skipped
+  compute cell centroids: 522.181 ms
+  AABB clustering:        4594.52 ms
+  build block structures: 3997.59 ms
+  subdivide mesh:   12363.1 ms
+  subdivide detail
+    processed blocks:        16
+    pipeline depth:          16
+    compute cell centroids:  522.181 ms
+    AABB clustering:         4594.52 ms
+    build block structures:  3997.59 ms
+    block total:             11404 ms
+    block point compute:     3106 ms
+    block child topology:    291.332 ms
+    block GPU download:      4183.17 ms
+    block build TCSR/TCSC:   3605.96 ms
+    block local/global remap: 3855.33 ms
+    merge/dedup:             1074.55 ms
+    final raw assembly:      0.0002 ms
+    after block build:       1682.13 ms
+    total measured:          12363.1 ms

@@ -1,0 +1,38 @@
+Mesh summary
+  source vertices: 11698432
+  source cells:    11488768
+  blocks:          0
+  total core cells:   0
+  total ribbon cells: 0
+  total block cells:  0
+Timing
+  read mesh:        53566.2 ms
+  source mesh output: skipped
+  validation: PASS
+  build global ids: 5207.44 ms
+  source edges:    34884672
+  source faces:    34675008
+  blocks output: skipped
+  subdivided vertices: 92746880
+  subdivided cells:    91910144
+  subdivided mesh output: skipped
+  compute cell centroids: 445.087 ms
+  AABB clustering:        384.034 ms
+  build block structures: 9368.97 ms
+  subdivide mesh:   13346.5 ms
+  subdivide detail
+    processed blocks:        8
+    pipeline depth:          8
+    compute cell centroids:  445.087 ms
+    AABB clustering:         384.034 ms
+    build block structures:  9368.97 ms
+    block total:             12760.8 ms
+    block point compute:     7834.9 ms
+    block child topology:    3739.92 ms
+    block GPU download:      9645.55 ms
+    block build TCSR/TCSC:   9063.85 ms
+    block local/global remap: 7385.52 ms
+    merge/dedup:             1528.56 ms
+    final raw assembly:      0.0001 ms
+    after block build:       2478.99 ms
+    total measured:          13346.5 ms

@@ -1,0 +1,44 @@
+Mesh summary
+  source vertices: 9394231
+  source cells:    9230336
+  blocks:          0
+  total core cells:   0
+  total ribbon cells: 0
+  total block cells:  0
+Timing
+  read mesh:        35129.3 ms
+  source mesh output: skipped
+  validation: PASS
+  build global ids: 5862.77 ms
+  blocks output: skipped
+  subdivided vertices: 74496367
+  subdivided cells:    73842688
+  subdivided mesh output: skipped
+  compute cell centroids: 466.085 ms
+  AABB clustering:        337.416 ms
+  build block structures: 12814 ms
+  subdivide mesh:   16055.8 ms
+  subdivide detail
+    processed blocks:        16
+    pipeline depth:          16
+    compute cell centroids [wall]:  466.085 ms
+    AABB clustering [wall]:         337.416 ms
+    build block structures [wall]:  12814 ms
+    Pk core lists [wall]:           35.0221 ms
+    Pk vertex-cell adjacency [wall]:640.466 ms
+    Pk raw block packing [sum]:     4296.1 ms
+    Lk input upload [sum]:          2066.88 ms
+    Lk local entities [sum]:        56447.6 ms
+    Lk top-down materialize [sum]:  2288.97 ms
+    Ok TCSC/operators [sum]:        5258.92 ms
+    Lk/Ok connectivity total [sum]: 66429 ms
+    block total [wall]:             15537.8 ms
+    block point compute [span]:     11023.6 ms
+    block child topology [sum]:     3350.22 ms
+    block GPU download [sum]:       4779.78 ms
+    block build TCSR/TCSC [wall]:   12138.5 ms
+    block local/global remap [max]: 7650.01 ms
+    merge/dedup [sum]:              1687.96 ms
+    final raw assembly [wall]:      0 ms
+    after block build [wall]:       1874.83 ms
+    total measured [wall]:          16055.8 ms

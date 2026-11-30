@@ -5,7 +5,14 @@ import subprocess
 import time
 from pathlib import Path
 
-from visualize_blocks import block_mesh_files, render_global_partition, render_one_block
+from visualize_blocks import (
+    CAMERA_VIEWS,
+    block_mesh_files,
+    parse_quat,
+    parse_vec3,
+    render_global_partition,
+    render_one_block,
+)
 
 
 def resolve_mesh_path(root, mesh_arg):
@@ -189,6 +196,17 @@ def main():
     parser.add_argument("--show-edges", action="store_true", help="Show hex cell edges in visualization.")
     parser.add_argument("--no-global", action="store_true", help="Skip the global partition visualization.")
     parser.add_argument("--save", default=None, help="Save screenshot path or directory instead of opening windows.")
+    parser.add_argument(
+        "--view",
+        choices=CAMERA_VIEWS,
+        default="iso",
+        help="Camera view for screenshots/windows. Axis views look along the missing axis, e.g. xy looks down Z.",
+    )
+    parser.add_argument("--zoom", type=float, default=1.0, help="Camera zoom multiplier after fitting the mesh.")
+    parser.add_argument("--camera-position", type=parse_vec3, default=None, help="Camera eye as x,y,z.")
+    parser.add_argument("--camera-focal-point", type=parse_vec3, default=None, help="Camera target as x,y,z.")
+    parser.add_argument("--camera-view-up", type=parse_vec3, default=None, help="Camera up vector as x,y,z.")
+    parser.add_argument("--model-quat", type=parse_quat, default=None, help="Model rotation quaternion as w,x,y,z.")
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parents[1]
@@ -235,13 +253,29 @@ def main():
                 block_dir = save_dir / safe_name
                 block_dir.mkdir(parents=True, exist_ok=True)
                 for mesh_file in mesh_files:
-                    render_one_block(mesh_file, block_dir / f"{mesh_file.stem}.png", show_edges=args.show_edges)
+                    render_one_block(
+                        mesh_file,
+                        block_dir / f"{mesh_file.stem}.png",
+                        show_edges=args.show_edges,
+                        view=args.view,
+                        zoom=args.zoom,
+                        camera_position=args.camera_position,
+                        camera_focal_point=args.camera_focal_point,
+                        camera_view_up=args.camera_view_up,
+                        model_quat=args.model_quat,
+                    )
             if not args.no_global:
                 render_global_partition(
                     mesh_files,
                     save_dir / f"{safe_name}_global_partition.png",
                     show_edges=args.show_edges,
                     title_prefix=display_name,
+                    view=args.view,
+                    zoom=args.zoom,
+                    camera_position=args.camera_position,
+                    camera_focal_point=args.camera_focal_point,
+                    camera_view_up=args.camera_view_up,
+                    model_quat=args.model_quat,
                 )
         print(f"Saved visualization to {save_dir}")
     else:
@@ -249,12 +283,27 @@ def main():
             print(f"Visualization input ({display_name}): {blocks_dir}")
             if args.show_blocks:
                 for mesh_file in mesh_files:
-                    render_one_block(mesh_file, show_edges=args.show_edges)
+                    render_one_block(
+                        mesh_file,
+                        show_edges=args.show_edges,
+                        view=args.view,
+                        zoom=args.zoom,
+                        camera_position=args.camera_position,
+                        camera_focal_point=args.camera_focal_point,
+                        camera_view_up=args.camera_view_up,
+                        model_quat=args.model_quat,
+                    )
             if not args.no_global:
                 render_global_partition(
                     mesh_files,
                     show_edges=args.show_edges,
                     title_prefix=display_name,
+                    view=args.view,
+                    zoom=args.zoom,
+                    camera_position=args.camera_position,
+                    camera_focal_point=args.camera_focal_point,
+                    camera_view_up=args.camera_view_up,
+                    model_quat=args.model_quat,
                 )
 
 

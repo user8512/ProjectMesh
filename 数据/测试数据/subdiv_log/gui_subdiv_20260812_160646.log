@@ -1,0 +1,37 @@
+Mesh summary
+  file: D:\Code\ProjectMesh\input\BU_subdiv_2.mesh
+  source vertices: 12595249
+  source cells:    12394496
+Timing
+  source mesh output: skipped
+  blocks output: skipped
+  validation: PASS
+  subdivided vertices: 99956577
+  subdivided cells:    99155968
+  boundary faces:      1596416
+  subdivided mesh output: skipped
+  compute cell centroids: 997.55 ms
+  AABB clustering:        1482.15 ms
+  build block structures: 9969.67 ms
+  subdivide mesh:   16119.9 ms
+  subdivide detail
+    processed blocks:        32
+    pipeline depth:          32
+    compute cell centroids:  997.55 ms
+    AABB clustering:         1482.15 ms
+    build block structures:  9969.67 ms
+    block total:             15296.1 ms
+    block point compute:     8146.66 ms
+    block child topology:    746.673 ms
+    block GPU download:      4125.58 ms
+    block build TCSR/TCSC:   8965.42 ms
+    block local/global remap: 1674.23 ms
+    merge/dedup:             2425.01 ms
+    final raw assembly:      0.0002 ms
+    after block build:       2737.33 ms
+    total measured:          16119.9 ms
+Viewer post-subdiv
+  build surface source: 428.336 ms
+  rebuild surface mesh: 100.809 ms
+  upload surface mesh:  85.1543 ms
+  viewer cache total:   614.3 ms

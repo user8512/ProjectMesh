@@ -1,0 +1,37 @@
+Mesh summary
+  file: D:\Code\ProjectMesh\input\rockerarm_subdiv_3.mesh
+  source vertices: 11698432
+  source cells:    11488768
+Timing
+  source mesh output: skipped
+  blocks output: skipped
+  validation: PASS
+  subdivided vertices: 92746880
+  subdivided cells:    91910144
+  boundary faces:      1669632
+  subdivided mesh output: skipped
+  compute cell centroids: 482.328 ms
+  AABB clustering:        533.074 ms
+  build block structures: 8245.45 ms
+  subdivide mesh:   12104.5 ms
+  subdivide detail
+    processed blocks:        32
+    pipeline depth:          32
+    compute cell centroids:  482.328 ms
+    AABB clustering:         533.074 ms
+    build block structures:  8245.45 ms
+    block total:             11455.5 ms
+    block point compute:     7183.32 ms
+    block child topology:    1045.56 ms
+    block GPU download:      4902.47 ms
+    block build TCSR/TCSC:   7776.98 ms
+    block local/global remap: 1526 ms
+    merge/dedup:             1794.41 ms
+    final raw assembly:      0.0002 ms
+    after block build:       2095.63 ms
+    total measured:          12104.4 ms
+Viewer post-subdiv
+  build surface source: 513.179 ms
+  rebuild surface mesh: 184.399 ms
+  upload surface mesh:  117.658 ms
+  viewer cache total:   815.237 ms

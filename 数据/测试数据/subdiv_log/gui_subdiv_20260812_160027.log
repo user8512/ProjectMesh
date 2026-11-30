@@ -1,0 +1,37 @@
+Mesh summary
+  file: D:\Code\ProjectMesh\input\wrench_subdiv_3.mesh
+  source vertices: 6983224
+  source cells:    6773760
+Timing
+  source mesh output: skipped
+  blocks output: skipped
+  validation: PASS
+  subdivided vertices: 55023600
+  subdivided cells:    54190080
+  boundary faces:      1658368
+  subdivided mesh output: skipped
+  compute cell centroids: 230.763 ms
+  AABB clustering:        273.454 ms
+  build block structures: 4171.27 ms
+  subdivide mesh:   6241.23 ms
+  subdivide detail
+    processed blocks:        32
+    pipeline depth:          32
+    compute cell centroids:  230.763 ms
+    AABB clustering:         273.454 ms
+    build block structures:  4171.27 ms
+    block total:             5879.1 ms
+    block point compute:     3297.49 ms
+    block child topology:    768.842 ms
+    block GPU download:      2397.25 ms
+    block build TCSR/TCSC:   3856.09 ms
+    block local/global remap: 1397.12 ms
+    merge/dedup:             993.481 ms
+    final raw assembly:      0.0005 ms
+    after block build:       1182.61 ms
+    total measured:          6241.22 ms
+Viewer post-subdiv
+  build surface source: 441.799 ms
+  rebuild surface mesh: 100.904 ms
+  upload surface mesh:  90.6253 ms
+  viewer cache total:   633.329 ms

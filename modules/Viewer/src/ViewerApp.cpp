@@ -99,6 +99,7 @@ struct ViewerState {
     float qualityThreshold = 0.5f;
     bool smoothBoundary = false;
     std::string operationStatus = "Ready";
+    std::string viewParameters;
 };
 
 struct ClipCacheKey {
@@ -274,6 +275,41 @@ ClipPlane makeActiveClipPlane(const ViewerState& state, const Bounds& bounds) {
         objectNormal,
         state.clipPosition * boundsRadius(bounds),
     };
+}
+
+std::string formatVec3Csv(const glm::vec3& value) {
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(6)
+        << value.x << ',' << value.y << ',' << value.z;
+    return out.str();
+}
+
+std::string formatQuatCsv(const glm::quat& value) {
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(6)
+        << value.w << ',' << value.x << ',' << value.y << ',' << value.z;
+    return out.str();
+}
+
+std::string formatViewParameters(const ViewerState& state) {
+    const glm::vec3 eye = state.camera.position();
+    const glm::vec3 viewUp(0.0f, 1.0f, 0.0f);
+    const glm::vec3 eulerDegrees = glm::degrees(glm::eulerAngles(state.modelRotation));
+
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(6);
+    out << "--camera-position " << formatVec3Csv(eye)
+        << " --camera-focal-point " << formatVec3Csv(state.camera.target)
+        << " --camera-view-up " << formatVec3Csv(viewUp)
+        << " --model-quat " << formatQuatCsv(state.modelRotation);
+    out << "\n";
+    out << "camera: yaw " << glm::degrees(state.camera.yaw)
+        << " deg, pitch " << glm::degrees(state.camera.pitch)
+        << " deg, distance " << state.camera.distance;
+    out << "\n";
+    out << "model euler xyz: "
+        << eulerDegrees.x << ", " << eulerDegrees.y << ", " << eulerDegrees.z << " deg";
+    return out.str();
 }
 
 ClipCacheKey makeClipCacheKey(const ClipPlane& clip) {
@@ -1087,6 +1123,9 @@ int main(int argc, char** argv) {
         bool smoothingInProgress = false;
         std::future<ClipWarmupResult> clipWarmupJob;
         bool clipWarmupInProgress = false;
+        std::future<std::vector<uint32_t>> partitionJob;
+        bool partitionInProgress = false;
+        std::vector<uint32_t> partitionLabels;
         meshblock::quality::ScaledJacobianResult scaledJacobian;
         meshblock::quality::AspectRatioResult aspectRatio;
         meshblock::quality::SkewnessResult skewness;
@@ -1096,6 +1135,7 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> qualityThresholdMask;
 
         auto clearQualityCache = [&]() {
+            partitionLabels.clear();
             scaledJacobian = {};
             aspectRatio = {};
             skewness = {};
@@ -1300,6 +1340,37 @@ int main(int argc, char** argv) {
             ImGui_ImplGlfw_NewFrame();
             ImGui::NewFrame();
 
+            if (partitionInProgress &&
+                partitionJob.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+                try {
+                    partitionLabels = partitionJob.get();
+                    state.enableClip = false;
+                    state.lockClipPlane = false;
+                    state.qualityEnabled = false;
+                    state.activeQualityMetric = QualityMetric::None;
+                    state.qualityThresholdEnabled = false;
+                    renderSource = buildRenderSource(document.mesh().positions(), document.mesh().cells(),
+                                                     RenderSourceMode::SurfaceOnly);
+                    rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
+                    // Surface-only sources contain exactly one output quad per boundary face.
+                    for (std::size_t i = 0; i < renderSource.faces.size(); ++i) {
+                        const uint32_t cell = renderSource.faces[i].sourceCell;
+                        if (cell >= partitionLabels.size() || 4 * i + 3 >= render.vertices.size()) continue;
+                        const float hue = std::fmod(partitionLabels[cell] * 0.61803398875f, 1.0f);
+                        float r, g, b;
+                        ImGui::ColorConvertHSVtoRGB(hue, 0.65f, 0.95f, r, g, b);
+                        for (std::size_t j = 0; j < 4; ++j) render.vertices[4 * i + j].color = glm::vec3(r, g, b);
+                    }
+                    updateGpuMesh(gpu, render);
+                    lastClipKey = makeClipCacheKey(ClipPlane{});
+                    state.operationStatus = "Topology-aware partition complete";
+                } catch (const std::exception& e) {
+                    partitionLabels.clear();
+                    state.operationStatus = std::string("Partition failed: ") + e.what();
+                }
+                partitionInProgress = false;
+            }
+
             if (subdivisionInProgress &&
                 subdivisionJob.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
                 try {
@@ -1340,8 +1411,7 @@ int main(int argc, char** argv) {
                         &viewerTiming,
                         &boundaryFaces);
                     appendViewerRebuildTimingLog(logPath, viewerTiming);
-                    state.operationStatus =
-                        "Subdivision complete: " + std::to_string(jobResult.timing.totalMs) + " ms";
+                    state.operationStatus = "Subdivision complete";
                 } catch (const std::exception& e) {
                     if (gpu.vao == 0) {
                         try {
@@ -1412,8 +1482,7 @@ int main(int argc, char** argv) {
                         viewerTiming,
                         jobResult.qualityOptimize ? "Viewer post-cae-optimize" : "Viewer post-laplacian");
                     state.operationStatus =
-                        std::string(jobResult.qualityOptimize ? "CAE optimize complete: " : "Laplacian complete: ") +
-                        std::to_string(jobResult.timing.totalMs) + " ms";
+                        jobResult.qualityOptimize ? "CAE optimize complete" : "Laplacian complete";
                 } catch (const std::exception& e) {
                     if (gpu.vao == 0) {
                         try {
@@ -1443,13 +1512,11 @@ int main(int argc, char** argv) {
                 try {
                     ClipWarmupResult warmup = clipWarmupJob.get();
                     clipSource = std::move(warmup.source);
-                    const auto clipperBegin = std::chrono::steady_clock::now();
                     const bool available = recreateGpuClipper(clipSource, gpuClipper, gpuClipperAvailable);
-                    const auto clipperEnd = std::chrono::steady_clock::now();
                     std::ostringstream status;
-                    status << "Clip cache ready: source " << warmup.buildSourceMs << " ms";
+                    status << "Clip cache ready";
                     if (available) {
-                        status << ", GPU clipper " << elapsedMs(clipperBegin, clipperEnd) << " ms";
+                        status << ", GPU clipper available";
                     } else {
                         status << ", GPU clipper unavailable";
                     }
@@ -1469,7 +1536,7 @@ int main(int argc, char** argv) {
             if (state.showStats) {
                 ImGui::Begin("Mesh", &state.showStats);
                 const bool hasMesh = !document.mesh().positions().empty() && !document.mesh().cells().empty();
-                const bool operationBusy = subdivisionInProgress || smoothingInProgress || clipWarmupInProgress;
+                const bool operationBusy = subdivisionInProgress || smoothingInProgress || clipWarmupInProgress || partitionInProgress;
                 ImGui::Text("File: %s", hasMesh ? document.path().c_str() : "(none)");
                 ImGui::Text("Subdivision level: %u", document.subdivisionLevel());
                 ImGui::Text("Vertices: %zu    Hex cells: %zu",
@@ -1478,7 +1545,13 @@ int main(int argc, char** argv) {
                 ImGui::Text("Visible faces: %u", render.boundaryFaces);
                 int editedClusterBlocks = guiClusterBlocks;
                 ImGui::SetNextItemWidth(120.0f);
+                if (operationBusy) ImGui::BeginDisabled();
                 if (ImGui::InputInt("Cluster blocks", &editedClusterBlocks)) {
+                    if (!partitionLabels.empty()) {
+                        partitionLabels.clear();
+                        rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
+                        updateGpuMesh(gpu, render);
+                    }
                     guiClusterBlocks = std::max(1, editedClusterBlocks);
                     if (hasMesh) {
                         document.mesh().setClusteringParams(viewerClusteringParams());
@@ -1486,6 +1559,24 @@ int main(int argc, char** argv) {
                 }
                 ImGui::SameLine();
                 ImGui::Checkbox("Smooth surface", &state.smoothBoundary);
+                if (operationBusy) ImGui::EndDisabled();
+                if (!hasMesh || operationBusy) ImGui::BeginDisabled();
+                if (ImGui::Button("Topology-aware partition")) {
+                    try {
+                        auto positions = document.mesh().positions();
+                        auto cells = document.mesh().cells();
+                        auto params = viewerClusteringParams();
+                        partitionJob = std::async(std::launch::async,
+                            [positions = std::move(positions), cells = std::move(cells), params]() {
+                                return meshblock::topologyAwarePartitionHexes(positions, cells, params);
+                            });
+                        partitionInProgress = true;
+                        state.operationStatus = "Computing topology-aware partition...";
+                    } catch (const std::exception& e) {
+                        state.operationStatus = std::string("Partition failed: ") + e.what();
+                    }
+                }
+                if (!hasMesh || operationBusy) ImGui::EndDisabled();
                 ImGui::Separator();
                 if (operationBusy) {
                     ImGui::BeginDisabled();
@@ -1832,6 +1923,11 @@ int main(int argc, char** argv) {
                 bool qualityEnabled = state.qualityEnabled;
                 if (ImGui::Checkbox("Quality", &qualityEnabled)) {
                     try {
+                        if (qualityEnabled && !partitionLabels.empty()) {
+                            partitionLabels.clear();
+                            rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
+                            updateGpuMesh(gpu, render);
+                        }
                         state.qualityEnabled = qualityEnabled;
                         if (!state.qualityEnabled) {
                             state.activeQualityMetric = QualityMetric::None;
@@ -1901,9 +1997,6 @@ int main(int argc, char** argv) {
                                 status << "Scaled Jacobian " << (computeMs > 0.0 ? "computed" : "cached")
                                        << ": min " << scaledJacobian.minValue
                                        << ", mean " << scaledJacobian.meanValue;
-                                if (computeMs > 0.0) {
-                                    status << ", " << computeMs << " ms";
-                                }
                                 if (!state.enableClip &&
                                     !shouldUseLargeClipPath(document.mesh()) &&
                                     !gpuClipperAvailable &&
@@ -1970,9 +2063,6 @@ int main(int argc, char** argv) {
                                        << ": min " << skewness.minValue
                                        << ", mean " << skewness.meanValue
                                        << ", max " << skewness.maxValue;
-                                if (computeMs > 0.0) {
-                                    status << ", " << computeMs << " ms";
-                                }
                                 state.operationStatus = status.str();
                             } catch (const std::exception& e) {
                                 state.activeQualityMetric = QualityMetric::None;
@@ -2021,9 +2111,6 @@ int main(int argc, char** argv) {
                                        << ": min " << aspectRatio.minValue
                                        << ", mean " << aspectRatio.meanValue
                                        << ", max " << aspectRatio.maxValue;
-                                if (computeMs > 0.0) {
-                                    status << ", " << computeMs << " ms";
-                                }
                                 state.operationStatus = status.str();
                             } catch (const std::exception& e) {
                                 state.activeQualityMetric = QualityMetric::None;
@@ -2112,6 +2199,7 @@ int main(int argc, char** argv) {
                     ImGui::BeginDisabled();
                 }
                 if (ImGui::Checkbox("View clip", &state.enableClip)) {
+                    partitionLabels.clear();
                     if (state.enableClip) {
                         state.clipPosition = -1.1f;
                         state.pendingClipPosition = state.clipPosition;
@@ -2152,15 +2240,28 @@ int main(int argc, char** argv) {
                     ImGui::BeginDisabled();
                 }
                 if (ImGui::Button("Reset")) {
+                    const bool hadPartition = !partitionLabels.empty();
+                    partitionLabels.clear();
                     resetCameraToBounds(state, renderSource.bounds);
                     resetDisplaySettings(state);
-                    if ((hasScaledJacobian || hasAspectRatio || hasSkewness) && !renderSource.positions.empty()) {
+                    state.viewParameters.clear();
+                    if ((hadPartition || hasScaledJacobian || hasAspectRatio || hasSkewness) && !renderSource.positions.empty()) {
                         rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
                         updateGpuMesh(gpu, render);
                     }
                 }
+                ImGui::SameLine();
+                if (ImGui::Button("Show view params")) {
+                    state.viewParameters = formatViewParameters(state);
+                    ImGui::SetClipboardText(state.viewParameters.c_str());
+                    state.operationStatus = "View params copied to clipboard";
+                    std::cout << "Viewer view parameters\n" << state.viewParameters << '\n';
+                }
                 if (!hasMesh || operationBusy) {
                     ImGui::EndDisabled();
+                }
+                if (!state.viewParameters.empty()) {
+                    ImGui::TextWrapped("%s", state.viewParameters.c_str());
                 }
                 ImGui::End();
             }
@@ -2286,7 +2387,7 @@ int main(int argc, char** argv) {
 
             if (state.showSurface && gpu.triangleIndexCount > 0) {
                 const glm::vec3 surfaceTint =
-                    state.qualityEnabled && state.activeQualityMetric != QualityMetric::None
+                    ( !partitionLabels.empty() || (state.qualityEnabled && state.activeQualityMetric != QualityMetric::None))
                         ? glm::vec3(1.0f)
                         : state.surfaceColor;
                 glUniform3fv(glGetUniformLocation(program, "uColor"), 1, glm::value_ptr(surfaceTint));

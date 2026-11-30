@@ -1,0 +1,60 @@
+Subdivision reviewer breakdown
+
+Note: component timings are diagnostic costs. In blocked mode, CPU preparation,
+CPU remapping/assembly, GPU kernels, and transfers can overlap across in-flight
+blocks, so component timings are not additive and do not reconstruct wall time.
+Pk/Lk/Ok sub-steps are accumulated over processed blocks; block/TCSR build and
+subdivision wall remain elapsed wall-clock stage timings.
+
+Case: unblocked_k1
+  blocks: 1
+  pipeline depth: 1
+  subdivision wall (excludes mesh read/global-id prepass): 3912.370000 ms
+  wall excluding mesh read: 7938.919400 ms
+  process wall including mesh read: 39111.719400 ms
+  peak GPU memory: 8985.000000 MiB
+  peak CPU working set: 8370.996094 MB
+  partitioning [wall]: 0.000000 ms
+  Pk core lists [wall]: 0.000000 ms
+  Pk vertex-cell adjacency [wall]: 0.000000 ms
+  Pk raw block packing [sum]: 0.000000 ms
+  Lk input upload [sum]: 27.747800 ms
+  Lk local entities [sum]: 566.875000 ms
+  Lk top-down materialize [sum]: 479.647000 ms
+  Ok TCSC/operators [sum]: 414.544000 ms
+  Lk/Ok connectivity total [sum]: 1543.320000 ms
+  block/TCSR build [wall]: 1918.890000 ms
+  GPU point compute [span]: 366.415000 ms
+  child topology [sum]: 25.631900 ms
+  GPU download [sum]: 533.580000 ms
+  CPU local/global remap [max]: 0.000000 ms
+  assembly [sum]: 0.000300 ms
+
+Case: blocked
+  blocks: 16
+  pipeline depth: 16
+  subdivision wall (excludes mesh read/global-id prepass): 4870.420000 ms
+  wall excluding mesh read: 8915.277600 ms
+  process wall including mesh read: 41445.777600 ms
+  peak GPU memory: 5419.000000 MiB
+  peak CPU working set: 9819.117188 MB
+  partitioning [wall]: 600.556000 ms
+  Pk core lists [wall]: 28.114300 ms
+  Pk vertex-cell adjacency [wall]: 188.651000 ms
+  Pk raw block packing [sum]: 1458.220000 ms
+  Lk input upload [sum]: 240.710000 ms
+  Lk local entities [sum]: 6804.870000 ms
+  Lk top-down materialize [sum]: 2039.320000 ms
+  Ok TCSC/operators [sum]: 5042.040000 ms
+  Lk/Ok connectivity total [sum]: 14273.100000 ms
+  block/TCSR build [wall]: 2244.090000 ms
+  GPU point compute [span]: 1818.810000 ms
+  child topology [sum]: 168.221000 ms
+  GPU download [sum]: 2605.210000 ms
+  CPU local/global remap [max]: 1516.770000 ms
+  assembly [sum]: 1251.940200 ms
+  process-wall ratio vs unblocked: 1.059677
+  subdivision speedup vs unblocked: 0.803292x
+  GPU memory reduction vs unblocked: 39.688370%
+
+Raw timing details: D:\Mesh\output\reviewer_subdivision_breakdown\wrench_subdiv_3

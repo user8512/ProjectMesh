@@ -1,0 +1,44 @@
+Mesh summary
+  source vertices: 7512316
+  source cells:    7307392
+  blocks:          0
+  total core cells:   0
+  total ribbon cells: 0
+  total block cells:  0
+Timing
+  read mesh:        52037.8 ms
+  source mesh output: skipped
+  validation: PASS
+  build global ids: skipped
+  blocks output: skipped
+  kmeans iterations: 8
+clustering detail
+  centroids:       433.168 ms
+  partition:       537.739 ms
+  face adjacency:  0.0043 ms
+  connected pass1: 0.0001 ms
+  refinement:      0.0003 ms
+  connected pass2: 0.0001 ms
+  core lists:      51.686 ms
+  vertex cells:    356.862 ms
+  mesh block threads: 9
+  mesh blocks:     2117.96 ms
+  total:           3504.84 ms
+  smoothed vertices: 7512316
+  smoothed cells:    7307392
+  smoothed mesh output: skipped
+  smooth mesh:     14529 ms
+  smooth detail
+    iterations:              1
+    processed blocks:        16
+    pipeline depth:          16
+    build boundary:          10410.3 ms
+    compute cell centroids:  433.168 ms
+    partition:               537.739 ms
+    build block structures:  2526.51 ms
+    block build TCSR/TCSC:   2117.96 ms
+    smooth vertices:         1057.47 ms
+    smooth block sum:        904.38 ms
+    merge blocks:            105.34 ms
+    after block build:       355.302 ms
+    total measured:          14529 ms

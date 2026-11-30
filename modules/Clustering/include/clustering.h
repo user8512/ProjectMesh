@@ -75,6 +75,12 @@ std::vector<RawMeshBlock> buildClusteredRawMeshBlocks(
     const std::vector<MeshBlock::Hex>& cells,
     const ClusteringParams& params = {});
 
+// Compute topology-aware labels directly, independent of environment overrides.
+std::vector<uint32_t> topologyAwarePartitionHexes(
+    const std::vector<Vec3>& verts,
+    const std::vector<MeshBlock::Hex>& cells,
+    const ClusteringParams& params = {});
+
 uint32_t effectiveClusterCount(std::size_t cellCount, const ClusteringParams& params = {});
 
 std::vector<MeshBlock> buildClusteredMeshBlocks(

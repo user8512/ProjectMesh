@@ -16,6 +16,26 @@ DISTINCT_BLOCK_COLORS_32 = [
     "#636363", "#e6550d", "#969696", "#6baed6",
 ]
 
+CAMERA_VIEWS = ("iso", "xy", "xz", "yz", "yx", "zx", "zy")
+
+
+def parse_csv_floats(value, expected_count, name):
+    try:
+        parts = [float(part.strip()) for part in value.split(",")]
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"{name} must contain comma-separated numbers") from exc
+    if len(parts) != expected_count:
+        raise argparse.ArgumentTypeError(f"{name} must contain {expected_count} comma-separated numbers")
+    return tuple(parts)
+
+
+def parse_vec3(value):
+    return parse_csv_floats(value, 3, "vec3")
+
+
+def parse_quat(value):
+    return parse_csv_floats(value, 4, "quat")
+
 
 def generated_distinct_colors(count):
     import colorsys
@@ -152,7 +172,58 @@ def build_global_core_grid(mesh_files):
     return grid
 
 
-def add_block(plotter, grid, title, show_edges):
+def rotate_points_by_quat(points, quat, center=None):
+    w, x, y, z = quat
+    q = np.asarray([w, x, y, z], dtype=np.float64)
+    norm = np.linalg.norm(q)
+    if norm == 0.0:
+        return points
+    w, x, y, z = q / norm
+    rotation = np.asarray(
+        [
+            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+            [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+            [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+        ],
+        dtype=np.float64,
+    )
+    if center is None:
+        center = 0.5 * (points.min(axis=0) + points.max(axis=0))
+    else:
+        center = np.asarray(center, dtype=np.float64)
+    return (points - center) @ rotation.T + center
+
+
+def apply_model_quat(grid, model_quat, center=None):
+    if model_quat is None or grid.n_points == 0:
+        return grid
+    rotated = grid.copy(deep=True)
+    rotated.points = rotate_points_by_quat(rotated.points, model_quat, center=center)
+    return rotated
+
+
+def mesh_points_bounds(mesh_path):
+    points, _ = read_mesh(mesh_path)
+    if len(points) == 0:
+        return None
+    return points.min(axis=0), points.max(axis=0)
+
+
+def global_points_center(mesh_files):
+    mins = []
+    maxs = []
+    for mesh_path in mesh_files:
+        bounds = mesh_points_bounds(mesh_path)
+        if bounds is None:
+            continue
+        mins.append(bounds[0])
+        maxs.append(bounds[1])
+    if not mins:
+        return None
+    return 0.5 * (np.vstack(mins).min(axis=0) + np.vstack(maxs).max(axis=0))
+
+
+def add_block(plotter, grid, title, show_edges, ribbon_color="#f28e2b", clean=False):
     labels = grid.cell_data["block_label"]
     core_ids = np.flatnonzero(labels == 1)
     ribbon_ids = np.flatnonzero(labels == 0)
@@ -162,20 +233,21 @@ def add_block(plotter, grid, title, show_edges):
         scalars="block_label",
         preference="cell",
         show_edges=show_edges,
-        cmap=["#f28e2b", "#4e79a7"],
+        cmap=[ribbon_color, "#4e79a7"],
         clim=[0, 1],
         smooth_shading=True,
         show_scalar_bar=False,
     )
 
-    plotter.add_text(
-        f"{title}\ncore: {len(core_ids)}    ribbon: {len(ribbon_ids)}\nblue=core    orange=ribbon",
-        font_size=10,
-    )
-    plotter.add_axes()
+    if not clean:
+        plotter.add_text(
+            f"{title}\ncore: {len(core_ids)}    ribbon: {len(ribbon_ids)}\nblue=core    orange=ribbon",
+            font_size=10,
+        )
+        plotter.add_axes()
 
 
-def add_global_partition(plotter, grid, title, show_edges):
+def add_global_partition(plotter, grid, title, show_edges, clean=False):
     block_ids = grid.cell_data["block_id"]
     unique_block_ids = np.unique(block_ids)
     max_block_id = int(unique_block_ids.max()) if len(unique_block_ids) else 0
@@ -190,24 +262,104 @@ def add_global_partition(plotter, grid, title, show_edges):
         categories=True,
         n_colors=color_count,
         smooth_shading=True,
-        show_scalar_bar=True,
+        show_scalar_bar=not clean,
         scalar_bar_args={
             "title": "block id",
             "n_labels": color_count,
             "fmt": "%.0f",
         },
     )
-    plotter.add_text(title, font_size=10)
-    plotter.add_axes()
+    if not clean:
+        plotter.add_text(title, font_size=10)
+        plotter.add_axes()
 
 
-def render_one_block(mesh_path, save_path=None, show_edges=True):
+def add_global_partition_separate_blocks(plotter, mesh_files, show_edges, clean=False, model_quat=None):
+    colors = block_color_palette(len(mesh_files))
+    rotation_center = global_points_center(mesh_files) if model_quat is not None else None
+    for block_id, mesh_path in enumerate(mesh_files):
+        grid = apply_model_quat(
+            build_grid(mesh_path, mesh_path.with_name(mesh_path.stem + "_labels.txt")),
+            model_quat,
+            center=rotation_center,
+        )
+        labels = grid.cell_data["block_label"]
+        core_ids = np.flatnonzero(labels == 1)
+        if len(core_ids) == 0:
+            continue
+        core_grid = grid.extract_cells(core_ids)
+        plotter.add_mesh(
+            core_grid,
+            color=colors[block_id % len(colors)],
+            show_edges=show_edges,
+            smooth_shading=True,
+        )
+    if not clean:
+        plotter.add_text(f"global partition\nblocks: {len(mesh_files)}", font_size=10)
+        plotter.add_axes()
+
+
+def apply_camera(plotter, view="iso", zoom=1.0, camera_position=None, camera_focal_point=None, camera_view_up=None):
+    if camera_position is not None:
+        plotter.reset_camera()
+        focal_point = camera_focal_point if camera_focal_point is not None else (0.0, 0.0, 0.0)
+        view_up = camera_view_up if camera_view_up is not None else (0.0, 1.0, 0.0)
+        plotter.camera_position = (camera_position, focal_point, view_up)
+        plotter.reset_camera_clipping_range()
+    else:
+        plotter.camera_position = view
+        plotter.reset_camera()
+    if zoom != 1.0:
+        plotter.camera.zoom(zoom)
+
+
+def block_id_from_mesh_path(mesh_path):
+    try:
+        return int(mesh_path.stem.rsplit("_", 1)[1])
+    except (IndexError, ValueError):
+        return 0
+
+
+def render_one_block(mesh_path, save_path=None, show_edges=True, view="iso", zoom=1.0,
+                     camera_position=None, camera_focal_point=None, camera_view_up=None, model_quat=None,
+                     ribbon_color="#f28e2b", clean=False, core_color=None):
     label_path = mesh_path.with_name(mesh_path.stem + "_labels.txt")
-    grid = build_grid(mesh_path, label_path)
+    grid = apply_model_quat(build_grid(mesh_path, label_path), model_quat)
 
     plotter = pv.Plotter(off_screen=save_path is not None)
-    add_block(plotter, grid, mesh_path.stem, show_edges=show_edges)
-    plotter.camera_position = "iso"
+    if core_color is None:
+        core_color = "#4e79a7"
+    labels = grid.cell_data["block_label"]
+    core_ids = np.flatnonzero(labels == 1)
+    ribbon_ids = np.flatnonzero(labels == 0)
+    if len(ribbon_ids):
+        plotter.add_mesh(
+            grid.extract_cells(ribbon_ids),
+            color=ribbon_color,
+            show_edges=show_edges,
+            smooth_shading=True,
+        )
+    if len(core_ids):
+        plotter.add_mesh(
+            grid.extract_cells(core_ids),
+            color=core_color,
+            show_edges=show_edges,
+            smooth_shading=True,
+        )
+    if not clean:
+        plotter.add_text(
+            f"{mesh_path.stem}\ncore: {len(core_ids)}    ribbon: {len(ribbon_ids)}\ncore={core_color}    ribbon={ribbon_color}",
+            font_size=10,
+        )
+        plotter.add_axes()
+    apply_camera(
+        plotter,
+        view=view,
+        zoom=zoom,
+        camera_position=camera_position,
+        camera_focal_point=camera_focal_point,
+        camera_view_up=camera_view_up,
+    )
 
     if save_path:
         plotter.show(screenshot=str(save_path))
@@ -215,19 +367,38 @@ def render_one_block(mesh_path, save_path=None, show_edges=True):
         plotter.show(title=f"{mesh_path.stem}: core/ribbon MeshBlock")
 
 
-def render_global_partition(mesh_files, save_path=None, show_edges=False, title_prefix=None):
-    grid = build_global_core_grid(mesh_files)
+def render_global_partition(mesh_files, save_path=None, show_edges=False, title_prefix=None, view="iso", zoom=1.0,
+                            camera_position=None, camera_focal_point=None, camera_view_up=None, model_quat=None,
+                            clean=False, separate_blocks=False):
     plotter = pv.Plotter(off_screen=save_path is not None)
-    title = f"global partition\nblocks: {len(mesh_files)}"
-    if title_prefix:
-        title = f"{title_prefix}\n{title}"
-    add_global_partition(
+    if separate_blocks:
+        add_global_partition_separate_blocks(
+            plotter,
+            mesh_files,
+            show_edges=show_edges,
+            clean=clean,
+            model_quat=model_quat,
+        )
+    else:
+        grid = apply_model_quat(build_global_core_grid(mesh_files), model_quat)
+        title = f"global partition\nblocks: {len(mesh_files)}"
+        if title_prefix:
+            title = f"{title_prefix}\n{title}"
+        add_global_partition(
+            plotter,
+            grid,
+            title,
+            show_edges=show_edges,
+            clean=clean,
+        )
+    apply_camera(
         plotter,
-        grid,
-        title,
-        show_edges=show_edges,
+        view=view,
+        zoom=zoom,
+        camera_position=camera_position,
+        camera_focal_point=camera_focal_point,
+        camera_view_up=camera_view_up,
     )
-    plotter.camera_position = "iso"
 
     if save_path:
         plotter.show(screenshot=str(save_path))
@@ -279,36 +450,121 @@ def main():
     parser.add_argument("--show-edges", action="store_true", help="Show hex cell edges. Off by default for large models.")
     parser.add_argument("--show-blocks", action="store_true", help="Show/save each block before the global partition view.")
     parser.add_argument("--no-global", action="store_true", help="Do not show/save the final global partition view.")
+    parser.add_argument(
+        "--view",
+        choices=CAMERA_VIEWS,
+        default="iso",
+        help="Camera view for screenshots/windows. Axis views look along the missing axis, e.g. xy looks down Z.",
+    )
+    parser.add_argument("--zoom", type=float, default=1.0, help="Camera zoom multiplier after fitting the mesh.")
+    parser.add_argument("--camera-position", type=parse_vec3, default=None, help="Camera eye as x,y,z.")
+    parser.add_argument("--camera-focal-point", type=parse_vec3, default=None, help="Camera target as x,y,z.")
+    parser.add_argument("--camera-view-up", type=parse_vec3, default=None, help="Camera up vector as x,y,z.")
+    parser.add_argument("--model-quat", type=parse_quat, default=None, help="Model rotation quaternion as w,x,y,z.")
+    parser.add_argument("--ribbon-color", default="#f28e2b", help="Ribbon cell color for per-block views.")
+    parser.add_argument(
+        "--block-core-global-color",
+        action="store_true",
+        help="Color each per-block core with the same palette entry used by the global partition view.",
+    )
+    parser.add_argument("--clean", action="store_true", help="Hide titles, scalar bars, and axes.")
+    parser.add_argument(
+        "--global-separate-blocks",
+        action="store_true",
+        help="Render the global view by adding each block separately instead of merging all core cells first.",
+    )
     args = parser.parse_args()
 
     blocks_dir = resolve_blocks_dir(args.target, args.blocks_dir)
     mesh_files = block_mesh_files(blocks_dir, args.prefix, args.block)
     if not mesh_files:
         raise SystemExit(f"No block mesh files found in {blocks_dir}")
+    palette = block_color_palette(max(1, len(block_mesh_files(blocks_dir, args.prefix, None))))
+
+    def core_color_for(mesh_path):
+        if not args.block_core_global_color:
+            return None
+        return palette[block_id_from_mesh_path(mesh_path) % len(palette)]
 
     if args.save:
         save_path = Path(args.save)
         if args.show_blocks and len(mesh_files) == 1 and save_path.suffix:
-            render_one_block(mesh_files[0], save_path, show_edges=args.show_edges)
+            render_one_block(
+                mesh_files[0],
+                save_path,
+                show_edges=args.show_edges,
+                view=args.view,
+                zoom=args.zoom,
+                camera_position=args.camera_position,
+                camera_focal_point=args.camera_focal_point,
+                camera_view_up=args.camera_view_up,
+                model_quat=args.model_quat,
+                ribbon_color=args.ribbon_color,
+                clean=args.clean,
+                core_color=core_color_for(mesh_files[0]),
+            )
         else:
             save_dir = save_path if not save_path.suffix else save_path.parent
             save_dir.mkdir(parents=True, exist_ok=True)
             if args.show_blocks:
                 for mesh_path in mesh_files:
                     out_path = save_dir / f"{mesh_path.stem}.png"
-                    render_one_block(mesh_path, out_path, show_edges=args.show_edges)
+                    render_one_block(
+                        mesh_path,
+                        out_path,
+                        show_edges=args.show_edges,
+                        view=args.view,
+                        zoom=args.zoom,
+                        camera_position=args.camera_position,
+                        camera_focal_point=args.camera_focal_point,
+                        camera_view_up=args.camera_view_up,
+                        model_quat=args.model_quat,
+                        ribbon_color=args.ribbon_color,
+                        clean=args.clean,
+                        core_color=core_color_for(mesh_path),
+                    )
             if not args.no_global:
                 render_global_partition(
                     mesh_files,
                     save_dir / "global_partition.png",
                     show_edges=args.show_edges,
+                    view=args.view,
+                    zoom=args.zoom,
+                    camera_position=args.camera_position,
+                    camera_focal_point=args.camera_focal_point,
+                    camera_view_up=args.camera_view_up,
+                    model_quat=args.model_quat,
+                    clean=args.clean,
+                    separate_blocks=args.global_separate_blocks,
                 )
     else:
         if args.show_blocks:
             for mesh_path in mesh_files:
-                render_one_block(mesh_path, show_edges=args.show_edges)
+                render_one_block(
+                    mesh_path,
+                    show_edges=args.show_edges,
+                    view=args.view,
+                    zoom=args.zoom,
+                    camera_position=args.camera_position,
+                    camera_focal_point=args.camera_focal_point,
+                    camera_view_up=args.camera_view_up,
+                    model_quat=args.model_quat,
+                    clean=args.clean,
+                    core_color=core_color_for(mesh_path),
+                )
         if not args.no_global:
-            render_global_partition(mesh_files, show_edges=args.show_edges)
+            render_global_partition(
+                mesh_files,
+                show_edges=args.show_edges,
+                view=args.view,
+                zoom=args.zoom,
+                camera_position=args.camera_position,
+                camera_focal_point=args.camera_focal_point,
+                camera_view_up=args.camera_view_up,
+                model_quat=args.model_quat,
+                clean=args.clean,
+                separate_blocks=args.global_separate_blocks,
+            )
 
 
 if __name__ == "__main__":

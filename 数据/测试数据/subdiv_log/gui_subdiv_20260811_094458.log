@@ -1,0 +1,37 @@
+Mesh summary
+  file: D:\Code\ProjectMesh\input\original\bunny.mesh
+  source vertices: 141209
+  source cells:    133632
+Timing
+  source mesh output: skipped
+  blocks output: skipped
+  validation: PASS
+  subdivided vertices: 1098865
+  subdivided cells:    1069056
+  boundary faces:      58624
+  subdivided mesh output: skipped
+  compute cell centroids: 1.3408 ms
+  AABB clustering:        7.7547 ms
+  build block structures: 321.066 ms
+  subdivide mesh:   362.157 ms
+  subdivide detail
+    processed blocks:        32
+    pipeline depth:          32
+    compute cell centroids:  1.3408 ms
+    AABB clustering:         7.7547 ms
+    build block structures:  321.066 ms
+    block total:             354.679 ms
+    block point compute:     146.07 ms
+    block child topology:    33.4485 ms
+    block GPU download:      92.3819 ms
+    block build TCSR/TCSC:   316.394 ms
+    block local/global remap: 38.2474 ms
+    merge/dedup:             17.6573 ms
+    final raw assembly:      0.0003 ms
+    after block build:       23.8836 ms
+    total measured:          362.15 ms
+Viewer post-subdiv
+  build surface source: 8.3702 ms
+  rebuild surface mesh: 4.6678 ms
+  upload surface mesh:  6.7365 ms
+  viewer cache total:   19.775 ms

@@ -1329,6 +1329,21 @@ std::vector<uint32_t> topologyAwareKMeansPartitionCentroids(
     const double targetSize = static_cast<double>(centroids.size()) / static_cast<double>(k);
     const double invDiag2 = 1.0 / centroidBoundsDiagonalSquared(centroids);
     const double epsilon = 1.0e-6;
+    const double seedWeight = envDoubleOrDefault(
+        "PROJECTMESH_PARTITION_WEIGHT_SEED",
+        params.partitionSeedWeight);
+    const double boundaryWeight = envDoubleOrDefault(
+        "PROJECTMESH_PARTITION_WEIGHT_BOUNDARY",
+        params.partitionBoundaryWeight);
+    const double tipWeight = envDoubleOrDefault(
+        "PROJECTMESH_PARTITION_WEIGHT_TIP",
+        params.partitionTipWeight);
+    const double centroidWeight = envDoubleOrDefault(
+        "PROJECTMESH_PARTITION_WEIGHT_CENTROID",
+        params.partitionCentroidWeight);
+    const double sizeWeight = envDoubleOrDefault(
+        "PROJECTMESH_PARTITION_WEIGHT_SIZE",
+        params.partitionSizeWeight);
     uint32_t assigned = k;
     std::vector<uint32_t> nextFrontier;
     std::vector<std::pair<uint32_t, uint32_t>> assignments;
@@ -1341,6 +1356,13 @@ std::vector<uint32_t> topologyAwareKMeansPartitionCentroids(
             std::thread::hardware_concurrency()));
     const uint32_t parallelFrontierThreshold =
         envUnsignedOrDefault("PROJECTMESH_TOPOLOGY_GROW_PARALLEL_FRONTIER", 32768);
+    if (clusteringTraceEnabled()) {
+        std::cerr << "  topology weights: seed=" << seedWeight
+                  << " boundary=" << boundaryWeight
+                  << " tip=" << tipWeight
+                  << " centroid=" << centroidWeight
+                  << " size=" << sizeWeight << '\n';
+    }
 
     while (assigned < centroids.size()) {
         if (frontier.empty()) {
@@ -1421,11 +1443,11 @@ std::vector<uint32_t> topologyAwareKMeansPartitionCentroids(
                         std::max(0.0, static_cast<double>(counts[label]) / targetSize - 1.0);
                     const double sizePenalty = overload * overload;
                     const double energy =
-                        params.partitionSeedWeight * seedDistance +
-                        params.partitionBoundaryWeight * boundary +
-                        params.partitionTipWeight * tip +
-                        params.partitionCentroidWeight * centroidDistance +
-                        params.partitionSizeWeight * sizePenalty;
+                        seedWeight * seedDistance +
+                        boundaryWeight * boundary +
+                        tipWeight * tip +
+                        centroidWeight * centroidDistance +
+                        sizeWeight * sizePenalty;
 
                     if (energy < bestEnergy ||
                         (energy == bestEnergy && counts[label] < counts[bestLabel])) {
@@ -1709,6 +1731,18 @@ RawMeshBlock buildRawBlockForCluster(
 } // namespace
 
 // 瀵瑰鍒嗗壊鎺ュ彛锛欰ABB 绌洪棿鍒囧垎 + 鍏变韩闈㈠崟杩為€氫慨澶嶃€?
+std::vector<uint32_t> topologyAwarePartitionHexes(
+    const std::vector<Vec3>& verts,
+    const std::vector<MeshBlock::Hex>& cells,
+    const ClusteringParams& params) {
+    if (cells.empty()) return {};
+    const uint32_t count = effectiveClusterCountImpl(cells.size(), params);
+    if (count == 1) return std::vector<uint32_t>(cells.size(), 0);
+    const auto centroids = computeCellCentroids(verts, cells);
+    const auto adjacency = buildCellFaceAdjacency(cells);
+    return topologyAwareKMeansPartitionCentroids(centroids, adjacency, count, params);
+}
+
 uint32_t effectiveClusterCount(std::size_t cellCount, const ClusteringParams& params) {
     return effectiveClusterCountImpl(cellCount, params);
 }

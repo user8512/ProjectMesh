@@ -1,0 +1,55 @@
+Mesh summary
+  source vertices: 11698432
+  source cells:    11488768
+  blocks:          0
+  total core cells:   0
+  total ribbon cells: 0
+  total block cells:  0
+Timing
+  read mesh:        80910.6 ms
+  source mesh output: skipped
+  validation: PASS
+  build global ids: skipped
+  blocks output: skipped
+  kmeans iterations: 8
+  topology repair kmeans:    1426.47 ms
+  topology repair adjacency: 2346.51 ms
+  topology repair connected: 2202.8 ms
+  topology repair refinement: 613.439 ms
+  topology repair connected2: 1107.76 ms
+  topology repair connected changed: 1
+  topology repair refinement moves: 46539
+  topology repair refinement changed: 46490
+  topology repair connected2 changed: 0
+  topology repair total changed: 46491
+  topology repair cv: 0.281798
+clustering detail
+  centroids:       658.477 ms
+  partition:       7711.82 ms
+  face adjacency:  0.01 ms
+  connected pass1: 0.0001 ms
+  refinement:      0.0003 ms
+  connected pass2: 0.0001 ms
+  core lists:      68.7846 ms
+  vertex cells:    544.134 ms
+  mesh block threads: 5
+  mesh blocks:     3292.34 ms
+  total:           12288.5 ms
+  smoothed vertices: 11698432
+  smoothed cells:    11488768
+  smoothed mesh output: skipped
+  smooth mesh:     29423.7 ms
+  smooth detail
+    iterations:              1
+    processed blocks:        32
+    pipeline depth:          32
+    build boundary:          15704.6 ms
+    compute cell centroids:  658.477 ms
+    partition:               7711.82 ms
+    build block structures:  3905.26 ms
+    block build TCSR/TCSC:   3292.34 ms
+    smooth vertices:         2533.02 ms
+    smooth block sum:        1179.05 ms
+    merge blocks:            165.043 ms
+    after block build:       618.951 ms
+    total measured:          29423.7 ms

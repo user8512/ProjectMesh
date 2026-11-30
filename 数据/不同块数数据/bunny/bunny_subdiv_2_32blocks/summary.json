@@ -1,0 +1,63 @@
+{
+  "input": "input\\bunny_subdiv_2.mesh",
+  "device": "gpu",
+  "note": "GPU mode enables existing CUDA kernels and uses CUDA MeshBlock subdivision when subdivision profiling/output is requested.",
+  "cuda_graph_subdiv": false,
+  "clusters": "32",
+  "target_cells_per_block": 200000,
+  "single_block_max_cells": 2000000,
+  "output_mesh": null,
+  "blocks_dir": null,
+  "subdivided_mesh": null,
+  "mesh_size": {
+    "vertices": 8670689,
+    "cells": 8552448,
+    "edges": 25892832,
+    "faces": 25774592
+  },
+  "subdivided_mesh_size": {
+    "vertices": 68890561,
+    "cells": 68419584
+  },
+  "timing_ms": {
+    "read mesh": 36239.7,
+    "build global ids": 3596.36,
+    "compute cell centroids": 441.21,
+    "AABB clustering": 523.856,
+    "build block structures": 3746.37,
+    "subdivide mesh": 6269.83,
+    "block total": 5789.68,
+    "block point compute": 3201.19,
+    "block child topology": 232.247,
+    "block GPU download": 2680.79,
+    "block build TCSR/TCSC": 3480.16,
+    "block local/global remap": 768.237,
+    "merge/dedup": 859.058,
+    "final raw assembly": 0.0001,
+    "after block build": 1024.33,
+    "total measured": 6269.83
+  },
+  "wall_timing_ms": {
+    "script total": 56750.588799943216,
+    "configure": null,
+    "build": null,
+    "test executable": 56649.860900011845,
+    "user compute": 56649.860900011845,
+    "subdivide entry": 6269.83
+  },
+  "memory": {
+    "enabled": true,
+    "sample_interval_s": 0.5,
+    "samples": 79,
+    "peak_cpu_working_set_mb": 10957.96484375,
+    "peak_cpu_private_mb": 12565.0390625,
+    "peak_gpu_used_mb": 3058,
+    "peak_gpu_total_delta_mb": 3058,
+    "gpu_memory_source": "total-device-delta",
+    "gpu_monitor": "nvidia-smi per-process query with total-memory fallback"
+  },
+  "blocks": [],
+  "log": "D:\\test\\output\\bunny_subdiv_2_32blocks\\pipeline.log",
+  "detail": "D:\\test\\output\\bunny_subdiv_2_32blocks\\timing_detail.txt",
+  "build_log": null
+}

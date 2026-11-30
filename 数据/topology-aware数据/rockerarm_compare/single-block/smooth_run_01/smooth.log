@@ -1,0 +1,31 @@
+Mesh summary
+  source vertices: 11698432
+  source cells:    11488768
+  blocks:          0
+  total core cells:   0
+  total ribbon cells: 0
+  total block cells:  0
+Timing
+  read mesh:        80700.6 ms
+  source mesh output: skipped
+  validation: PASS
+  build global ids: skipped
+  blocks output: skipped
+  smoothed vertices: 11698432
+  smoothed cells:    11488768
+  smoothed mesh output: skipped
+  smooth mesh:     48019.6 ms
+  smooth detail
+    iterations:              1
+    processed blocks:        1
+    pipeline depth:          0
+    build boundary:          15472 ms
+    compute cell centroids:  0 ms
+    partition:               0 ms
+    build block structures:  30271.4 ms
+    block build TCSR/TCSC:   0 ms
+    smooth vertices:         1179.64 ms
+    smooth block sum:        1179.64 ms
+    merge blocks:            132.259 ms
+    after block build:       1322.12 ms
+    total measured:          48019.6 ms
