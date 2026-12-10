@@ -456,7 +456,7 @@ def main():
         output_root = root / output_root
     output_root.mkdir(parents=True, exist_ok=True)
 
-    build_dir = root / (args.build_dir or ("build_cuda" if args.device == "gpu" else "build_cpu"))
+    build_dir = root / (args.build_dir or ("build" if args.device == "gpu" else "build_cpu"))
     build_log_path = output_root / "build.log"
     if not args.skip_build:
         configure_output, configure_wall_ms = timed_run_command(

@@ -264,7 +264,7 @@ def main():
 
     root = Path(__file__).resolve().parents[1]
     mesh_path = resolve_mesh_path(root, args.mesh)
-    build_dir = root / (args.build_dir or ("build_cuda" if args.device == "gpu" else "build_cpu"))
+    build_dir = root / (args.build_dir or ("build" if args.device == "gpu" else "build_cpu"))
     output_root = (
         Path(args.output_root)
         if args.output_root

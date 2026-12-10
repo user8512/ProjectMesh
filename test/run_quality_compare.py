@@ -205,7 +205,7 @@ def main():
     parser.add_argument(
         "--build-dir",
         default=None,
-        help="CMake build directory. Defaults to build_cuda for gpu and build_cpu for cpu.",
+        help="CMake build directory. Defaults to build for gpu and build_cpu for cpu.",
     )
     parser.add_argument("--config", default="Release", help="CMake config for multi-config generators.")
     parser.add_argument("--skip-build", action="store_true", help="Skip CMake configure/build.")
@@ -218,7 +218,7 @@ def main():
 
     root = Path(__file__).resolve().parents[1]
     mesh_path = resolve_mesh_path(root, args.mesh)
-    build_dir = root / (args.build_dir or ("build_cuda" if args.device == "gpu" else "build_cpu"))
+    build_dir = root / (args.build_dir or ("build" if args.device == "gpu" else "build_cpu"))
     output_dir = Path(args.output_dir) if args.output_dir else root / "output" / mesh_path.stem / "quality_compare"
     output_dir.mkdir(parents=True, exist_ok=True)
 

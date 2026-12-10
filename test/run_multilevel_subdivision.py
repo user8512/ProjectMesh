@@ -126,7 +126,7 @@ def main():
     detail_path = output_root / "timing_detail.txt"
     build_log_path = output_root / "build.log"
     summary_path = output_root / "summary.json"
-    build_dir = root / (args.build_dir or ("build_cuda" if args.device == "gpu" else "build_cpu"))
+    build_dir = root / (args.build_dir or ("build" if args.device == "gpu" else "build_cpu"))
 
     output_root.mkdir(parents=True, exist_ok=True)
     if not args.keep_output:

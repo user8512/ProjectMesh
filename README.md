@@ -121,20 +121,14 @@ cmake --build build_cpu --config Release
 cmake -S . -B build_cpu -DPROJECTMESH_ENABLE_CUDA=OFF -DPROJECTMESH_BUILD_VIEWER=OFF
 ```
 
-CUDA 版本：
+默认 CUDA 构建使用 `build`。以下命令适用于 Visual Studio 2019 和安装在 `D:\CUDA` 的 CUDA Toolkit。
 
 ```powershell
-cmake -S . -B build_cuda -DPROJECTMESH_ENABLE_CUDA=ON -DCUDAToolkit_ROOT=D:/CUDA -DCMAKE_CUDA_ARCHITECTURES=86
-cmake --build build_cuda --config Release
-```
-
-Visual Studio + CUDA toolkit 环境下也可以显式指定工具集：
-
-```powershell
-cmake -S . -B build_cuda -G "Visual Studio 16 2019" -A x64 -T cuda="D:\CUDA" `
+cmake -S . -B build -G "Visual Studio 16 2019" -A x64 -T cuda="D:\CUDA" `
   -DPROJECTMESH_ENABLE_CUDA=ON `
   -DCUDAToolkit_ROOT="D:\CUDA" `
   -DCMAKE_CUDA_ARCHITECTURES=86
+cmake --build build --config Release
 ```
 
 ## OpenGL 查看器 / Mesh 工作台
@@ -156,7 +150,7 @@ python test\run_viewer.py cow.mesh
 python test\run_viewer.py
 ```
 
-`run_viewer.py` 默认使用 CUDA 构建目录 `build_cuda`，并以 `--device gpu` 配置查看器。需要纯 CPU 构建时显式传入 `--device cpu`，此时使用 `build_cpu`：
+`run_viewer.py` 默认使用 CUDA 构建目录 `build`，并以 `--device gpu` 配置查看器。需要纯 CPU 构建时显式传入 `--device cpu`，此时使用 `build_cpu`：
 
 ```powershell
 python test\run_viewer.py cow.mesh --device cpu
@@ -166,7 +160,7 @@ python test\run_viewer.py cow.mesh --device cpu
 
 - 位置参数 `mesh` 可选；省略时打开空 GUI，`--extract-only` 和 smoke 模式仍需要传入 mesh。
 - `--device gpu|cpu`：选择 CUDA 或 CPU 构建；默认 `gpu`。
-- `--build-dir`：覆盖构建目录；未指定时 GPU 使用 `build_cuda`，CPU 使用 `build_cpu`。
+- `--build-dir`：覆盖构建目录；未指定时 GPU 使用 `build`，CPU 使用 `build_cpu`。
 - `--skip-build`：跳过 CMake 配置和构建，直接运行已有查看器。
 - `--extract-only`：不创建窗口，只加载 mesh 并验证渲染边界面提取，适合命令行冒烟测试；该模式不会测试 GUI 按钮。
 
@@ -216,7 +210,7 @@ Quality 指标说明：
 - 边界细分显示冒烟测试：
 
 ```powershell
-build_cuda\Release\meshblock_viewer.exe input\cow.mesh --subdiv-extract-smoke
+build\Release\meshblock_viewer.exe input\cow.mesh --subdiv-extract-smoke
 ```
 
 为降低大网格细分时的峰值内存，查看器在执行 `CC_Subdiv` 前会释放可重建的 CPU 侧表面/剖切缓存、可见 cell 临时缓存和 GPU 剖切缓存。当前会保留已上传的 GPU 表面网格缓冲，让细分期间仍显示原始未剖切表面；如果点击 `CC_Subdiv` 时 `View clip` 正在开启，查看器会先恢复到未剖切表面预览，再启动后台细分，并在细分期间禁用剖切交互。细分计算在后台 worker 中运行；OpenGL/ImGui 资源创建、销毁和上传仍保留在 UI 线程。后续可继续加入百分比进度和取消机制。
@@ -224,7 +218,7 @@ build_cuda\Release\meshblock_viewer.exe input\cow.mesh --subdiv-extract-smoke
 GPU 剖切冒烟测试：
 
 ```powershell
-build_cuda\Release\meshblock_viewer.exe input\cow.mesh --clip-compute-smoke
+build\Release\meshblock_viewer.exe input\cow.mesh --clip-compute-smoke
 ```
 
 ## 测试脚本
@@ -326,7 +320,7 @@ python test\run_cae_quality_compare.py bunny_subdiv_2.mesh --device gpu --cluste
 直接调用 `meshblock_test` 的等价入口：
 
 ```powershell
-build_cuda\Release\meshblock_test.exe input\bunny_subdiv_2.mesh output\source.mesh output\blocks 32 --cae-quality-compare --profile-cae-optimize --quality-device gpu --no-cae-output
+build\Release\meshblock_test.exe input\bunny_subdiv_2.mesh output\source.mesh output\blocks 32 --cae-quality-compare --profile-cae-optimize --quality-device gpu --no-cae-output
 ```
 
 ### 质量指标单独对比
