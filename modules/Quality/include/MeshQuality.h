@@ -23,16 +23,10 @@ using ScaledJacobianResult = HexQualityResult;
 using AspectRatioResult = HexQualityResult;
 using SkewnessResult = HexQualityResult;
 
-ScaledJacobianResult computeScaledJacobianCpu(const std::vector<Vec3>& positions,
-                                              const std::vector<MeshBlock::Hex>& cells);
 ScaledJacobianResult computeScaledJacobianGpu(const std::vector<Vec3>& positions,
                                               const std::vector<MeshBlock::Hex>& cells);
-AspectRatioResult computeAspectRatioCpu(const std::vector<Vec3>& positions,
-                                        const std::vector<MeshBlock::Hex>& cells);
 AspectRatioResult computeAspectRatioGpu(const std::vector<Vec3>& positions,
                                         const std::vector<MeshBlock::Hex>& cells);
-SkewnessResult computeSkewnessCpu(const std::vector<Vec3>& positions,
-                                  const std::vector<MeshBlock::Hex>& cells);
 SkewnessResult computeSkewnessGpu(const std::vector<Vec3>& positions,
                                   const std::vector<MeshBlock::Hex>& cells);
 

@@ -213,7 +213,6 @@ def run_case(
     clusters,
     single_block_max_cells,
     target_cells_per_block,
-    device,
     profile_memory,
     memory_sample_interval,
     repeat,
@@ -245,8 +244,6 @@ def run_case(
             "--no-subdivide-output",
             "--subdivide-output",
             str(subdiv_mesh),
-            "--subdivide-device",
-            device,
         ]
 
         if profile_memory:
@@ -311,7 +308,7 @@ def count_or_blank(value):
     return str(value)
 
 
-def row_for_case(model, device, case, baseline_row=None):
+def row_for_case(model, case, baseline_row=None):
     avg = case["average"]
     timing = avg["timing"]
     wall = avg["wall_timing_ms"]
@@ -319,7 +316,7 @@ def row_for_case(model, device, case, baseline_row=None):
     row = {
         "model": model,
         "case": case["case"],
-        "device": device,
+        "device": "gpu",
         "clusters_arg": case["clusters_arg"],
         "target_cells_per_block": case["target_cells_per_block"],
         "single_block_max_cells": case["single_block_max_cells"],
@@ -424,7 +421,6 @@ def main():
         description="Run unblocked and blocked subdivision breakdowns for reviewer-response tables."
     )
     parser.add_argument("mesh", help="Input .mesh file. Bare names resolve under input/.")
-    parser.add_argument("--device", choices=["cpu", "gpu"], default="gpu")
     parser.add_argument("--blocked-clusters", default="auto")
     parser.add_argument("--target-cells-per-block", type=int, default=200000)
     parser.add_argument(
@@ -456,11 +452,11 @@ def main():
         output_root = root / output_root
     output_root.mkdir(parents=True, exist_ok=True)
 
-    build_dir = root / (args.build_dir or ("build" if args.device == "gpu" else "build_cpu"))
+    build_dir = root / (args.build_dir or "build")
     build_log_path = output_root / "build.log"
     if not args.skip_build:
         configure_output, configure_wall_ms = timed_run_command(
-            configure_command(root, build_dir, args.device),
+            configure_command(build_dir),
             cwd=root,
             capture=True,
             echo=False,
@@ -493,7 +489,6 @@ def main():
             "1",
             2000000,
             args.target_cells_per_block,
-            args.device,
             profile_memory,
             args.memory_sample_interval,
             args.repeat,
@@ -507,7 +502,6 @@ def main():
             args.blocked_clusters,
             args.single_block_max_cells,
             args.target_cells_per_block,
-            args.device,
             profile_memory,
             args.memory_sample_interval,
             args.repeat,
@@ -515,10 +509,10 @@ def main():
     ]
 
     rows = []
-    baseline_row = row_for_case(mesh_path.stem, args.device, cases[0])
+    baseline_row = row_for_case(mesh_path.stem, cases[0])
     rows.append(baseline_row)
     for case in cases[1:]:
-        rows.append(row_for_case(mesh_path.stem, args.device, case, baseline_row))
+        rows.append(row_for_case(mesh_path.stem, case, baseline_row))
 
     csv_path = output_root / "component_breakdown.csv"
     json_path = output_root / "component_breakdown.json"
@@ -528,7 +522,7 @@ def main():
 
     summary = {
         "input": str(mesh_path),
-        "device": args.device,
+        "device": "gpu",
         "repeat": args.repeat,
         "profile_memory": profile_memory,
         "memory_sample_interval": args.memory_sample_interval,

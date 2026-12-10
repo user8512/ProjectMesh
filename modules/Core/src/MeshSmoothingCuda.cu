@@ -1,4 +1,5 @@
 #include "MeshSmoothingCuda.cuh"
+#include "MeshQualityCuda.cuh"
 
 #include <cuda_runtime.h>
 
@@ -8,11 +9,7 @@
 namespace meshblock {
 namespace {
 
-struct DeviceVec3 {
-    float x;
-    float y;
-    float z;
-};
+using quality::device::DeviceVec3;
 
 void checkCuda(cudaError_t error, const char* context) {
     if (error != cudaSuccess) {
@@ -27,7 +24,11 @@ T* copyToDevice(const std::vector<T>& host, const char* context) {
     }
     T* device = nullptr;
     checkCuda(cudaMalloc(&device, host.size() * sizeof(T)), context);
-    checkCuda(cudaMemcpy(device, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice), context);
+    const cudaError_t copied = cudaMemcpy(device, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice);
+    if (copied != cudaSuccess) {
+        cudaFree(device);
+        checkCuda(copied, context);
+    }
     return device;
 }
 
@@ -74,6 +75,37 @@ __device__ uint32_t decodeIndex(int32_t encoded) {
     return encoded >= 0 ? static_cast<uint32_t>(encoded) : static_cast<uint32_t>(-encoded - 1);
 }
 
+struct IncidentCells {
+    const uint32_t* offsets = nullptr;
+    const uint32_t* indices = nullptr;
+    const uint32_t* cells = nullptr;
+};
+
+__device__ float minIncidentQuality(const DeviceVec3* positions,
+                                    IncidentCells incident,
+                                    uint32_t vertex,
+                                    DeviceVec3 replacement) {
+    float minimum = 1.0f;
+    for (uint32_t i = incident.offsets[vertex]; i < incident.offsets[vertex + 1]; ++i) {
+        const uint32_t* hex = incident.cells + std::size_t(incident.indices[i]) * 8;
+        DeviceVec3 points[8];
+        for (uint32_t corner = 0; corner < 8; ++corner) {
+            points[corner] = hex[corner] == vertex ? replacement : positions[hex[corner]];
+        }
+        bool degenerate = false;
+        minimum = fminf(minimum, quality::device::scaledJacobian(points, degenerate));
+    }
+    return minimum;
+}
+
+__device__ DeviceVec3 moveVertex(DeviceVec3 point, DeviceVec3 average, float step) {
+    return {
+        point.x + step * (average.x - point.x),
+        point.y + step * (average.y - point.y),
+        point.z + step * (average.z - point.z),
+    };
+}
+
 __global__ void laplacianSmoothKernel(const DeviceVec3* positions,
                                       const uint32_t* edgeVerts,
                                       const uint32_t* vertEdgesOffset,
@@ -84,6 +116,7 @@ __global__ void laplacianSmoothKernel(const DeviceVec3* positions,
                                       uint32_t globalBoundaryCount,
                                       float lambda,
                                       uint8_t preserveBoundary,
+                                      IncidentCells incident,
                                       DeviceVec3* output) {
     const uint32_t v = blockIdx.x * blockDim.x + threadIdx.x;
     if (v >= vertexCount) {
@@ -129,19 +162,32 @@ __global__ void laplacianSmoothKernel(const DeviceVec3* positions,
     const float invCount = 1.0f / static_cast<float>(neighborCount);
     const DeviceVec3 average{sum.x * invCount, sum.y * invCount, sum.z * invCount};
     const DeviceVec3 p = positions[v];
-    output[v] = DeviceVec3{
-        p.x + lambda * (average.x - p.x),
-        p.y + lambda * (average.y - p.y),
-        p.z + lambda * (average.z - p.z),
-    };
+    if (incident.offsets == nullptr) {
+        output[v] = moveVertex(p, average, lambda);
+        return;
+    }
+
+    constexpr float kQualityEpsilon = 1.0e-6f;
+    const float currentMinimum = minIncidentQuality(positions, incident, v, p);
+    float step = lambda;
+    for (uint32_t attempt = 0; attempt < 4; ++attempt) {
+        const DeviceVec3 candidate = moveVertex(p, average, step);
+        const float candidateMinimum = minIncidentQuality(positions, incident, v, candidate);
+        if (candidateMinimum > 0.0f && candidateMinimum >= currentMinimum + kQualityEpsilon) {
+            output[v] = candidate;
+            return;
+        }
+        step *= 0.5f;
+    }
+    output[v] = p;
 }
 
-} // namespace
-
-std::vector<Vec3> laplacianSmoothCudaBlock(const MeshBlock& block,
-                                           const std::vector<uint8_t>& globalBoundary,
-                                           float lambda,
-                                           bool preserveBoundary) {
+std::vector<Vec3> smoothCudaBlock(const MeshBlock& block,
+                                 const std::vector<uint8_t>& globalBoundary,
+                                 float lambda,
+                                 bool preserveBoundary,
+                                 const std::vector<uint32_t>* incidentOffsets,
+                                 const std::vector<uint32_t>* incidentIndices) {
     if (block.vertsPos.empty()) {
         return {};
     }
@@ -157,8 +203,21 @@ std::vector<Vec3> laplacianSmoothCudaBlock(const MeshBlock& block,
     int32_t* deviceVertEdges = nullptr;
     uint32_t* deviceGlobalIds = nullptr;
     uint8_t* deviceGlobalBoundary = nullptr;
+    uint32_t* deviceIncidentOffsets = nullptr;
+    uint32_t* deviceIncidentIndices = nullptr;
+    uint32_t* deviceCells = nullptr;
 
     try {
+        if (incidentOffsets != nullptr) {
+            std::vector<uint32_t> flatCells;
+            flatCells.reserve(block.cellVerts.size() * 8);
+            for (const MeshBlock::Hex& cell : block.cellVerts) {
+                flatCells.insert(flatCells.end(), cell.begin(), cell.end());
+            }
+            deviceIncidentOffsets = copyToDevice(*incidentOffsets, "upload CAE incident offsets");
+            deviceIncidentIndices = copyToDevice(*incidentIndices, "upload CAE incident cell indices");
+            deviceCells = copyToDevice(flatCells, "upload CAE cells");
+        }
         devicePositions = copyToDevice(hostPositions, "cudaMemcpy smoothing positions");
         deviceEdgeVerts = copyToDevice(hostEdgeVerts, "cudaMemcpy smoothing edgeVerts");
         deviceVertEdgesOffset = copyToDevice(block.vertEdgesOffset, "cudaMemcpy smoothing vertEdgesOffset");
@@ -182,6 +241,7 @@ std::vector<Vec3> laplacianSmoothCudaBlock(const MeshBlock& block,
             static_cast<uint32_t>(globalBoundary.size()),
             lambda,
             preserveBoundary ? 1 : 0,
+            IncidentCells{deviceIncidentOffsets, deviceIncidentIndices, deviceCells},
             deviceOutput);
         checkCuda(cudaGetLastError(), "laplacian smoothing kernel launch");
         checkCuda(cudaDeviceSynchronize(), "laplacian smoothing kernel");
@@ -193,6 +253,10 @@ std::vector<Vec3> laplacianSmoothCudaBlock(const MeshBlock& block,
                              cudaMemcpyDeviceToHost),
                   "cudaMemcpy smoothing output");
 
+        std::vector<Vec3> result = unpackPositions(hostOutput);
+        cudaFree(deviceCells);
+        cudaFree(deviceIncidentIndices);
+        cudaFree(deviceIncidentOffsets);
         cudaFree(deviceOutput);
         cudaFree(deviceGlobalBoundary);
         cudaFree(deviceGlobalIds);
@@ -200,8 +264,11 @@ std::vector<Vec3> laplacianSmoothCudaBlock(const MeshBlock& block,
         cudaFree(deviceVertEdgesOffset);
         cudaFree(deviceEdgeVerts);
         cudaFree(devicePositions);
-        return unpackPositions(hostOutput);
+        return result;
     } catch (...) {
+        cudaFree(deviceCells);
+        cudaFree(deviceIncidentIndices);
+        cudaFree(deviceIncidentOffsets);
         cudaFree(deviceOutput);
         cudaFree(deviceGlobalBoundary);
         cudaFree(deviceGlobalIds);
@@ -211,6 +278,24 @@ std::vector<Vec3> laplacianSmoothCudaBlock(const MeshBlock& block,
         cudaFree(devicePositions);
         throw;
     }
+}
+
+} // namespace
+
+std::vector<Vec3> laplacianSmoothCudaBlock(const MeshBlock& block,
+                                          const std::vector<uint8_t>& globalBoundary,
+                                          float lambda,
+                                          bool preserveBoundary) {
+    return smoothCudaBlock(block, globalBoundary, lambda, preserveBoundary, nullptr, nullptr);
+}
+
+std::vector<Vec3> caeOptimizeCudaBlock(const MeshBlock& block,
+                                       const std::vector<uint8_t>& globalBoundary,
+                                       const std::vector<uint32_t>& incidentOffsets,
+                                       const std::vector<uint32_t>& incidentIndices,
+                                       float lambda,
+                                       bool preserveBoundary) {
+    return smoothCudaBlock(block, globalBoundary, lambda, preserveBoundary, &incidentOffsets, &incidentIndices);
 }
 
 } // namespace meshblock

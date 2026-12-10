@@ -5,8 +5,6 @@
 /*
  * 项目级默认参数。
  *
- * CUDA 只由 CMake 选项控制：
- *   -DPROJECTMESH_ENABLE_CUDA=ON
  *
  * 运行时算法默认使用“完整网格点+六面体索引”作为主表示，只在细分等计算
  * 需要局部拓扑时临时构建 MeshBlock/TCSR/TCSC。

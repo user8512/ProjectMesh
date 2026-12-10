@@ -2,6 +2,8 @@ import argparse
 import subprocess
 from pathlib import Path
 
+from run_full_pipeline import configure_command
+
 
 def run_command(cmd, cwd):
     print("[run]", " ".join(str(x) for x in cmd), flush=True)
@@ -39,28 +41,6 @@ def viewer_executable(build_dir, config):
     return candidates[0]
 
 
-def configure_command(build_dir, device):
-    cmd = [
-        "cmake",
-        "-S",
-        ".",
-        "-B",
-        str(build_dir),
-        "-DPROJECTMESH_BUILD_VIEWER=ON",
-    ]
-    if device == "gpu":
-        cmd += [
-            "-DPROJECTMESH_ENABLE_CUDA=ON",
-            "-DCUDAToolkit_ROOT=D:/CUDA",
-            "-DCMAKE_CUDA_ARCHITECTURES=86",
-        ]
-        if Path("D:/CUDA").exists():
-            cmd += ["-T", "cuda=D:\\CUDA"]
-    else:
-        cmd += ["-DPROJECTMESH_ENABLE_CUDA=OFF"]
-    return cmd
-
-
 def main():
     parser = argparse.ArgumentParser(description="Build and launch the ProjectMesh OpenGL viewer.")
     parser.add_argument(
@@ -70,15 +50,9 @@ def main():
              "Omit it to open an empty viewer and use Import from the GUI.",
     )
     parser.add_argument(
-        "--device",
-        choices=["cpu", "gpu"],
-        default="gpu",
-        help="Build/run backend for subdivision. Defaults to gpu; use --device cpu for CPU fallback build.",
-    )
-    parser.add_argument(
         "--build-dir",
         default=None,
-        help="CMake build directory. Defaults to build for gpu and build_cpu for cpu.",
+        help="CMake build directory. Defaults to build.",
     )
     parser.add_argument("--config", default="Release", help="CMake config for multi-config generators.")
     parser.add_argument("--skip-build", action="store_true", help="Skip CMake configure/build.")
@@ -93,10 +67,10 @@ def main():
     if args.extract_only and not args.mesh:
         raise SystemExit("--extract-only requires an input mesh")
     mesh_path = resolve_mesh_path(root, args.mesh) if args.mesh else None
-    build_dir = root / (args.build_dir or ("build" if args.device == "gpu" else "build_cpu"))
+    build_dir = root / (args.build_dir or "build")
 
     if not args.skip_build:
-        run_command(configure_command(build_dir, args.device), cwd=root)
+        run_command(configure_command(build_dir, build_viewer=True), cwd=root)
         run_command(
             [
                 "cmake",

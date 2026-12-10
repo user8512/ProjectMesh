@@ -7,27 +7,20 @@ endif()
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
 
-option(PROJECTMESH_ENABLE_CUDA "Enable CUDA acceleration for selected mesh kernels" OFF)
 option(PROJECTMESH_BUILD_VIEWER "Build the OpenGL mesh viewer" ON)
 
-if(PROJECTMESH_ENABLE_CUDA)
-    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-        set(CMAKE_CUDA_ARCHITECTURES 86)
-    endif()
-    project(ProjectMeshTCSR LANGUAGES CXX CUDA)
-else()
-    project(ProjectMeshTCSR LANGUAGES CXX)
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES 86)
 endif()
+project(ProjectMeshTCSR LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-if(PROJECTMESH_ENABLE_CUDA)
-    set(CMAKE_CUDA_STANDARD 17)
-    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-    find_package(CUDAToolkit REQUIRED)
-endif()
+set(CMAKE_CUDA_STANDARD 17)
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+find_package(CUDAToolkit REQUIRED)
 
 if(MSVC)
     add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
@@ -63,7 +56,6 @@ set(PROJECTMESH_WORKBENCH_SOURCES
 )
 
 set(PROJECTMESH_QUALITY_SOURCES
-    modules/Quality/src/MeshQuality.cpp
     modules/Quality/include/MeshQuality.h
 )
 
@@ -75,39 +67,36 @@ add_library(meshblock
     ${PROJECTMESH_QUALITY_SOURCES}
 )
 
-if(PROJECTMESH_ENABLE_CUDA)
-    target_sources(meshblock
-        PRIVATE
-            modules/CCSubdiv/src/MeshBlockCuda.cu
-            modules/CCSubdiv/include/MeshBlockCuda.cuh
-            modules/CCSubdiv/src/MeshBlockConnectivityCuda.cu
-            modules/CCSubdiv/include/MeshBlockConnectivityCuda.cuh
-            modules/CCSubdiv/src/MeshBlockSubdivisionCuda.cu
-            modules/CCSubdiv/include/MeshBlockSubdivisionCuda.cuh
-            modules/Core/src/MeshSmoothingCuda.cu
-            modules/Core/include/MeshSmoothingCuda.cuh
-            modules/Quality/src/MeshQualityCuda.cu
-            modules/Quality/include/MeshQualityCuda.cuh
-    )
-    target_compile_definitions(meshblock
-        PUBLIC
-            PROJECTMESH_ENABLE_CUDA
-    )
-    target_link_libraries(meshblock
-        PUBLIC
-            CUDA::cudart
-    )
-    target_compile_options(meshblock
-        PRIVATE
-            $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr --expt-extended-lambda --default-stream=per-thread -Xcompiler=/utf-8>
-    )
-    set_target_properties(meshblock PROPERTIES
-        CUDA_SEPARABLE_COMPILATION ON
-        CUDA_RESOLVE_DEVICE_SYMBOLS ON
-        VS_DEBUGGER_ENVIRONMENT
-            "TMP=D:/Temp\nTEMP=D:/Temp\nCUDA_CACHE_PATH=D:/CudaCache\n__GL_SHADER_DISK_CACHE_PATH=D:/GLCache\n_NT_SYMBOL_PATH=srv*D:/Symbols*https://msdl.microsoft.com/download/symbols"
-    )
+target_sources(meshblock
+    PRIVATE
+        modules/CCSubdiv/src/MeshBlockCuda.cu
+        modules/CCSubdiv/include/MeshBlockCuda.cuh
+        modules/CCSubdiv/src/MeshBlockConnectivityCuda.cu
+        modules/CCSubdiv/include/MeshBlockConnectivityCuda.cuh
+        modules/CCSubdiv/src/MeshBlockSubdivisionCuda.cu
+        modules/CCSubdiv/include/MeshBlockSubdivisionCuda.cuh
+        modules/Core/src/MeshSmoothingCuda.cu
+        modules/Core/include/MeshSmoothingCuda.cuh
+        modules/Quality/src/MeshQualityCuda.cu
+        modules/Quality/include/MeshQualityCuda.cuh
+)
+target_link_libraries(meshblock
+    PUBLIC
+        CUDA::cudart
+)
+target_compile_options(meshblock
+    PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr --expt-extended-lambda --default-stream=per-thread>
+)
+if(MSVC)
+    target_compile_options(meshblock PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
 endif()
+set_target_properties(meshblock PROPERTIES
+    CUDA_SEPARABLE_COMPILATION ON
+    CUDA_RESOLVE_DEVICE_SYMBOLS ON
+    VS_DEBUGGER_ENVIRONMENT
+        "TMP=D:/Temp\nTEMP=D:/Temp\nCUDA_CACHE_PATH=D:/CudaCache\n__GL_SHADER_DISK_CACHE_PATH=D:/GLCache\n_NT_SYMBOL_PATH=srv*D:/Symbols*https://msdl.microsoft.com/download/symbols"
+)
 
 target_include_directories(meshblock
     PUBLIC

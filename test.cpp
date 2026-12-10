@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cctype>
 #include <cstdio>
 #include <exception>
@@ -23,9 +24,7 @@
 #include <windows.h>
 #endif
 
-#ifdef PROJECTMESH_ENABLE_CUDA
 #include <cuda_profiler_api.h>
-#endif
 
 namespace {
 
@@ -280,7 +279,6 @@ std::size_t selectProfileBlockIndex(const std::vector<meshblock::MeshBlock>& blo
 void runSubdivisionBlockKernelProfile(const std::vector<meshblock::Vec3>& verts,
                                       const std::vector<meshblock::MeshBlock::Hex>& cells,
                                       const meshblock::ClusteringParams& params,
-                                      bool useGpu,
                                       const std::string& blockSelector,
                                       uint32_t warmup,
                                       uint32_t repeat) {
@@ -300,7 +298,7 @@ void runSubdivisionBlockKernelProfile(const std::vector<meshblock::Vec3>& verts,
     const meshblock::MeshBlock& block = blockBuild.blocks[blockIndex];
 
     std::cout << "Subdivision Block Kernel Profile\n";
-    std::cout << "  profile device:          " << (useGpu ? "gpu" : "cpu") << '\n';
+    std::cout << "  profile device:          " << "gpu" << '\n';
     std::cout << "  blocks built:            " << blockBuild.blocks.size() << '\n';
     std::cout << "  selected block index:    " << blockIndex << '\n';
     std::cout << "  selected block id:       " << block.blockId << '\n';
@@ -318,38 +316,28 @@ void runSubdivisionBlockKernelProfile(const std::vector<meshblock::Vec3>& verts,
     volatile std::size_t consumedVertices = 0;
     volatile std::size_t consumedCells = 0;
     for (uint32_t i = 0; i < warmup; ++i) {
-        meshblock::MeshBlockSubdivisionResult result = useGpu
-            ? meshblock::catmullClarkSubdivideGpuRaw(block, nullptr)
-            : meshblock::catmullClarkSubdivideCpuRaw(block, nullptr);
+        meshblock::MeshBlockSubdivisionResult result =
+            meshblock::catmullClarkSubdivideGpuRaw(block, nullptr);
         consumedVertices += result.verts.size();
         consumedCells += result.cells.size();
     }
 
     meshblock::MeshBlockSubdivisionTiming totalTiming;
 
-#ifdef PROJECTMESH_ENABLE_CUDA
-    if (useGpu) {
-        cudaProfilerStart();
-    }
-#endif
+    cudaProfilerStart();
 
     const auto repeatBegin = std::chrono::steady_clock::now();
     for (uint32_t i = 0; i < repeat; ++i) {
         meshblock::MeshBlockSubdivisionTiming iterationTiming;
-        meshblock::MeshBlockSubdivisionResult result = useGpu
-            ? meshblock::catmullClarkSubdivideGpuRaw(block, &iterationTiming)
-            : meshblock::catmullClarkSubdivideCpuRaw(block, &iterationTiming);
+        meshblock::MeshBlockSubdivisionResult result =
+            meshblock::catmullClarkSubdivideGpuRaw(block, &iterationTiming);
         totalTiming.add(iterationTiming);
         consumedVertices += result.verts.size();
         consumedCells += result.cells.size();
     }
     const auto repeatEnd = std::chrono::steady_clock::now();
 
-#ifdef PROJECTMESH_ENABLE_CUDA
-    if (useGpu) {
-        cudaProfilerStop();
-    }
-#endif
+    cudaProfilerStop();
 
     const double repeatWallMs = elapsedMs(repeatBegin, repeatEnd);
     const double divisor = static_cast<double>(repeat);
@@ -379,30 +367,12 @@ struct QualitySnapshot {
     meshblock::quality::SkewnessResult skewness;
 };
 
-QualitySnapshot computeQualitySnapshot(const meshblock::Mesh& mesh, bool useGpu) {
-    QualitySnapshot snapshot;
-    if (useGpu) {
-        snapshot.scaledJacobian = meshblock::quality::computeScaledJacobianGpu(
-            mesh.positions(),
-            mesh.cells());
-        snapshot.aspectRatio = meshblock::quality::computeAspectRatioGpu(
-            mesh.positions(),
-            mesh.cells());
-        snapshot.skewness = meshblock::quality::computeSkewnessGpu(
-            mesh.positions(),
-            mesh.cells());
-    } else {
-        snapshot.scaledJacobian = meshblock::quality::computeScaledJacobianCpu(
-            mesh.positions(),
-            mesh.cells());
-        snapshot.aspectRatio = meshblock::quality::computeAspectRatioCpu(
-            mesh.positions(),
-            mesh.cells());
-        snapshot.skewness = meshblock::quality::computeSkewnessCpu(
-            mesh.positions(),
-            mesh.cells());
-    }
-    return snapshot;
+QualitySnapshot computeQualitySnapshot(const meshblock::Mesh& mesh) {
+    return {
+        meshblock::quality::computeScaledJacobianGpu(mesh.positions(), mesh.cells()),
+        meshblock::quality::computeAspectRatioGpu(mesh.positions(), mesh.cells()),
+        meshblock::quality::computeSkewnessGpu(mesh.positions(), mesh.cells()),
+    };
 }
 
 void printQualitySnapshot(const char* label, const QualitySnapshot& snapshot) {
@@ -410,6 +380,85 @@ void printQualitySnapshot(const char* label, const QualitySnapshot& snapshot) {
     printQualityResult("Scaled Jacobian", snapshot.scaledJacobian);
     printQualityResult("Aspect Ratio", snapshot.aspectRatio);
     printQualityResult("Skewness", snapshot.skewness);
+}
+
+void runQualityComparison(const std::vector<meshblock::Vec3>& positions,
+                          const std::vector<meshblock::MeshBlock::Hex>& cells,
+                          const meshblock::ClusteringParams& params) {
+    using namespace meshblock::quality;
+    struct Metric {
+        const char* name;
+        HexQualityResult (*compute)(const std::vector<meshblock::Vec3>&,
+                                    const std::vector<meshblock::MeshBlock::Hex>&);
+    };
+    const Metric metrics[] = {
+        {"Scaled Jacobian", computeScaledJacobianGpu},
+        {"Aspect Ratio", computeAspectRatioGpu},
+        {"Skewness", computeSkewnessGpu},
+    };
+    const auto printTimedResult = [](const char* label, double ms, const HexQualityResult& result) {
+        std::cout << "  " << label << ": " << ms << " ms"
+                  << ", min " << result.minValue << ", mean " << result.meanValue
+                  << ", max " << result.maxValue << ", inverted " << result.invertedCount
+                  << ", degenerate " << result.degenerateCount << '\n';
+    };
+    for (const Metric& metric : metrics) {
+        const auto directStart = std::chrono::steady_clock::now();
+        const HexQualityResult direct = metric.compute(positions, cells);
+        const auto directEnd = std::chrono::steady_clock::now();
+
+        const auto blockedStart = std::chrono::steady_clock::now();
+        const auto blocks = meshblock::buildClusteredRawMeshBlocks(positions, cells, params);
+        const auto buildEnd = std::chrono::steady_clock::now();
+
+        HexQualityResult blocked;
+        blocked.rawValues.resize(cells.size());
+        blocked.values.resize(cells.size());
+        double computeMs = 0.0;
+        double scatterMs = 0.0;
+        for (const auto& block : blocks) {
+            const auto computeStart = std::chrono::steady_clock::now();
+            const std::vector<meshblock::MeshBlock::Hex> coreCells(
+                block.cells.begin(), block.cells.begin() + block.coreCellCount);
+            const HexQualityResult local = metric.compute(block.verts, coreCells);
+            const auto scatterStart = std::chrono::steady_clock::now();
+            computeMs += elapsedMs(computeStart, scatterStart);
+            for (uint32_t i = 0; i < block.coreCellCount; ++i) {
+                const uint32_t globalId = block.globalCellIds[i];
+                blocked.rawValues[globalId] = local.rawValues[i];
+                blocked.values[globalId] = local.values[i];
+            }
+            blocked.invertedCount += local.invertedCount;
+            blocked.degenerateCount += local.degenerateCount;
+            scatterMs += elapsedMs(scatterStart, std::chrono::steady_clock::now());
+        }
+
+        float maxRawDiff = 0.0f;
+        float maxDisplayDiff = 0.0f;
+        if (!cells.empty()) {
+            const auto extrema = std::minmax_element(blocked.rawValues.begin(), blocked.rawValues.end());
+            blocked.minValue = *extrema.first;
+            blocked.maxValue = *extrema.second;
+            for (std::size_t i = 0; i < cells.size(); ++i) {
+                const float raw = blocked.rawValues[i];
+                blocked.meanValue += raw;
+                if (raw != direct.rawValues[i]) {
+                    maxRawDiff = std::max(maxRawDiff, std::abs(raw - direct.rawValues[i]));
+                }
+                maxDisplayDiff = std::max(maxDisplayDiff, std::abs(blocked.values[i] - direct.values[i]));
+            }
+            blocked.meanValue /= static_cast<double>(cells.size());
+        }
+        const auto blockedEnd = std::chrono::steady_clock::now();
+
+        std::cout << metric.name << '\n';
+        printTimedResult("global", elapsedMs(directStart, directEnd), direct);
+        printTimedResult("blocked", elapsedMs(blockedStart, blockedEnd), blocked);
+        std::cout << "  blocked detail: blocks " << blocks.size()
+                  << ", build raw " << elapsedMs(blockedStart, buildEnd)
+                  << " ms, compute " << computeMs << " ms, scatter " << scatterMs << " ms\n"
+                  << "  max raw diff: " << maxRawDiff << ", max display diff: " << maxDisplayDiff << '\n';
+    }
 }
 
 } // namespace
@@ -469,10 +518,6 @@ int main(int argc, char** argv) {
             optionValue(argc, argv, "--smooth-output", "after_smooth.mesh");
         const std::string caeOptimizedMeshPath =
             optionValue(argc, argv, "--cae-output", "after_cae_optimize.mesh");
-        const std::string subdivideDevice =
-            optionValue(argc, argv, "--subdivide-device", "cpu");
-        const std::string smoothDevice =
-            optionValue(argc, argv, "--smooth-device", subdivideDevice);
         const uint32_t subdivisionLevels = static_cast<uint32_t>(std::max<unsigned long>(
             1,
             std::stoul(optionValue(argc, argv, "--subdivision-levels", "1"))));
@@ -486,7 +531,6 @@ int main(int argc, char** argv) {
             std::stoul(optionValue(argc, argv, "--cae-iterations", "1"))));
         const float caeLambda = std::stof(optionValue(argc, argv, "--cae-lambda", "0.5"));
         const bool preserveCaeBoundary = !hasFlag(argc, argv, "--cae-move-boundary");
-        const std::string qualityDevice = optionValue(argc, argv, "--quality-device", subdivideDevice);
         const bool runSubdivision = writeSubdividedMesh || profileSubdivision;
         const bool runSmoothing = writeSmoothedMesh || profileSmoothing;
         const bool runCaeOptimization = writeCaeOptimizedMesh || profileCaeOptimization || caeQualityCompare;
@@ -533,6 +577,10 @@ int main(int argc, char** argv) {
         bool ok = true;
         std::cout << "  validation: " << (ok ? "PASS" : "FAIL") << '\n';
 
+        if (hasFlag(argc, argv, "--quality-compare")) {
+            runQualityComparison(verts, cells, params);
+        }
+
         if (clusterOnly) {
             const auto clusterBegin = std::chrono::steady_clock::now();
             const std::vector<meshblock::RawMeshBlock> rawBlocks =
@@ -548,7 +596,6 @@ int main(int argc, char** argv) {
                 verts,
                 cells,
                 params,
-                subdivideDevice == "gpu",
                 profileBlockIndex,
                 profileWarmup,
                 profileRepeat);
@@ -584,17 +631,11 @@ int main(int argc, char** argv) {
             if (runSmoothing) {
                 const auto smoothBegin = std::chrono::steady_clock::now();
                 meshblock::MeshSmoothingTiming smoothingTiming;
-                meshblock::Mesh smoothed = smoothDevice == "gpu"
-                    ? meshForCompute.laplacianSmoothGpu(
-                        smoothingIterations,
-                        smoothingLambda,
-                        preserveSmoothingBoundary,
-                        &smoothingTiming)
-                    : meshForCompute.laplacianSmoothCpu(
-                        smoothingIterations,
-                        smoothingLambda,
-                        preserveSmoothingBoundary,
-                        &smoothingTiming);
+                meshblock::Mesh smoothed = meshForCompute.laplacianSmoothGpu(
+                    smoothingIterations,
+                    smoothingLambda,
+                    preserveSmoothingBoundary,
+                    &smoothingTiming);
                 const auto smoothEnd = std::chrono::steady_clock::now();
                 std::cout << "  smoothed vertices: " << smoothed.positions().size() << '\n';
                 std::cout << "  smoothed cells:    " << smoothed.cells().size() << '\n';
@@ -621,7 +662,7 @@ int main(int argc, char** argv) {
                 const bool compareQuality = caeQualityCompare;
                 if (compareQuality) {
                     const auto qualityBegin = std::chrono::steady_clock::now();
-                    beforeQuality = computeQualitySnapshot(meshForCompute, qualityDevice == "gpu");
+                    beforeQuality = computeQualitySnapshot(meshForCompute);
                     const auto qualityEnd = std::chrono::steady_clock::now();
                     printQualitySnapshot("Quality before", beforeQuality);
                     std::cout << "  quality before:  "
@@ -630,7 +671,7 @@ int main(int argc, char** argv) {
 
                 const auto optimizeBegin = std::chrono::steady_clock::now();
                 meshblock::MeshSmoothingTiming caeTiming;
-                meshblock::Mesh optimized = meshForCompute.caeOptimizeCpu(
+                meshblock::Mesh optimized = meshForCompute.caeOptimizeGpu(
                     caeIterations,
                     caeLambda,
                     preserveCaeBoundary,
@@ -658,7 +699,7 @@ int main(int argc, char** argv) {
                 if (compareQuality) {
                     const auto qualityBegin = std::chrono::steady_clock::now();
                     const QualitySnapshot afterQuality =
-                        computeQualitySnapshot(optimized, qualityDevice == "gpu");
+                        computeQualitySnapshot(optimized);
                     const auto qualityEnd = std::chrono::steady_clock::now();
                     printQualitySnapshot("Quality after", afterQuality);
                     std::cout << "  quality after:   "
@@ -675,14 +716,10 @@ int main(int argc, char** argv) {
             meshblock::Mesh subdivided;
             if (subdivisionLevels == 1) {
                 meshblock::MeshSubdivisionTiming subdivisionTiming;
-                subdivided = subdivideDevice == "gpu"
-                    ? meshForCompute.catmullClarkSubdivideGpu(&subdivisionTiming)
-                    : meshForCompute.catmullClarkSubdivideCpu(&subdivisionTiming);
+                subdivided = meshForCompute.catmullClarkSubdivideGpu(&subdivisionTiming);
                 subdivisionTimings.push_back(subdivisionTiming);
             } else {
-                subdivided = subdivideDevice == "gpu"
-                    ? meshForCompute.catmullClarkSubdivideGpu(subdivisionLevels, &subdivisionTimings)
-                    : meshForCompute.catmullClarkSubdivideCpu(subdivisionLevels, &subdivisionTimings);
+                subdivided = meshForCompute.catmullClarkSubdivideGpu(subdivisionLevels, &subdivisionTimings);
             }
             const auto subdivEnd = std::chrono::steady_clock::now();
             std::cout << "  subdivided vertices: " << subdivided.positions().size() << '\n';

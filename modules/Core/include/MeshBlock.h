@@ -71,7 +71,6 @@ public:
     void buildFromHexesForGpuComputeDirect(std::vector<Vec3> verts,
                                            std::vector<Hex> hexes,
                                            std::vector<Vec3> centroids);
-    MeshBlock catmullClarkSubdivideCpu() const;
     MeshBlock catmullClarkSubdivideGpu() const;
     void clear();
 
@@ -154,7 +153,6 @@ public:
 
 private:
     // CPU 默认快路径：使用哈希表合并 edge/face，适合当前测试和普通 CPU 构建。
-    void buildConnectivityCpuHash();
 };
 
 } // namespace meshblock

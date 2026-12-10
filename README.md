@@ -1,5 +1,7 @@
 # ProjectMesh
 
+`dev` 分支要求 CUDA 和支持 CUDA 的 NVIDIA GPU。原有 CPU 计算路径保存在 `CPU` 分支。
+
 ProjectMesh 是一个面向六面体体网格的 C++/CUDA 原型项目。当前代码的主表示是完整网格的“点坐标 + 六面体顶点索引”；`MeshBlock`、TCSR/TCSC 和分块结构只在细分等计算阶段临时构建。
 
 当前点坐标统一使用 `Vec3 = Eigen::Vector3f`，即每个顶点为 `3 * float`，用于降低大规模网格的主机/GPU 内存占用。
@@ -17,12 +19,11 @@ ProjectMesh 是一个面向六面体体网格的 C++/CUDA 原型项目。当前�
 
 - 支持 MEDIT 风格 `.mesh` 读写。
 - 支持六面体体网格 Catmull-Clark 体细分。
-- 支持 CPU 路径；未启用 CUDA 时，GPU API 会自动回退到 CPU 实现。
 - 支持 CUDA 路径，加速体心计算、局部 TCSR/TCSC 构建、单个 `MeshBlock` 上的细分点计算和子 hex 生成。
 - 支持 OpenGL/ImGui Mesh 工作台：导入 `.mesh`、导出当前网格、对当前网格执行 CC 体细分、Laplacian 平滑和 CAE 质量优化，并在 GUI 中刷新显示。
 - 支持轻量工作台文档状态层：维护当前网格、文件路径、细分级别和一次操作前快照，用于 Import、CC_Subdiv、Laplacian、CAE_Optimize 等编辑操作的单步回退。
-- 支持 Viewer 中的 hex 质量分析：Scaled Jacobian、Aspect Ratio 和 Skewness。常规质量计算中，CUDA 仅加速 Scaled Jacobian，其余两项使用 CPU。使用 OpenGL compute 剖切路径时，三项指标都可以由 OpenGL compute shader 计算，与是否启用 CUDA 无关。结果可用于表面着色、剖切着色和阈值过滤。
-- 支持单次 Laplacian 体网格几何均匀化平滑，CPU/CUDA 构建均可调用同一顶层 API；GUI 默认执行 1 次迭代。
+- Viewer 中的 Scaled Jacobian、Aspect Ratio 和 Skewness 均由 CUDA 计算，可用于表面着色、剖切着色和阈值过滤。
+- Laplacian 体网格平滑由 CUDA 执行，GUI 默认执行 1 次迭代。
 - 支持面向 CAE 的保守质量优化操作：以 Scaled Jacobian 为接受准则，对候选 Laplacian 位移做局部质量检查和回退，避免接受会降低局部最差质量或导致负 Jacobian 的移动。
 - 支持自动执行策略：
   - `clusterCount > 0`：显式使用指定块数。
@@ -45,7 +46,7 @@ ProjectMesh 是一个面向六面体体网格的 C++/CUDA 原型项目。当前�
 
 多块细分中，ribbon cells 只作为邻域参与局部点计算。最终合并时只写回 core child cells 实际引用到的细分顶点；ribbon-only 细分顶点不会写回全局结果，避免分块边界附近由非 owner block 覆盖正确顶点位置。
 
-CUDA 构建下，`MeshBlock` connectivity 按 TCSR 论文思路分成两个阶段：先生成 top-down TCSR（`edgeVerts`、`faceEdges`、`cellFaces`），再通过 GPU 上的 count + prefix-sum + scatter 转置步骤构建 bottom-up TCSC（`vertEdges`、`edgeFaces`、`faceCells`）和 surface flags。构建完成后会保留一份 CUDA-only 的 device-resident connectivity cache；CC 细分优先直接消费这份 GPU 侧 TCSR/TCSC，避免 “GPU 构建 TCSC -> 拷回 CPU -> 细分时再上传 GPU” 的往返。用于多块合并的全局 id remap 仍保留轻量 host-side top-down TCSR 和 `faceOnSurf`；普通 CPU 路径、调试输出和 block 可视化仍可构建完整 host-side `MeshBlock` 字段。
+`MeshBlock` 在 CUDA 上生成 top-down TCSR（`edgeVerts`、`faceEdges`、`cellFaces`），再通过 count + prefix-sum + scatter 转置构建 bottom-up TCSC（`vertEdges`、`edgeFaces`、`faceCells`）和表面标记。CC 细分直接复用设备侧拓扑。多块合并在主机上使用轻量 TCSR 和 `faceOnSurf` 做全局编号映射。普通块构建接口可将完整拓扑拷回主机。
 
 `PROJECTMESH_TRACE_CLUSTERING=1` 会打印 `centroids`、`partition`、`vertex cells`、`raw block threads`、`raw blocks` 等分阶段计时。可以用 `--cluster-only` 只构建 raw blocks，不写 blocks、不跑细分，用于比较不同 block 数和 target size。
 
@@ -65,10 +66,10 @@ modules/
   Clustering/src/
     clustering.cpp               # AABB 分块、ribbon 构建、RawMeshBlock 构建
   CCSubdiv/include/
-    MeshBlockSubdivision.h       # CPU/GPU CC 体细分接口
+    MeshBlockSubdivision.h       # CUDA CC 体细分接口
     *Cuda.cuh                    # CUDA 声明
   CCSubdiv/src/
-    MeshBlockSubdivision.cpp     # CPU CC 体细分和 GPU 回退包装
+    MeshBlockSubdivision.cpp     # CUDA CC 体细分接口实现
     *Cuda.cu                     # CUDA 加速实现
   Workbench/include/
     MeshDocument.h               # 当前 Mesh 文档状态和单步回退
@@ -78,13 +79,12 @@ modules/
     MeshQuality.h                 # hex 质量指标接口
     MeshQualityCuda.cuh           # CUDA 质量计算声明
   Quality/src/
-    MeshQuality.cpp               # CPU quality 和 GPU fallback 包装
     MeshQualityCuda.cu            # CUDA quality 指标计算
   Viewer/include/
     ViewerRender.h               # 查看器渲染网格和剖切 API
   Viewer/src/
     ViewerApp.cpp                # 可执行入口、窗口、ImGui、相机和绘制循环
-    ViewerRender.cpp             # 渲染提取、CPU/GPU 剖切和 OpenGL 缓冲
+    ViewerRender.cpp             # 表面提取、GPU 剖切和 OpenGL 缓冲
 
 test.cpp                         # meshblock_test 的命令行入口，供批量测试和性能脚本调用
 test/run_full_pipeline.py        # 单次细分测试脚本
@@ -110,33 +110,21 @@ output/                          # 测试输出
 
 ## 构建
 
-CPU 版本：
-
-```powershell
-cmake -S . -B build_cpu -DPROJECTMESH_ENABLE_CUDA=OFF
-cmake --build build_cpu --config Release
-```
-
-默认会构建 OpenGL 查看器；如只需要命令行测试程序，可以关闭：
-
-```powershell
-cmake -S . -B build_cpu -DPROJECTMESH_ENABLE_CUDA=OFF -DPROJECTMESH_BUILD_VIEWER=OFF
-```
-
-默认 CUDA 构建使用 `build`。以下命令适用于 Visual Studio 2019 和安装在 `D:\CUDA` 的 CUDA Toolkit。
+默认构建目录为 `build`。以下命令适用于 Visual Studio 2019 和安装在 `D:\CUDA` 的 CUDA Toolkit。
 
 ```powershell
 cmake -S . -B build -G "Visual Studio 16 2019" -A x64 -T cuda="D:\CUDA" `
-  -DPROJECTMESH_ENABLE_CUDA=ON `
   -DCUDAToolkit_ROOT="D:\CUDA" `
   -DCMAKE_CUDA_ARCHITECTURES=86
 cmake --build build --config Release
 ```
 
+只需构建命令行程序时，可在配置命令中加上 `-DPROJECTMESH_BUILD_VIEWER=OFF`。
+
 ## OpenGL 查看器 / Mesh 工作台
 
 查看器代码拆分为两部分：`ViewerApp` 负责窗口、UI 和绘制循环，`ViewerRender`
-负责渲染提取、CPU 剖切回退、OpenGL 缓冲以及 GPU 计算剖切路径。
+负责准备表面与剖切数据、管理 OpenGL 缓冲，以及执行 GPU 剖切。
 
 `meshblock_viewer` 是当前的基础 Mesh 操作应用。程序通过 `meshblock::workbench::MeshDocument` 维护一个“当前网格” `meshblock::Mesh` 作为唯一数据源，同时记录当前文件路径、细分级别和最近一次可回退操作前的快照；OpenGL 顶点缓冲、可见 cell 缓存和剖切结果都只是从当前网格派生出来的渲染缓存。导入新网格、细分完成或执行 Undo 后，当前网格会被替换，GUI 展示也会同步重建。
 
@@ -152,17 +140,10 @@ python test\run_viewer.py cow.mesh
 python test\run_viewer.py
 ```
 
-`run_viewer.py` 默认使用 CUDA 构建目录 `build`，并以 `--device gpu` 配置查看器。需要纯 CPU 构建时显式传入 `--device cpu`，此时使用 `build_cpu`：
-
-```powershell
-python test\run_viewer.py cow.mesh --device cpu
-```
-
 常用参数：
 
 - 位置参数 `mesh` 可选；省略时打开空 GUI，`--extract-only` 和 smoke 模式仍需要传入 mesh。
-- `--device gpu|cpu`：选择 CUDA 或 CPU 构建；默认 `gpu`。
-- `--build-dir`：覆盖构建目录；未指定时 GPU 使用 `build`，CPU 使用 `build_cpu`。
+- `--build-dir`：覆盖构建目录，默认为 `build`。
 - `--skip-build`：跳过 CMake 配置和构建，直接运行已有查看器。
 - `--extract-only`：不创建窗口，只加载 mesh 并验证渲染边界面提取，适合命令行冒烟测试；该模式不会测试 GUI 按钮。
 
@@ -176,9 +157,9 @@ python test\run_viewer.py cow.mesh --extract-only
 
 - `Import`：弹出 Windows 文件选择窗口，读取 `.mesh` 并覆盖为当前网格。
 - `Export`：弹出 Windows 保存窗口，把当前网格写出为 `.mesh`；未输入扩展名时自动补 `.mesh`。
-- `CC_Subdiv`：在后台 worker 中对当前网格执行一次 `Mesh::catmullClarkSubdivideGpuWithBoundary()`，UI 线程保持响应。GUI 默认使用 `Cluster blocks = 32` 的显式分块数；CUDA 未启用时 GPU API 自动回退到 CPU。细分过程中状态栏显示 `Subdividing...`，并暂时禁用会修改文档或剖切缓存的操作；细分成功后结果覆盖为当前网格，保留当前观察角度并在 UI 线程重建渲染缓存。
+- `CC_Subdiv`：在后台 worker 中对当前网格执行一次 `Mesh::catmullClarkSubdivideGpuWithBoundary()`，UI 线程保持响应。GUI 默认使用 `Cluster blocks = 32` 的显式分块数。细分过程中状态栏显示 `Subdividing...`，并暂时禁用会修改文档或剖切缓存的操作；细分成功后结果覆盖为当前网格，保留当前观察角度并在 UI 线程重建渲染缓存。
 - `Laplacian`：在后台 worker 中对当前体网格执行 1 次 Laplacian 平滑，默认 `lambda = 0.5`。该操作保持 cell 拓扑不变，只更新顶点坐标；GUI 使用当前 `Cluster blocks` 分块参数，并把结果覆盖为当前网格。
-- `CAE_Optimize`：在后台 worker 中执行 1 次保守质量优化。它以 Laplacian 位移作为候选移动，使用 incident hex 的最小 Scaled Jacobian 做接受准则；若候选移动没有改善局部最差 Scaled Jacobian 或会造成非正质量，则拒绝或回退步长。该操作保持 cell 拓扑不变。
+- `CAE_Optimize`：在后台 worker 中使用 CUDA 执行 1 次保守质量优化。它以 Laplacian 位移作为候选移动，使用 incident hex 的最小 Scaled Jacobian 做接受准则；若候选移动没有改善局部最差 Scaled Jacobian 或会造成非正质量，则拒绝或回退步长。该操作保持 cell 拓扑不变。
 - `Cluster blocks`：GUI 中的块数输入框，默认 `32`。导入网格和点击 `CC_Subdiv`、`Laplacian`、`CAE_Optimize` 前都会把该值写入当前 `Mesh` 的 `ClusteringParams`；设为 `1` 可测试单块 direct baseline，设为更大值可测试多块流水线。
 - `Smooth surface`：控制 Laplacian/CAE 是否移动外表面顶点。关闭时固定表面，只优化内部顶点；开启时表面也参与移动。
 - `Undo`：执行一次单步回退，恢复最近一次 Import、CC_Subdiv、Laplacian 或 CAE_Optimize 前的 `MeshDocument` 状态；回退后会重建查看器渲染缓存。
@@ -189,16 +170,15 @@ python test\run_viewer.py cow.mesh --extract-only
 - 视角剖面：`View clip` 根据当前视角方向启用裁剪，`Clip position` 沿视线方向推进平面，只保留完全在平面前方的 hex，并显示被裁开的内部暴露面。
 - 质量分析：勾选 `Quality` 后可在右侧下拉框选择 `Scaled Jacobian`、`Aspect Ratio` 或 `Skewness`。只勾选 `Quality` 而未选择指标时不会计算。当前网格未改变时会缓存计算结果；Import、CC_Subdiv、Laplacian、CAE_Optimize、Undo 后清空质量缓存。选择指标后可勾选 `Quality threshold` 并输入阈值，Viewer 会只显示比阈值更差的 cell：Scaled Jacobian 使用 `raw < threshold`，Aspect Ratio 和 Skewness 使用 `raw > threshold`。
 
-视角剖切会保留被切开的内部暴露面。对于低于大网格剖切阈值的网格，热路径使用 OpenGL 计算着色器计算 cell 可见性、可见面数量以及渲染缓冲输出；`ViewerRender` 中仍保留 CPU 回退路径。
+视角剖切保留内部暴露面。OpenGL 计算着色器判断单元可见性、统计可见面并写入渲染缓冲。
 
 Quality 指标说明：
 
 - Scaled Jacobian 对每个 hex 独立计算 8 个角点的归一化 Jacobian，并取最小值作为该 cell 的质量值。取值通常在 `[-1, 1]`：`1` 接近规则正交单元，`0` 表示退化，负值表示局部翻转或反向。
 - Aspect Ratio 使用单元边长比例衡量拉伸，越接近 `1` 越好；Skewness 衡量角度/形状偏斜，越接近 `0` 越好。
-- 常规显示路径中，CUDA 构建使用 CUDA kernel 计算每个单元的 Scaled Jacobian。CPU 构建使用 CPU 实现。Aspect Ratio、Skewness 和质量汇总统计均在 CPU 计算。
+- 三项逐单元质量指标由 CUDA kernel 计算。主机汇总质量统计。
 - Viewer 使用 Parula-like 色带显示质量显示值：好质量接近蓝色，差质量接近黄色；负 Scaled Jacobian 用紫色标记。Aspect Ratio 和 Skewness 会先转换为“越大越好”的显示分数，但阈值过滤始终使用 raw metric。
-- 低于大网格剖切阈值且启用 OpenGL compute 剖切时，Viewer 可以在 OpenGL 中计算质量并复用 SSBO 中的显示值。先算好的质量值也可以上传到 SSBO，用于剖切面着色。启用 `Quality threshold` 时，Viewer 使用 CPU 面提取路径显示符合阈值条件的单元。
-- Scaled Jacobian 完成后，若当前未开启 `View clip` 且网格低于大网格剖切阈值，Viewer 会在后台预热完整剖切缓存：后台线程只构建 CPU 侧 `FullClipping RenderSource`，主线程在完成后创建 OpenGL `GpuClipper`。预热期间会暂时禁用会替换 mesh 或修改相关缓存的操作；状态栏会显示 `Clip cache ready`。
+- CUDA 计算的质量值用于剖切面着色。启用 `Quality threshold` 后，GPU 也会根据筛选掩码生成可见面，支持与视角剖切同时使用。
 
 `Clip position` 可用滑块交互调整。需要精确放置时，可以编辑 `Clip value`，然后点击 `Apply`；单独编辑数值输入框不会更新剖切平面，因此大网格不会在每输入一位数字时重新计算剖切。
 
@@ -207,15 +187,14 @@ Quality 指标说明：
 - GUI `CC_Subdiv` 现在使用 `Mesh::catmullClarkSubdivideGpuWithBoundary()`。核心细分会同时返回新的 `Mesh` 和细分后的边界四边形面，因此细分后的普通显示不再需要扫描所有 hex face 来重新发现外表面。
 - `buildRenderSourceFromBoundaryFaces()` 直接根据这些边界面构建普通表面渲染缓存，并且只复制/重映射边界顶点。这让大网格 GUI 细分后的普通显示成本与可见边界规模相关，而不是与总体 cell 数相关。
 - GUI 细分计时会写入启动目录下的 `output/subdiv_log/gui_subdiv_<timestamp>.log`。日志包含细分计时，以及 `Viewer post-subdiv` 中表面源构建、渲染网格生成、OpenGL 上传和查看器缓存重建总耗时；写日志本身保留，但不再向终端打印日志路径。
-- 对于低于 `PROJECTMESH_VIEWER_LARGE_CLIP_CELLS`（默认 `20,000,000` cells）的网格，首次启用 `View clip` 时仍会构建完整精确剖切数据，之后由 OpenGL 计算剖切路径复用。若此前已完成 Scaled Jacobian，Viewer 会尝试后台预热该剖切缓存，以降低用户点击 `View clip` 时的等待。
-- 对于达到或超过该阈值的网格，查看器使用大网格按需剖切路径。该路径复用表面渲染源，避免构建一个全局 face-incidence 缓存和 GPU clipper SSBO，使得超大网格上的 `View clip` 变得可行。该路径保留精确的切开内部面，但每次更新剖切仍会在 CPU 上扫描网格，因此交互速度可能慢于 GPU 计算路径。
+- 首次启用剖切或质量筛选时，查看器构建并上传完整的面邻接数据，后续交互复用显存中的数据。可剖切的网格规模取决于显存、OpenGL 存储缓冲区与索引上限。超过限制时，状态栏会报告剖切失败。
 - 边界细分显示冒烟测试：
 
 ```powershell
 build\Release\meshblock_viewer.exe input\cow.mesh --subdiv-extract-smoke
 ```
 
-为降低大网格细分时的峰值内存，查看器在执行 `CC_Subdiv` 前会释放可重建的 CPU 侧表面/剖切缓存、可见 cell 临时缓存和 GPU 剖切缓存。当前会保留已上传的 GPU 表面网格缓冲，让细分期间仍显示原始未剖切表面；如果点击 `CC_Subdiv` 时 `View clip` 正在开启，查看器会先恢复到未剖切表面预览，再启动后台细分，并在细分期间禁用剖切交互。细分计算在后台 worker 中运行；OpenGL/ImGui 资源创建、销毁和上传仍保留在 UI 线程。后续可继续加入百分比进度和取消机制。
+为降低细分的峰值内存，查看器在执行 `CC_Subdiv` 前会释放可重建的主机表面缓存和 GPU 剖切缓存，并保留用于预览的 GPU 网格缓冲。细分在后台 worker 中运行，OpenGL 和 ImGui 资源仍由 UI 线程管理。
 
 GPU 剖切冒烟测试：
 
@@ -225,20 +204,19 @@ build\Release\meshblock_viewer.exe input\cow.mesh --clip-compute-smoke
 
 ## 测试脚本
 
-批量测试和性能分析脚本调用由根目录 `test.cpp` 构建的 `meshblock_test`。默认 GPU 版使用 `build`，显式传入 `--device cpu` 使用 `build_cpu`。查看器脚本单独构建 `meshblock_viewer`。
+批量测试和性能分析脚本调用由根目录 `test.cpp` 构建的 `meshblock_test`，默认使用 `build`。查看器脚本单独构建 `meshblock_viewer`。
 
 ### 单次细分
 
 推荐入口：
 
 ```powershell
-python test\run_full_pipeline.py input\cow.mesh --device gpu --no-subdiv-output
+python test\run_full_pipeline.py input\cow.mesh --no-subdiv-output
 ```
 
 常用参数：
 
 ```powershell
-python test\run_full_pipeline.py input\cow.mesh --device cpu
 python test\run_full_pipeline.py input\cow.mesh -k 1 --no-subdiv-output
 python test\run_full_pipeline.py input\cow.mesh --clusters 4 --no-subdiv-output
 python test\run_full_pipeline.py input\cow.mesh --write-subdiv
@@ -248,7 +226,6 @@ python test\run_full_pipeline.py input\cow_subdiv_4.mesh --write-blocks --no-pro
 
 默认行为：
 
-- 默认 `--device gpu`，会配置并构建 CUDA 版本。
 - 默认执行一次 CC 细分性能分析。
 - 默认不写 `source.mesh`，除非传入 `--write-source`。
 - 默认不写分块结果，除非传入 `--write-blocks`。
@@ -296,8 +273,8 @@ python test\run_subdivision_reviewer_breakdown.py cow.mesh --blocked-clusters 4 
 `run_laplacian_smoothing_compare.py` 用同一个输入网格分别跑单块和多块 Laplacian 平滑，适合与 CC 细分计时做横向对比。默认迭代次数为 `1`，默认不写平滑后网格。
 
 ```powershell
-python test\run_laplacian_smoothing_compare.py bunny_subdiv_2.mesh --device gpu --blocked-clusters 32
-python test\run_laplacian_smoothing_compare.py bunny_subdiv_2.mesh --device gpu --smooth-iterations 1 --smooth-lambda 0.5
+python test\run_laplacian_smoothing_compare.py bunny_subdiv_2.mesh --blocked-clusters 32
+python test\run_laplacian_smoothing_compare.py bunny_subdiv_2.mesh --smooth-iterations 1 --smooth-lambda 0.5
 ```
 
 常用参数：
@@ -313,7 +290,7 @@ python test\run_laplacian_smoothing_compare.py bunny_subdiv_2.mesh --device gpu 
 也可以直接通过 `run_full_pipeline.py` 调用：
 
 ```powershell
-python test\run_full_pipeline.py input\bunny_subdiv_2.mesh --profile-smooth --smooth-device gpu --smooth-iterations 1 --no-smooth-output
+python test\run_full_pipeline.py input\bunny_subdiv_2.mesh --profile-smooth --smooth-iterations 1 --no-smooth-output
 ```
 
 ### CAE 优化质量对比
@@ -321,8 +298,8 @@ python test\run_full_pipeline.py input\bunny_subdiv_2.mesh --profile-smooth --sm
 `run_cae_quality_compare.py` 会在 CAE_Optimize 前后分别计算 Scaled Jacobian、Aspect Ratio 和 Skewness，并输出 min/mean/max、inverted/degenerate 以及前后差值。
 
 ```powershell
-python test\run_cae_quality_compare.py bunny_subdiv_2.mesh --device gpu --clusters 32
-python test\run_cae_quality_compare.py bunny_subdiv_2.mesh --device gpu --clusters 32 --cae-move-boundary
+python test\run_cae_quality_compare.py bunny_subdiv_2.mesh --clusters 32
+python test\run_cae_quality_compare.py bunny_subdiv_2.mesh --clusters 32 --cae-move-boundary
 ```
 
 常用参数：
@@ -331,20 +308,19 @@ python test\run_cae_quality_compare.py bunny_subdiv_2.mesh --device gpu --cluste
 - `--cae-lambda X`：候选 Laplacian 位移步长，默认 `0.5`。
 - `--cae-move-boundary`：允许移动表面顶点；默认固定表面。
 - `--write-cae`：写出 `after_cae_optimize.mesh`。
-- `--quality-device cpu|gpu`：直接调用 `meshblock_test` 时可指定质量统计后端；脚本的 `--device` 会同时决定构建目录和默认质量后端。
 
 直接调用 `meshblock_test` 的等价入口：
 
 ```powershell
-build\Release\meshblock_test.exe input\bunny_subdiv_2.mesh output\source.mesh output\blocks 32 --cae-quality-compare --profile-cae-optimize --quality-device gpu --no-cae-output
+build\Release\meshblock_test.exe input\bunny_subdiv_2.mesh output\source.mesh output\blocks 32 --cae-quality-compare --profile-cae-optimize --no-cae-output
 ```
 
 ### 质量指标单独对比
 
-`run_quality_compare.py` 用于只计算质量指标，不执行优化，适合检查 CPU/GPU quality kernel 的一致性和统计输出。
+`run_quality_compare.py` 对比直接计算和分块计算的 CUDA 质量指标、结果误差与耗时。
 
 ```powershell
-python test\run_quality_compare.py bunny_subdiv_2.mesh --device gpu
+python test\run_quality_compare.py bunny_subdiv_2.mesh
 ```
 
 ### 分块可视化
@@ -426,7 +402,7 @@ Timing
 
 - `read mesh`：C++ 测试程序中 minimal `.mesh` reader 读取输入文件的时间。
 - `build global ids`：从全局 `verts + hexes` 构建 edge/face/cell 全局 id 的预处理时间；它在进入细分计时前打印，不计入 `subdivide mesh`，用于正确性和基线对照。
-- `subdivide mesh`：C++ 中从进入 `Mesh::catmullClarkSubdivideCpu/Gpu()` 到返回结果 `Mesh` 的时间。
+- `subdivide mesh`：C++ 中从进入 `Mesh::catmullClarkSubdivideGpu()` 到返回结果 `Mesh` 的时间。
 - `compute cell centroids`：仅当单次细分实际处理多个 block 时打印；表示 AABB 分块前逐 cell 计算 centroid 的单线程时间。
 - `AABB clustering`：仅当单次细分实际处理多个 block 时打印；表示基于 centroid 生成 AABB partition / cluster label 的单线程时间。
 - `build block structures`：仅当单次细分实际处理多个 block 时打印；从 core cell lists 构建、CSR vertex-cell 邻接到所有 ready-to-compute `MeshBlock` 构建完成的 wall time。当前每个 `MeshBlock` ready 时已完成局部 TCSR/TCSC 构建，并会立即进入 GPU streaming 细分队列。
@@ -469,7 +445,7 @@ subdivide detail
 
 - `processed blocks`：实际处理的非空 raw blocks 数。
 - `pipeline depth`：多块 CUDA 流式路径中是提交的 block 任务总数。有界任务队列路径中是队列深度。
-- `compute cell centroids`：AABB 聚类前计算 cell centroid 的 wall time，可走 CUDA 或 CPU。
+- `compute cell centroids`：AABB 聚类前使用 CUDA 计算单元体心的 wall time。
 - `AABB clustering`：基于 centroid 生成 AABB partition / cluster label 的单线程时间。
 - `build block structures`：从 core cell lists、CSR vertex-cell 邻接到所有 `MeshBlock` 构建完成的 wall time；多块时包含并行 raw block 组装和每块 TCSR/TCSC 构建。
 - `block total`：从开始流式提交 block 到全部 block 结果就绪的 wall time，不再是各 block 累计时间；多块 GPU 路径中它会与 `build block structures` 重叠。
@@ -553,12 +529,6 @@ int main() {
 }
 ```
 
-没有 CUDA 环境时：
-
-```cpp
-meshblock::Mesh subdivided = mesh.catmullClarkSubdivideCpu();
-```
-
 自定义分块策略：
 
 ```cpp
@@ -593,7 +563,7 @@ CAE 质量优化：
 
 ```cpp
 meshblock::MeshSmoothingTiming optimizeTiming;
-meshblock::Mesh optimized = mesh.caeOptimizeCpu(
+meshblock::Mesh optimized = mesh.caeOptimizeGpu(
     1,        // iterations
     0.5f,     // lambda
     true,     // preserveBoundary
@@ -662,15 +632,11 @@ std::vector<MeshBlock::Hex> hexes;
 
 ## CUDA 使用位置
 
-启用 `PROJECTMESH_ENABLE_CUDA=ON` 后，CUDA 路径包括：
-
-- 大网格体心计算。
+- 六面体单元的体心计算。
 - `MeshBlock` TCSR/TCSC 连接关系构建。
 - `MeshBlock` 上的 Catmull-Clark 点计算和 child hex 拓扑生成。
-- Laplacian 平滑的 per-vertex 邻域平均计算。
-- Scaled Jacobian 的 per-cell 计算。
-
-未启用 CUDA 时，相关 GPU API 回退到 CPU 实现。
+- Laplacian 平滑的逐顶点邻域平均，以及 CAE 优化的质量检查和步长回退。
+- Scaled Jacobian、Aspect Ratio 和 Skewness 的逐单元计算。
 
 ## 运行时调参
 
@@ -682,7 +648,6 @@ std::vector<MeshBlock::Hex> hexes;
 - `PROJECTMESH_TRACE_CLUSTERING=1`：向 stderr 打印 clustering 阶段细分计时。
 - `PROJECTMESH_CLUSTER_BUILD_THREADS`：覆盖 raw block 并行组装的最大线程数；实际线程数还会受 block 数和 scratch 内存预算限制。
 - `PROJECTMESH_CLUSTER_SCRATCH_MB`：限制 raw block 并行组装阶段线程本地 stamp/remap scratch 的总预算，默认 `512` MB。
-- `PROJECTMESH_VIEWER_LARGE_CLIP_CELLS`：覆盖查看器大网格按需剖切阈值，默认 `20,000,000` cells。
 
 ## 当前限制
 

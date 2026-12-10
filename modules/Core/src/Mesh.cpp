@@ -1,8 +1,6 @@
 #include "Mesh.h"
 #include "MeshBlockSubdivision.h"
-#ifdef PROJECTMESH_ENABLE_CUDA
 #include "MeshSmoothingCuda.cuh"
-#endif
 
 #include <algorithm>
 #include <array>
@@ -430,20 +428,11 @@ MeshBlock makeMeshBlockForSubdivision(RawMeshBlock raw) {
 }
 
 MeshBlock buildSingleMeshBlockDirect(const std::vector<Vec3>& verts,
-                                     const std::vector<MeshBlock::Hex>& cells,
-                                     bool useGpu) {
+                                     const std::vector<MeshBlock::Hex>& cells) {
     MeshBlock block;
     std::vector<Vec3> blockVerts(verts.begin(), verts.end());
     std::vector<MeshBlock::Hex> blockCells(cells.begin(), cells.end());
-    if (useGpu) {
-        block.buildFromHexesForGpuComputeDirect(
-            std::move(blockVerts),
-            std::move(blockCells));
-    } else {
-        block.buildFromHexes(std::move(blockVerts), std::move(blockCells));
-        block.globalVertIds.clear();
-        block.globalCellIds.clear();
-    }
+    block.buildFromHexesForGpuComputeDirect(std::move(blockVerts), std::move(blockCells));
     block.blockId = 0;
     block.coreCellCount = static_cast<uint32_t>(block.cellVerts.size());
     return block;
@@ -610,7 +599,7 @@ std::vector<uint32_t> buildLocalSubdivisionGlobalIds(const MeshBlock& parentBloc
     return localToGlobal;
 }
 
-uint32_t subdivisionPipelineDepth(bool useGpu, std::size_t blockCount) {
+uint32_t subdivisionPipelineDepth(std::size_t blockCount) {
     if (blockCount == 0) {
         return 0;
     }
@@ -620,38 +609,22 @@ uint32_t subdivisionPipelineDepth(bool useGpu, std::size_t blockCount) {
             return static_cast<uint32_t>(std::min<std::size_t>(requested, blockCount));
         }
     }
-    if (useGpu) {
-        // Existing CUDA kernels use the default stream internally. A small
-        // queue still overlaps host-side block construction/download/merge
-        // without multiplying peak device memory too aggressively.
-        if (blockCount > 8) {
-            return static_cast<uint32_t>(std::min<std::size_t>(4, blockCount));
-        }
-        return static_cast<uint32_t>(std::min<std::size_t>(8, blockCount));
-    }
-
-    const uint32_t hardwareThreads = std::max(1u, std::thread::hardware_concurrency());
-    const uint32_t cpuDepth = std::max(1u, hardwareThreads / 2u);
-    return static_cast<uint32_t>(std::min<std::size_t>(cpuDepth, blockCount));
+    return static_cast<uint32_t>(std::min<std::size_t>(blockCount, 4));
 }
 
 ProcessedSubdivisionBlock processSubdivisionBlock(MeshBlock parent,
-                                                  bool useGpu,
                                                   const GlobalSubdivisionIndex* globalIndex) {
     ProcessedSubdivisionBlock processed;
 
     const auto remapBegin = std::chrono::steady_clock::now();
-    std::vector<uint32_t> localToGlobal;
-    if (useGpu) {
-        const bool parallelGlobalIds =
-            localSubdivisionVertexCount(parent) >= GLOBAL_ID_PARALLEL_MIN_VERTS;
-        localToGlobal = buildLocalSubdivisionGlobalIds(parent, *globalIndex, parallelGlobalIds);
-    }
+    const bool parallelGlobalIds =
+        localSubdivisionVertexCount(parent) >= GLOBAL_ID_PARALLEL_MIN_VERTS;
+    const std::vector<uint32_t> localToGlobal =
+        buildLocalSubdivisionGlobalIds(parent, *globalIndex, parallelGlobalIds);
     const auto remapIdsEnd = std::chrono::steady_clock::now();
 
-    MeshBlockSubdivisionResult subdivided = useGpu
-        ? meshblock::catmullClarkSubdivideGpuRaw(parent, &processed.timing)
-        : meshblock::catmullClarkSubdivideCpuRaw(parent, &processed.timing);
+    MeshBlockSubdivisionResult subdivided =
+        meshblock::catmullClarkSubdivideGpuRaw(parent, &processed.timing);
 
     const uint32_t coreChildCells = static_cast<uint32_t>(
         std::min<std::size_t>(std::size_t(parent.coreCellCount) * 8, subdivided.cells.size()));
@@ -660,46 +633,25 @@ ProcessedSubdivisionBlock processSubdivisionBlock(MeshBlock parent,
     processed.vertexIds.reserve(subdivided.verts.size());
     processed.vertexPositions.reserve(subdivided.verts.size());
 
-    if (useGpu) {
-        std::vector<uint8_t> emitted(subdivided.verts.size(), 0);
-        for (uint32_t childCell = 0; childCell < coreChildCells; ++childCell) {
-            MeshBlock::Hex globalHex{};
-            const MeshBlock::Hex& localHex = subdivided.cells[childCell];
-            for (uint32_t i = 0; i < 8; ++i) {
-                const uint32_t localVertex = localHex[i];
-                if (localVertex >= localToGlobal.size()) {
-                    throw std::runtime_error("Subdivided local vertex id out of range");
-                }
-                const uint32_t globalVertex = localToGlobal[localVertex];
-                if (!emitted[localVertex]) {
-                    emitted[localVertex] = 1;
-                    processed.vertexIds.push_back(globalVertex);
-                    processed.vertexPositions.push_back(subdivided.verts[localVertex]);
-                }
-                globalHex[i] = globalVertex;
+    std::vector<uint8_t> emitted(subdivided.verts.size(), 0);
+    for (uint32_t childCell = 0; childCell < coreChildCells; ++childCell) {
+        MeshBlock::Hex globalHex{};
+        const MeshBlock::Hex& localHex = subdivided.cells[childCell];
+        for (uint32_t i = 0; i < 8; ++i) {
+            const uint32_t localVertex = localHex[i];
+            if (localVertex >= localToGlobal.size()) {
+                throw std::runtime_error("Subdivided local vertex id out of range");
             }
-            processed.cells[childCell] = globalHex;
-            processed.cellIds[childCell] = subdividedGlobalCellId(parent, childCell / 8, childCell % 8);
-        }
-    } else {
-        localToGlobal.assign(subdivided.verts.size(), std::numeric_limits<uint32_t>::max());
-        for (uint32_t childCell = 0; childCell < coreChildCells; ++childCell) {
-            MeshBlock::Hex globalHex{};
-            const MeshBlock::Hex& localHex = subdivided.cells[childCell];
-            for (uint32_t i = 0; i < 8; ++i) {
-                const uint32_t localVertex = localHex[i];
-                uint32_t globalVertex = localToGlobal[localVertex];
-                if (globalVertex == std::numeric_limits<uint32_t>::max()) {
-                    globalVertex = deterministicSubdivisionVertexId(parent, *globalIndex, localVertex);
-                    localToGlobal[localVertex] = globalVertex;
-                    processed.vertexIds.push_back(globalVertex);
-                    processed.vertexPositions.push_back(subdivided.verts[localVertex]);
-                }
-                globalHex[i] = globalVertex;
+            const uint32_t globalVertex = localToGlobal[localVertex];
+            if (!emitted[localVertex]) {
+                emitted[localVertex] = 1;
+                processed.vertexIds.push_back(globalVertex);
+                processed.vertexPositions.push_back(subdivided.verts[localVertex]);
             }
-            processed.cells[childCell] = globalHex;
-            processed.cellIds[childCell] = subdividedGlobalCellId(parent, childCell / 8, childCell % 8);
+            globalHex[i] = globalVertex;
         }
+        processed.cells[childCell] = globalHex;
+        processed.cellIds[childCell] = subdividedGlobalCellId(parent, childCell / 8, childCell % 8);
     }
 
     appendSubdividedBoundaryFaces(parent, processed.cells, processed.boundaryFaces);
@@ -748,16 +700,14 @@ std::size_t onlyNonEmptyBlockIndex(const std::vector<MeshBlock>& blocks) {
 }
 
 Mesh singleBlockSubdivideFastPath(MeshBlock parent,
-                                  bool useGpu,
                                   const ClusteringParams& clusteringParams,
                                   MeshSubdivisionTiming& timing,
                                   std::chrono::steady_clock::time_point totalBegin,
                                   std::chrono::steady_clock::time_point afterBlockBuildBegin,
                                   std::vector<std::array<uint32_t, 4>>* boundaryFaces) {
     MeshBlockSubdivisionTiming blockTiming;
-    MeshBlockSubdivisionResult subdivided = useGpu
-        ? meshblock::catmullClarkSubdivideGpuRaw(parent, &blockTiming)
-        : meshblock::catmullClarkSubdivideCpuRaw(parent, &blockTiming);
+    MeshBlockSubdivisionResult subdivided =
+        meshblock::catmullClarkSubdivideGpuRaw(parent, &blockTiming);
     if (boundaryFaces != nullptr) {
         boundaryFaces->clear();
         appendSubdividedBoundaryFaces(parent, subdivided.cells, *boundaryFaces);
@@ -829,61 +779,10 @@ struct ProcessedSmoothingBlock {
 ProcessedSmoothingBlock processSmoothingBlock(const MeshBlock& block,
                                                const std::vector<uint8_t>& globalBoundary,
                                                float lambda,
-                                               bool preserveBoundary,
-                                               bool useGpu) {
+                                               bool preserveBoundary) {
     const auto smoothBegin = std::chrono::steady_clock::now();
-    std::vector<Vec3> smoothed;
-
-#ifdef PROJECTMESH_ENABLE_CUDA
-    const bool runGpuKernel = useGpu;
-#else
-    const bool runGpuKernel = false;
-#endif
-
-    if (runGpuKernel) {
-#ifdef PROJECTMESH_ENABLE_CUDA
-        smoothed = laplacianSmoothCudaBlock(block, globalBoundary, lambda, preserveBoundary);
-#endif
-    } else {
-        smoothed = block.vertsPos;
-    }
-
-    if (!runGpuKernel) {
-        for (uint32_t v = 0; v < block.vertsPos.size(); ++v) {
-            const uint32_t globalVertex = globalVertexId(block, v);
-            if (preserveBoundary && globalVertex < globalBoundary.size() && globalBoundary[globalVertex]) {
-                continue;
-            }
-            if (v + 1 >= block.vertEdgesOffset.size()) {
-                continue;
-            }
-            const uint32_t begin = block.vertEdgesOffset[v];
-            const uint32_t end = block.vertEdgesOffset[v + 1];
-            if (begin == end) {
-                continue;
-            }
-
-            Vec3 average = Vec3::Zero();
-            uint32_t neighborCount = 0;
-            for (uint32_t p = begin; p < end; ++p) {
-                const uint32_t edge = MeshBlock::decodeIndex(block.vertEdges[p]);
-                if (edge >= block.edgeVerts.size()) {
-                    continue;
-                }
-                const MeshBlock::EdgeVerts& edgeVerts = block.edgeVerts[edge];
-                const uint32_t other = edgeVerts[0] == v ? edgeVerts[1] : edgeVerts[0];
-                if (other >= block.vertsPos.size()) {
-                    continue;
-                }
-                average += block.vertsPos[other];
-                ++neighborCount;
-            }
-            if (neighborCount > 0) {
-                average /= static_cast<float>(neighborCount);
-                smoothed[v] = block.vertsPos[v] + lambda * (average - block.vertsPos[v]);
-            }
-        }
-    }
+    const std::vector<Vec3> smoothed =
+        laplacianSmoothCudaBlock(block, globalBoundary, lambda, preserveBoundary);
 
     std::vector<uint8_t> emitted(block.vertsPos.size(), 0);
     ProcessedSmoothingBlock processed;
@@ -901,59 +800,6 @@ ProcessedSmoothingBlock processSmoothingBlock(const MeshBlock& block,
 
     processed.smoothMs = elapsedMs(smoothBegin, std::chrono::steady_clock::now());
     return processed;
-}
-
-float localScaledJacobianAtCorner(const std::array<Vec3, 8>& p,
-                                  uint32_t corner,
-                                  bool& degenerate) {
-    constexpr uint32_t NEIGHBORS[8][3] = {
-        {1, 3, 4},
-        {2, 0, 5},
-        {3, 1, 6},
-        {0, 2, 7},
-        {7, 5, 0},
-        {4, 6, 1},
-        {5, 7, 2},
-        {6, 4, 3},
-    };
-    constexpr float kDegenerateEpsilon = 1.0e-14f;
-    const Vec3 e0 = p[NEIGHBORS[corner][0]] - p[corner];
-    const Vec3 e1 = p[NEIGHBORS[corner][1]] - p[corner];
-    const Vec3 e2 = p[NEIGHBORS[corner][2]] - p[corner];
-    const float denom = e0.norm() * e1.norm() * e2.norm();
-    if (denom <= kDegenerateEpsilon) {
-        degenerate = true;
-        return 0.0f;
-    }
-    const Vec3 cross(
-        e0[1] * e1[2] - e0[2] * e1[1],
-        e0[2] * e1[0] - e0[0] * e1[2],
-        e0[0] * e1[1] - e0[1] * e1[0]);
-    const float value = cross.dot(e2) / denom;
-    return std::max(-1.0f, std::min(1.0f, value));
-}
-
-float localScaledJacobianForCell(const std::vector<Vec3>& positions,
-                                 const MeshBlock::Hex& cell,
-                                 uint32_t replacedLocalVertex,
-                                 const Vec3* replacement,
-                                 bool& degenerate) {
-    std::array<Vec3, 8> p{};
-    for (uint32_t i = 0; i < 8; ++i) {
-        const uint32_t localVertex = cell[i];
-        if (localVertex >= positions.size()) {
-            throw std::runtime_error("Cell vertex index out of range while optimizing quality");
-        }
-        p[i] = replacement != nullptr && localVertex == replacedLocalVertex
-            ? *replacement
-            : positions[localVertex];
-    }
-
-    float value = std::numeric_limits<float>::max();
-    for (uint32_t corner = 0; corner < 8; ++corner) {
-        value = std::min(value, localScaledJacobianAtCorner(p, corner, degenerate));
-    }
-    return value == std::numeric_limits<float>::max() ? 0.0f : value;
 }
 
 struct LocalVertexCells {
@@ -987,95 +833,15 @@ LocalVertexCells buildLocalVertexCells(uint32_t vertexCount,
     return adjacency;
 }
 
-Vec3 laplacianCandidateForVertex(const MeshBlock& block, uint32_t v, float lambda) {
-    Vec3 average = Vec3::Zero();
-    uint32_t neighborCount = 0;
-    if (v + 1 >= block.vertEdgesOffset.size()) {
-        return block.vertsPos[v];
-    }
-    for (uint32_t p = block.vertEdgesOffset[v]; p < block.vertEdgesOffset[v + 1]; ++p) {
-        const uint32_t edge = MeshBlock::decodeIndex(block.vertEdges[p]);
-        if (edge >= block.edgeVerts.size()) {
-            continue;
-        }
-        const MeshBlock::EdgeVerts& edgeVerts = block.edgeVerts[edge];
-        const uint32_t other = edgeVerts[0] == v ? edgeVerts[1] : edgeVerts[0];
-        if (other >= block.vertsPos.size()) {
-            continue;
-        }
-        average += block.vertsPos[other];
-        ++neighborCount;
-    }
-    if (neighborCount == 0) {
-        return block.vertsPos[v];
-    }
-    average /= static_cast<float>(neighborCount);
-    return block.vertsPos[v] + lambda * (average - block.vertsPos[v]);
-}
-
-float minIncidentScaledJacobian(const MeshBlock& block,
-                                const LocalVertexCells& vertexCells,
-                                uint32_t localVertex,
-                                const Vec3* replacement) {
-    float minQuality = std::numeric_limits<float>::max();
-    for (uint32_t p = vertexCells.offsets[localVertex]; p < vertexCells.offsets[localVertex + 1]; ++p) {
-        const uint32_t cell = vertexCells.cells[p];
-        bool degenerate = false;
-        minQuality = std::min(
-            minQuality,
-            localScaledJacobianForCell(
-                block.vertsPos,
-                block.cellVerts[cell],
-                localVertex,
-                replacement,
-                degenerate));
-    }
-    return minQuality == std::numeric_limits<float>::max() ? 0.0f : minQuality;
-}
-
 ProcessedSmoothingBlock processCaeOptimizationBlock(const MeshBlock& block,
                                                      const std::vector<uint8_t>& globalBoundary,
                                                      float lambda,
                                                      bool preserveBoundary) {
     const auto optimizeBegin = std::chrono::steady_clock::now();
-    std::vector<Vec3> optimized = block.vertsPos;
     const LocalVertexCells vertexCells =
         buildLocalVertexCells(static_cast<uint32_t>(block.vertsPos.size()), block.cellVerts);
-
-    std::vector<uint8_t> coreVertex(block.vertsPos.size(), 0);
-    for (uint32_t c = 0; c < block.coreCellCount && c < block.cellVerts.size(); ++c) {
-        for (uint32_t localVertex : block.cellVerts[c]) {
-            if (localVertex < coreVertex.size()) {
-                coreVertex[localVertex] = 1;
-            }
-        }
-    }
-
-    constexpr float kQualityEpsilon = 1.0e-6f;
-    for (uint32_t v = 0; v < block.vertsPos.size(); ++v) {
-        if (!coreVertex[v]) {
-            continue;
-        }
-        const uint32_t globalVertex = globalVertexId(block, v);
-        if (preserveBoundary && globalVertex < globalBoundary.size() && globalBoundary[globalVertex]) {
-            continue;
-        }
-        if (vertexCells.offsets[v] == vertexCells.offsets[v + 1]) {
-            continue;
-        }
-
-        const float currentMin = minIncidentScaledJacobian(block, vertexCells, v, nullptr);
-        float step = lambda;
-        for (uint32_t attempt = 0; attempt < 4; ++attempt) {
-            const Vec3 candidate = laplacianCandidateForVertex(block, v, step);
-            const float candidateMin = minIncidentScaledJacobian(block, vertexCells, v, &candidate);
-            if (candidateMin > 0.0f && candidateMin >= currentMin + kQualityEpsilon) {
-                optimized[v] = candidate;
-                break;
-            }
-            step *= 0.5f;
-        }
-    }
+    const std::vector<Vec3> optimized = caeOptimizeCudaBlock(
+        block, globalBoundary, vertexCells.offsets, vertexCells.cells, lambda, preserveBoundary);
 
     std::vector<uint8_t> emitted(block.vertsPos.size(), 0);
     ProcessedSmoothingBlock processed;
@@ -1164,7 +930,7 @@ void Mesh::saveBlocks(const std::string& outputDirectory,
     }
 }
 
-Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
+Mesh Mesh::catmullClarkSubdivideImpl(
                                      MeshSubdivisionTiming* timing,
                                      std::vector<RawMeshBlock>* precomputedBlocks,
                                      std::vector<std::array<uint32_t, 4>>* boundaryFaces) const {
@@ -1206,7 +972,6 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
                         std::launch::async,
                         processSubdivisionBlock,
                         std::move(block),
-                        useGpu,
                         &globalIndex);
                     std::lock_guard<std::mutex> lock(pendingMutex);
                     pendingBlocks.push_back(std::move(task));
@@ -1280,7 +1045,7 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
     std::vector<MeshBlock> inputBlocks;
     if (precomputedBlocks == nullptr && activeClusterCount == 1) {
         const auto buildBlocksBegin = std::chrono::steady_clock::now();
-        inputBlocks.push_back(buildSingleMeshBlockDirect(verts, hexes, useGpu));
+        inputBlocks.push_back(buildSingleMeshBlockDirect(verts, hexes));
         const auto buildBlocksEnd = std::chrono::steady_clock::now();
         localTiming.buildBlocksMs = elapsedMs(buildBlocksBegin, buildBlocksEnd);
         localTiming.blocks.buildTcsrTcscMs = localTiming.buildBlocksMs;
@@ -1315,7 +1080,6 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
         const auto afterBlockBuildBegin = std::chrono::steady_clock::now();
         Mesh result = singleBlockSubdivideFastPath(
             std::move(inputBlocks[singleBlock]),
-            useGpu,
             clusteringParams,
             localTiming,
             totalBegin,
@@ -1336,7 +1100,7 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
     std::vector<MeshBlock::Hex> mergedCells(std::size_t(hexes.size()) * 8);
 
     std::deque<std::future<ProcessedSubdivisionBlock>> pendingBlocks;
-    const uint32_t pipelineDepth = subdivisionPipelineDepth(useGpu, inputBlocks.size());
+    const uint32_t pipelineDepth = subdivisionPipelineDepth(inputBlocks.size());
     localTiming.pipelineDepth = pipelineDepth;
     std::size_t nextBlock = 0;
     const auto blockProcessBegin = std::chrono::steady_clock::now();
@@ -1353,7 +1117,6 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
             std::launch::async,
             processSubdivisionBlock,
             std::move(inputBlocks[nextBlock]),
-            useGpu,
             &globalIndex));
         ++nextBlock;
     };
@@ -1420,36 +1183,12 @@ Mesh Mesh::catmullClarkSubdivideImpl(bool useGpu,
     return result;
 }
 
-Mesh Mesh::catmullClarkSubdivideCpu() const {
-    return catmullClarkSubdivideImpl(false, nullptr);
-}
-
 Mesh Mesh::catmullClarkSubdivideGpu() const {
-    return catmullClarkSubdivideImpl(true, nullptr);
-}
-
-Mesh Mesh::catmullClarkSubdivideCpu(MeshSubdivisionTiming* timing) const {
-    return catmullClarkSubdivideImpl(false, timing);
+    return catmullClarkSubdivideImpl(nullptr);
 }
 
 Mesh Mesh::catmullClarkSubdivideGpu(MeshSubdivisionTiming* timing) const {
-    return catmullClarkSubdivideImpl(true, timing);
-}
-
-Mesh Mesh::catmullClarkSubdivideCpu(uint32_t levels, std::vector<MeshSubdivisionTiming>* timings) const {
-    Mesh current = *this;
-    if (timings != nullptr) {
-        timings->clear();
-        timings->reserve(levels);
-    }
-    for (uint32_t level = 0; level < levels; ++level) {
-        MeshSubdivisionTiming levelTiming;
-        current = current.catmullClarkSubdivideCpu(timings != nullptr ? &levelTiming : nullptr);
-        if (timings != nullptr) {
-            timings->push_back(levelTiming);
-        }
-    }
-    return current;
+    return catmullClarkSubdivideImpl(timing);
 }
 
 Mesh Mesh::catmullClarkSubdivideGpu(uint32_t levels, std::vector<MeshSubdivisionTiming>* timings) const {
@@ -1468,24 +1207,18 @@ Mesh Mesh::catmullClarkSubdivideGpu(uint32_t levels, std::vector<MeshSubdivision
     return current;
 }
 
-Mesh Mesh::catmullClarkSubdivideCpu(std::vector<RawMeshBlock> rawBlocks,
-                                    MeshSubdivisionTiming* timing) const {
-    return catmullClarkSubdivideImpl(false, timing, &rawBlocks);
-}
-
 Mesh Mesh::catmullClarkSubdivideGpu(std::vector<RawMeshBlock> rawBlocks,
                                     MeshSubdivisionTiming* timing) const {
-    return catmullClarkSubdivideImpl(true, timing, &rawBlocks);
+    return catmullClarkSubdivideImpl(timing, &rawBlocks);
 }
 
 MeshSubdivisionWithBoundary Mesh::catmullClarkSubdivideGpuWithBoundary(MeshSubdivisionTiming* timing) const {
     MeshSubdivisionWithBoundary result;
-    result.mesh = catmullClarkSubdivideImpl(true, timing, nullptr, &result.boundaryFaces);
+    result.mesh = catmullClarkSubdivideImpl(timing, nullptr, &result.boundaryFaces);
     return result;
 }
 
-Mesh Mesh::laplacianSmoothImpl(bool useGpu,
-                               uint32_t iterations,
+Mesh Mesh::laplacianSmoothGpu(uint32_t iterations,
                                float lambda,
                                bool preserveBoundary,
                                MeshSmoothingTiming* timing) const {
@@ -1517,7 +1250,7 @@ Mesh Mesh::laplacianSmoothImpl(bool useGpu,
             localTiming.buildBlocksMs += elapsedMs(buildBegin, std::chrono::steady_clock::now());
 
             ProcessedSmoothingBlock processed =
-                processSmoothingBlock(block, globalBoundary, lambda, preserveBoundary, useGpu);
+                processSmoothingBlock(block, globalBoundary, lambda, preserveBoundary);
             localTiming.smoothMs += processed.smoothMs;
             ++localTiming.processedBlocks;
 
@@ -1544,7 +1277,7 @@ Mesh Mesh::laplacianSmoothImpl(bool useGpu,
         }
         localTiming.buildBlocksMs += elapsedMs(buildBegin, std::chrono::steady_clock::now());
 
-        const uint32_t pipelineDepth = subdivisionPipelineDepth(false, blocks.size());
+        const uint32_t pipelineDepth = subdivisionPipelineDepth(blocks.size());
         std::deque<std::future<ProcessedSmoothingBlock>> pendingBlocks;
         std::size_t nextBlock = 0;
         auto launchNextBlock = [&]() {
@@ -1560,8 +1293,7 @@ Mesh Mesh::laplacianSmoothImpl(bool useGpu,
                 std::cref(blocks[nextBlock]),
                 std::cref(globalBoundary),
                 lambda,
-                preserveBoundary,
-                useGpu));
+                preserveBoundary));
             ++nextBlock;
         };
 
@@ -1609,21 +1341,7 @@ Mesh Mesh::laplacianSmoothImpl(bool useGpu,
     return current;
 }
 
-Mesh Mesh::laplacianSmoothCpu(uint32_t iterations,
-                              float lambda,
-                              bool preserveBoundary,
-                              MeshSmoothingTiming* timing) const {
-    return laplacianSmoothImpl(false, iterations, lambda, preserveBoundary, timing);
-}
-
-Mesh Mesh::laplacianSmoothGpu(uint32_t iterations,
-                              float lambda,
-                              bool preserveBoundary,
-                              MeshSmoothingTiming* timing) const {
-    return laplacianSmoothImpl(true, iterations, lambda, preserveBoundary, timing);
-}
-
-Mesh Mesh::caeOptimizeImpl(uint32_t iterations,
+Mesh Mesh::caeOptimizeGpu(uint32_t iterations,
                            float lambda,
                            bool preserveBoundary,
                            MeshSmoothingTiming* timing) const {
@@ -1682,7 +1400,7 @@ Mesh Mesh::caeOptimizeImpl(uint32_t iterations,
         }
         localTiming.buildBlocksMs += elapsedMs(buildBegin, std::chrono::steady_clock::now());
 
-        const uint32_t pipelineDepth = subdivisionPipelineDepth(false, blocks.size());
+        const uint32_t pipelineDepth = subdivisionPipelineDepth(blocks.size());
         std::deque<std::future<ProcessedSmoothingBlock>> pendingBlocks;
         std::size_t nextBlock = 0;
         auto launchNextBlock = [&]() {
@@ -1744,13 +1462,6 @@ Mesh Mesh::caeOptimizeImpl(uint32_t iterations,
         *timing = localTiming;
     }
     return current;
-}
-
-Mesh Mesh::caeOptimizeCpu(uint32_t iterations,
-                          float lambda,
-                          bool preserveBoundary,
-                          MeshSmoothingTiming* timing) const {
-    return caeOptimizeImpl(iterations, lambda, preserveBoundary, timing);
 }
 
 void Mesh::printSummary() const {

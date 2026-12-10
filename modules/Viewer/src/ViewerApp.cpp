@@ -115,8 +115,6 @@ struct ViewerRebuildTiming {
     double buildSurfaceSourceMs = 0.0;
     double rebuildSurfaceMeshMs = 0.0;
     double uploadSurfaceMeshMs = 0.0;
-    double buildClipSourceMs = 0.0;
-    double createGpuClipperMs = 0.0;
 };
 
 struct SubdivisionJobResult {
@@ -136,11 +134,6 @@ struct SmoothingJobResult {
     bool smoothBoundary = false;
     bool qualityOptimize = false;
     double smoothWallMs = 0.0;
-};
-
-struct ClipWarmupResult {
-    RenderSource source;
-    double buildSourceMs = 0.0;
 };
 
 enum class ViewResetMode {
@@ -294,37 +287,6 @@ bool clipCacheChanged(const ClipCacheKey& a, const ClipCacheKey& b) {
            glm::length(a.objectNormal - b.objectNormal) > 1.0e-5f;
 }
 
-uint64_t largeClipCellThreshold() {
-    const char* env = std::getenv("PROJECTMESH_VIEWER_LARGE_CLIP_CELLS");
-    if (env != nullptr && env[0] != '\0') {
-        char* end = nullptr;
-        const unsigned long long value = std::strtoull(env, &end, 10);
-        if (end != env && value > 0) {
-            return static_cast<uint64_t>(value);
-        }
-    }
-    return 20000000ull;
-}
-
-bool shouldUseLargeClipPath(const meshblock::Mesh& mesh) {
-    return mesh.cells().size() >= largeClipCellThreshold();
-}
-
-bool recreateGpuClipper(const RenderSource& source, GpuClipper& clipper, bool& available) {
-    if (available) {
-        destroyGpuClipper(clipper);
-        available = false;
-    }
-
-    try {
-        clipper = createGpuClipper(source);
-        available = true;
-    } catch (const std::exception& e) {
-        std::cerr << "GPU clipping disabled: " << e.what() << '\n';
-    }
-    return available;
-}
-
 GpuMesh uploadOrUpdateGpuMesh(GpuMesh gpu, const RenderMesh& render) {
     if (gpu.vao == 0) {
         return uploadRenderMesh(render);
@@ -334,9 +296,7 @@ GpuMesh uploadOrUpdateGpuMesh(GpuMesh gpu, const RenderMesh& render) {
 }
 
 void releaseRenderCaches(RenderSource& source,
-                         RenderSource& clipSource,
                          RenderMesh& render,
-                         std::vector<uint8_t>& visibleCells,
                          GpuMesh& gpu,
                          GpuClipper& clipper,
                          bool& clipperAvailable) {
@@ -347,16 +307,12 @@ void releaseRenderCaches(RenderSource& source,
     destroyGpuMesh(gpu);
 
     source = {};
-    clipSource = {};
     RenderMesh emptyRender;
     render = std::move(emptyRender);
 
-    std::vector<uint8_t>().swap(visibleCells);
 }
 
-void releaseSubdivisionCpuCaches(RenderSource& source,
-                                 RenderSource& clipSource,
-                                 std::vector<uint8_t>& visibleCells,
+void releaseSubdivisionCaches(RenderSource& source,
                                  GpuClipper& clipper,
                                  bool& clipperAvailable) {
     if (clipperAvailable) {
@@ -365,8 +321,6 @@ void releaseSubdivisionCpuCaches(RenderSource& source,
     }
 
     source = {};
-    clipSource = {};
-    std::vector<uint8_t>().swap(visibleCells);
 }
 
 std::vector<std::array<uint32_t, 4>> boundaryFacesFromRenderSource(const RenderSource& source) {
@@ -395,7 +349,6 @@ void rebuildViewerCaches(const meshblock::Mesh& mesh,
                          ViewResetMode viewReset,
                          RenderSource& source,
                          RenderMesh& render,
-                         std::vector<uint8_t>& visibleCells,
                          GpuMesh& gpu,
                          GpuClipper& clipper,
                          bool& clipperAvailable,
@@ -411,7 +364,7 @@ void rebuildViewerCaches(const meshblock::Mesh& mesh,
     const auto sourceEnd = std::chrono::steady_clock::now();
 
     const auto renderBegin = std::chrono::steady_clock::now();
-    rebuildRenderMesh(source, ClipPlane{}, render, visibleCells);
+    rebuildSurfaceMesh(source, render);
     const auto renderEnd = std::chrono::steady_clock::now();
     if (render.vertices.empty()) {
         throw std::runtime_error("No boundary faces were extracted from the mesh");
@@ -443,28 +396,21 @@ void rebuildViewerCaches(const meshblock::Mesh& mesh,
     }
 }
 
-bool ensureClipResources(const meshblock::Mesh& mesh,
-                         RenderSource& clipSource,
+void ensureClipResources(const meshblock::Mesh& mesh,
                          GpuClipper& clipper,
-                         bool& clipperAvailable,
-                         ViewerRebuildTiming* timing = nullptr) {
-    if (clipperAvailable) {
-        return true;
+                         bool& available) {
+    if (!available) {
+        GLint64 maxStorageBytes = 0;
+        glGetInteger64v(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &maxStorageBytes);
+        const auto maxBytes = static_cast<std::size_t>(maxStorageBytes);
+        if (mesh.cells().size() > maxBytes / sizeof(MeshBlock::Hex) ||
+            mesh.positions().size() > maxBytes / sizeof(glm::vec4)) {
+            throw std::runtime_error("Mesh exceeds the OpenGL storage buffer size limit for clipping");
+        }
+        const auto source = buildRenderSource(mesh.positions(), mesh.cells(), RenderSourceMode::FullClipping);
+        clipper = createGpuClipper(source);
+        available = true;
     }
-
-    const auto sourceBegin = std::chrono::steady_clock::now();
-    clipSource = buildRenderSource(mesh.positions(), mesh.cells(), RenderSourceMode::FullClipping);
-    const auto sourceEnd = std::chrono::steady_clock::now();
-
-    const auto clipperBegin = std::chrono::steady_clock::now();
-    const bool available = recreateGpuClipper(clipSource, clipper, clipperAvailable);
-    const auto clipperEnd = std::chrono::steady_clock::now();
-
-    if (timing != nullptr) {
-        timing->buildClipSourceMs += elapsedMs(sourceBegin, sourceEnd);
-        timing->createGpuClipperMs += elapsedMs(clipperBegin, clipperEnd);
-    }
-    return available;
 }
 
 bool hasFileExtension(const std::string& path) {
@@ -671,10 +617,6 @@ void appendViewerRebuildTimingLog(const std::string& logPath,
     out << "  build surface source: " << timing.buildSurfaceSourceMs << " ms\n";
     out << "  rebuild surface mesh: " << timing.rebuildSurfaceMeshMs << " ms\n";
     out << "  upload surface mesh:  " << timing.uploadSurfaceMeshMs << " ms\n";
-    if (timing.buildClipSourceMs > 0.0 || timing.createGpuClipperMs > 0.0) {
-        out << "  build clip source:    " << timing.buildClipSourceMs << " ms\n";
-        out << "  create GPU clipper:   " << timing.createGpuClipperMs << " ms\n";
-    }
     out << "  viewer cache total:   " << timing.totalMs << " ms\n";
 }
 
@@ -1026,11 +968,9 @@ int main(int argc, char** argv) {
                 document.mesh().positions(),
                 document.mesh().cells(),
                 RenderSourceMode::SurfaceOnly);
-        RenderSource clipSource;
         RenderMesh render;
-        std::vector<uint8_t> visibleCells;
         if (!currentMeshPath.empty()) {
-            rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
+            rebuildSurfaceMesh(renderSource, render);
         }
         if (!currentMeshPath.empty() && render.vertices.empty()) {
             throw std::runtime_error("No boundary faces were extracted from the mesh");
@@ -1056,8 +996,7 @@ int main(int argc, char** argv) {
                 subdivided.mesh.positions(),
                 subdivided.boundaryFaces);
             RenderMesh subdivRender;
-            std::vector<uint8_t> subdivVisibleCells;
-            rebuildRenderMesh(subdivSource, ClipPlane{}, subdivRender, subdivVisibleCells);
+            rebuildSurfaceMesh(subdivSource, subdivRender);
             std::cout << "Subdivision render extraction\n";
             std::cout << "  file: " << document.path() << '\n';
             std::cout << "  source cells: " << document.mesh().cells().size() << '\n';
@@ -1123,8 +1062,6 @@ int main(int argc, char** argv) {
         bool subdivisionInProgress = false;
         std::future<SmoothingJobResult> smoothingJob;
         bool smoothingInProgress = false;
-        std::future<ClipWarmupResult> clipWarmupJob;
-        bool clipWarmupInProgress = false;
         bool screenshotPending = false;
         std::string pendingScreenshotPath;
         meshblock::quality::ScaledJacobianResult scaledJacobian;
@@ -1133,7 +1070,7 @@ int main(int argc, char** argv) {
         bool hasScaledJacobian = false;
         bool hasAspectRatio = false;
         bool hasSkewness = false;
-        std::vector<uint8_t> qualityThresholdMask;
+        std::vector<uint32_t> qualityThresholdMask;
 
         auto clearQualityCache = [&]() {
             scaledJacobian = {};
@@ -1178,7 +1115,7 @@ int main(int argc, char** argv) {
             return nullptr;
         };
 
-        auto refreshQualityThresholdMask = [&]() -> const std::vector<uint8_t>* {
+        auto refreshQualityThresholdMask = [&]() -> const std::vector<uint32_t>* {
             if (!state.qualityThresholdEnabled || state.activeQualityMetric == QualityMetric::None) {
                 qualityThresholdMask.clear();
                 return nullptr;
@@ -1198,105 +1135,55 @@ int main(int argc, char** argv) {
             return &qualityThresholdMask;
         };
 
-        auto ensureThresholdClipSource = [&]() {
-            if (clipSource.positions.empty() || clipSource.cells != &document.mesh().cells()) {
-                clipSource = buildRenderSource(
-                    document.mesh().positions(),
-                    document.mesh().cells(),
-                    RenderSourceMode::FullClipping);
+        auto updateVisibleMesh = [&](const ClipPlane& clip, const std::vector<float>* values) {
+            const auto* mask = refreshQualityThresholdMask();
+            if (clip.enabled || mask != nullptr) {
+                ensureClipResources(document.mesh(), gpuClipper, gpuClipperAvailable);
+                render.bounds = renderSource.bounds;
+                updateGpuMeshWithClipCompute(gpuClipper, gpu, render, clip, values, mask);
+            } else {
+                rebuildSurfaceMesh(renderSource, render, values);
+                updateGpuMesh(gpu, render);
             }
         };
 
         auto applyQualityValues = [&](const std::vector<float>& values) {
             state.surfaceColor = glm::vec3(1.0f);
-            const std::vector<uint8_t>* thresholdMask = refreshQualityThresholdMask();
-            if (state.enableClip) {
-                const ClipPlane qualityClip = makeActiveClipPlane(state, renderSource.bounds);
-                if (thresholdMask != nullptr) {
-                    ensureThresholdClipSource();
-                    rebuildRenderMesh(
-                        clipSource,
-                        qualityClip,
-                        render,
-                        visibleCells,
-                        &values,
-                        thresholdMask);
-                    updateGpuMesh(gpu, render);
-                } else if (shouldUseLargeClipPath(document.mesh())) {
-                    if (gpuClipperAvailable) {
-                        destroyGpuClipper(gpuClipper);
-                        gpuClipperAvailable = false;
-                    }
-                    clipSource = {};
-                    rebuildLargeClipRenderMesh(
-                        renderSource,
-                        document.mesh().positions(),
-                        document.mesh().cells(),
-                        qualityClip,
-                        render,
-                        &values);
-                    updateGpuMesh(gpu, render);
-                } else {
-                    ensureClipResources(document.mesh(), clipSource, gpuClipper, gpuClipperAvailable);
-                    if (gpuClipperAvailable) {
-                        updateGpuMeshWithClipCompute(
-                            gpuClipper,
-                            gpu,
-                            render,
-                            qualityClip,
-                            &values);
-                    } else {
-                        rebuildRenderMesh(
-                            clipSource,
-                            qualityClip,
-                            render,
-                            visibleCells,
-                            &values);
-                        updateGpuMesh(gpu, render);
-                    }
-                }
-            } else {
-                if (thresholdMask != nullptr) {
-                    ensureThresholdClipSource();
-                    rebuildRenderMesh(clipSource, ClipPlane{}, render, visibleCells, &values, thresholdMask);
-                } else {
-                    renderSource = buildRenderSource(
-                        document.mesh().positions(),
-                        document.mesh().cells(),
-                        RenderSourceMode::SurfaceOnly);
-                    rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells, &values);
-                }
-                updateGpuMesh(gpu, render);
+            if (!state.enableClip && !state.qualityThresholdEnabled) {
+                renderSource = buildRenderSource(
+                    document.mesh().positions(), document.mesh().cells(), RenderSourceMode::SurfaceOnly);
             }
+            const ClipPlane clip = state.enableClip ? makeActiveClipPlane(state, renderSource.bounds) : ClipPlane{};
+            updateVisibleMesh(clip, &values);
         };
 
         if (clipComputeSmoke) {
             state.enableClip = true;
             state.clipPosition = 0.0f;
             const ClipPlane smokeClip = makeActiveClipPlane(state, renderSource.bounds);
-            const bool largeClipPath = shouldUseLargeClipPath(document.mesh());
-            if (largeClipPath) {
-                rebuildLargeClipRenderMesh(
-                    renderSource,
-                    document.mesh().positions(),
-                    document.mesh().cells(),
-                    smokeClip,
-                    render);
-                updateGpuMesh(gpu, render);
-            } else {
-                ensureClipResources(document.mesh(), clipSource, gpuClipper, gpuClipperAvailable);
-                if (!gpuClipperAvailable) {
-                    throw std::runtime_error("GPU clipping compute path is not available");
-                }
-                updateGpuMeshWithClipCompute(gpuClipper, gpu, render, smokeClip);
-            }
+            ensureClipResources(document.mesh(), gpuClipper, gpuClipperAvailable);
+            updateGpuMeshWithClipCompute(gpuClipper, gpu, render, smokeClip);
             std::cout << "GPU clip compute smoke\n";
             std::cout << "  file: " << document.path() << '\n';
-            std::cout << "  path: " << (largeClipPath ? "large-on-demand" : "gpu-compute") << '\n';
+            std::cout << "  path: gpu-compute\n";
             std::cout << "  visible cells: " << render.visibleCells << '\n';
             std::cout << "  visible faces: " << render.boundaryFaces << '\n';
             std::cout << "  triangle indices: " << gpu.triangleIndexCount << '\n';
             std::cout << "  line indices: " << gpu.lineIndexCount << '\n';
+
+            std::vector<uint32_t> filter(document.mesh().cells().size(), 0);
+            updateGpuMeshWithClipCompute(gpuClipper, gpu, render, smokeClip, nullptr, &filter);
+            if (render.visibleCells != 0 || render.boundaryFaces != 0) {
+                throw std::runtime_error("GPU clipping ignored the quality filter");
+            }
+            if (!filter.empty()) {
+                filter.front() = 1;
+                updateGpuMeshWithClipCompute(gpuClipper, gpu, render, ClipPlane{}, nullptr, &filter);
+                if (render.visibleCells != 1) {
+                    throw std::runtime_error("GPU quality filter failed without a clip plane");
+                }
+            }
+            std::cout << "  quality filter: PASS\n";
 
             destroyGpuClipper(gpuClipper);
             destroyGpuMesh(gpu);
@@ -1358,7 +1245,6 @@ int main(int argc, char** argv) {
                         ViewResetMode::Retarget,
                         renderSource,
                         render,
-                        visibleCells,
                         gpu,
                         gpuClipper,
                         gpuClipperAvailable,
@@ -1377,7 +1263,6 @@ int main(int argc, char** argv) {
                                 ViewResetMode::Retarget,
                                 renderSource,
                                 render,
-                                visibleCells,
                                 gpu,
                                 gpuClipper,
                                 gpuClipperAvailable,
@@ -1426,7 +1311,6 @@ int main(int argc, char** argv) {
                         ViewResetMode::Retarget,
                         renderSource,
                         render,
-                        visibleCells,
                         gpu,
                         gpuClipper,
                         gpuClipperAvailable,
@@ -1449,7 +1333,6 @@ int main(int argc, char** argv) {
                                 ViewResetMode::Retarget,
                                 renderSource,
                                 render,
-                                visibleCells,
                                 gpu,
                                 gpuClipper,
                                 gpuClipperAvailable,
@@ -1464,38 +1347,10 @@ int main(int argc, char** argv) {
                 smoothingInProgress = false;
             }
 
-            if (clipWarmupInProgress &&
-                clipWarmupJob.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-                try {
-                    ClipWarmupResult warmup = clipWarmupJob.get();
-                    clipSource = std::move(warmup.source);
-                    const auto clipperBegin = std::chrono::steady_clock::now();
-                    const bool available = recreateGpuClipper(clipSource, gpuClipper, gpuClipperAvailable);
-                    const auto clipperEnd = std::chrono::steady_clock::now();
-                    std::ostringstream status;
-                    status << "Clip cache ready: source " << warmup.buildSourceMs << " ms";
-                    if (available) {
-                        status << ", GPU clipper " << elapsedMs(clipperBegin, clipperEnd) << " ms";
-                    } else {
-                        status << ", GPU clipper unavailable";
-                    }
-                    state.operationStatus = status.str();
-                } catch (const std::exception& e) {
-                    clipSource = {};
-                    if (gpuClipperAvailable) {
-                        destroyGpuClipper(gpuClipper);
-                        gpuClipperAvailable = false;
-                    }
-                    state.operationStatus = std::string("Clip cache warmup failed: ") + e.what();
-                    std::cerr << state.operationStatus << '\n';
-                }
-                clipWarmupInProgress = false;
-            }
-
             if (state.showStats) {
                 ImGui::Begin("Mesh", &state.showStats);
                 const bool hasMesh = !document.mesh().positions().empty() && !document.mesh().cells().empty();
-                const bool operationBusy = subdivisionInProgress || smoothingInProgress || clipWarmupInProgress;
+                const bool operationBusy = subdivisionInProgress || smoothingInProgress;
                 ImGui::Text("File: %s", hasMesh ? document.path().c_str() : "(none)");
                 ImGui::Text("Subdivision level: %u", document.subdivisionLevel());
                 ImGui::Text("Vertices: %zu", document.mesh().positions().size());
@@ -1526,17 +1381,14 @@ int main(int argc, char** argv) {
                                 imported.cells(),
                                 RenderSourceMode::SurfaceOnly);
                             RenderMesh newRender;
-                            std::vector<uint8_t> newVisibleCells;
-                            rebuildRenderMesh(newSource, ClipPlane{}, newRender, newVisibleCells);
+                            rebuildSurfaceMesh(newSource, newRender);
                             if (newRender.vertices.empty()) {
                                 throw std::runtime_error("No boundary faces were extracted from the imported mesh");
                             }
 
                             releaseRenderCaches(
                                 renderSource,
-                                clipSource,
                                 render,
-                                visibleCells,
                                 gpu,
                                 gpuClipper,
                                 gpuClipperAvailable);
@@ -1548,7 +1400,6 @@ int main(int argc, char** argv) {
                             state.activeQualityMetric = QualityMetric::None;
                             renderSource = std::move(newSource);
                             render = std::move(newRender);
-                            visibleCells = std::move(newVisibleCells);
                             render.bounds = renderSource.bounds;
                             resetCameraToBounds(state, renderSource.bounds);
                             state.enableClip = false;
@@ -1598,9 +1449,7 @@ int main(int argc, char** argv) {
                             state.activeQualityMetric = QualityMetric::None;
                             releaseRenderCaches(
                                 renderSource,
-                                clipSource,
                                 render,
-                                visibleCells,
                                 gpu,
                                 gpuClipper,
                                 gpuClipperAvailable);
@@ -1616,7 +1465,6 @@ int main(int argc, char** argv) {
                                     undoLabel == "Import" ? ViewResetMode::Reset : ViewResetMode::Retarget,
                                     renderSource,
                                     render,
-                                    visibleCells,
                                     gpu,
                                     gpuClipper,
                                     gpuClipperAvailable,
@@ -1642,7 +1490,7 @@ int main(int argc, char** argv) {
                         const std::size_t sourceVertexCount = document.mesh().positions().size();
                         const std::size_t sourceCellCount = document.mesh().cells().size();
                         if (state.enableClip && !renderSource.positions.empty()) {
-                            rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
+                            rebuildSurfaceMesh(renderSource, render);
                             updateGpuMesh(gpu, render);
                         }
                         state.enableClip = false;
@@ -1651,10 +1499,8 @@ int main(int argc, char** argv) {
                         state.qualityEnabled = false;
                         state.activeQualityMetric = QualityMetric::None;
                         lastClipKey = makeClipCacheKey(ClipPlane{});
-                        releaseSubdivisionCpuCaches(
+                        releaseSubdivisionCaches(
                             renderSource,
-                            clipSource,
-                            visibleCells,
                             gpuClipper,
                             gpuClipperAvailable);
                         document.mesh().setClusteringParams(viewerClusteringParams());
@@ -1685,7 +1531,6 @@ int main(int argc, char** argv) {
                                     ViewResetMode::Retarget,
                                     renderSource,
                                     render,
-                                    visibleCells,
                                     gpu,
                                     gpuClipper,
                                     gpuClipperAvailable,
@@ -1707,7 +1552,7 @@ int main(int argc, char** argv) {
                         std::vector<std::array<uint32_t, 4>> boundaryFaces =
                             boundaryFacesFromRenderSource(renderSource);
                         if (state.enableClip && !renderSource.positions.empty()) {
-                            rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
+                            rebuildSurfaceMesh(renderSource, render);
                             updateGpuMesh(gpu, render);
                         }
                         state.enableClip = false;
@@ -1716,10 +1561,8 @@ int main(int argc, char** argv) {
                         state.qualityEnabled = false;
                         state.activeQualityMetric = QualityMetric::None;
                         lastClipKey = makeClipCacheKey(ClipPlane{});
-                        releaseSubdivisionCpuCaches(
+                        releaseSubdivisionCaches(
                             renderSource,
-                            clipSource,
-                            visibleCells,
                             gpuClipper,
                             gpuClipperAvailable);
                         document.mesh().setClusteringParams(viewerClusteringParams());
@@ -1759,7 +1602,6 @@ int main(int argc, char** argv) {
                                     ViewResetMode::Retarget,
                                     renderSource,
                                     render,
-                                    visibleCells,
                                     gpu,
                                     gpuClipper,
                                     gpuClipperAvailable,
@@ -1781,7 +1623,7 @@ int main(int argc, char** argv) {
                         std::vector<std::array<uint32_t, 4>> boundaryFaces =
                             boundaryFacesFromRenderSource(renderSource);
                         if (state.enableClip && !renderSource.positions.empty()) {
-                            rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
+                            rebuildSurfaceMesh(renderSource, render);
                             updateGpuMesh(gpu, render);
                         }
                         state.enableClip = false;
@@ -1790,10 +1632,8 @@ int main(int argc, char** argv) {
                         state.qualityEnabled = false;
                         state.activeQualityMetric = QualityMetric::None;
                         lastClipKey = makeClipCacheKey(ClipPlane{});
-                        releaseSubdivisionCpuCaches(
+                        releaseSubdivisionCaches(
                             renderSource,
-                            clipSource,
-                            visibleCells,
                             gpuClipper,
                             gpuClipperAvailable);
                         document.mesh().setClusteringParams(viewerClusteringParams());
@@ -1812,7 +1652,7 @@ int main(int argc, char** argv) {
                                 result.qualityOptimize = true;
                                 result.boundaryFaces = std::move(boundaryFaces);
                                 const auto optimizeBegin = std::chrono::steady_clock::now();
-                                result.smoothed = sourceMesh->caeOptimizeCpu(
+                                result.smoothed = sourceMesh->caeOptimizeGpu(
                                     1,
                                     0.5f,
                                     !smoothBoundary,
@@ -1834,7 +1674,6 @@ int main(int argc, char** argv) {
                                     ViewResetMode::Retarget,
                                     renderSource,
                                     render,
-                                    visibleCells,
                                     gpu,
                                     gpuClipper,
                                     gpuClipperAvailable,
@@ -1864,7 +1703,7 @@ int main(int argc, char** argv) {
                             state.qualityThresholdEnabled = false;
                             qualityThresholdMask.clear();
                             if (!state.enableClip) {
-                                rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
+                                rebuildSurfaceMesh(renderSource, render);
                                 updateGpuMesh(gpu, render);
                             } else {
                                 lastClipKey = ClipCacheKey{false, 999999.0f, glm::vec3(0.0f)};
@@ -1913,25 +1752,6 @@ int main(int argc, char** argv) {
                                        << ", mean " << scaledJacobian.meanValue;
                                 if (computeMs > 0.0) {
                                     status << ", " << computeMs << " ms";
-                                }
-                                if (!state.enableClip &&
-                                    !shouldUseLargeClipPath(document.mesh()) &&
-                                    !gpuClipperAvailable &&
-                                    !clipWarmupInProgress) {
-                                    const meshblock::Mesh* sourceMesh = &document.mesh();
-                                    clipWarmupJob = std::async(std::launch::async, [sourceMesh]() {
-                                        ClipWarmupResult result;
-                                        const auto begin = std::chrono::steady_clock::now();
-                                        result.source = buildRenderSource(
-                                            sourceMesh->positions(),
-                                            sourceMesh->cells(),
-                                            RenderSourceMode::FullClipping);
-                                        const auto end = std::chrono::steady_clock::now();
-                                        result.buildSourceMs = elapsedMs(begin, end);
-                                        return result;
-                                    });
-                                    clipWarmupInProgress = true;
-                                    status << "; preparing clip cache";
                                 }
                                 state.operationStatus = status.str();
                             } catch (const std::exception& e) {
@@ -2133,7 +1953,7 @@ int main(int argc, char** argv) {
                     resetCameraToBounds(state, renderSource.bounds);
                     resetDisplaySettings(state);
                     if ((hasScaledJacobian || hasAspectRatio || hasSkewness) && !renderSource.positions.empty()) {
-                        rebuildRenderMesh(renderSource, ClipPlane{}, render, visibleCells);
+                        rebuildSurfaceMesh(renderSource, render);
                         updateGpuMesh(gpu, render);
                     }
                 }
@@ -2159,58 +1979,9 @@ int main(int argc, char** argv) {
                 : ClipPlane{};
             const ClipCacheKey currentClipKey = makeClipCacheKey(currentClip);
             const std::vector<float>* activeCellScalars = activeQualityDisplayValues();
-            const std::vector<uint8_t>* activeCellMask = refreshQualityThresholdMask();
             if (clipCacheChanged(lastClipKey, currentClipKey)) {
                 try {
-                    if (currentClip.enabled) {
-                        if (activeCellMask != nullptr) {
-                            ensureThresholdClipSource();
-                            rebuildRenderMesh(
-                                clipSource,
-                                currentClip,
-                                render,
-                                visibleCells,
-                                activeCellScalars,
-                                activeCellMask);
-                            updateGpuMesh(gpu, render);
-                        } else if (shouldUseLargeClipPath(document.mesh())) {
-                            if (gpuClipperAvailable) {
-                                destroyGpuClipper(gpuClipper);
-                                gpuClipperAvailable = false;
-                            }
-                            clipSource = {};
-                            rebuildLargeClipRenderMesh(
-                                renderSource,
-                                document.mesh().positions(),
-                                document.mesh().cells(),
-                                currentClip,
-                                render,
-                                activeCellScalars);
-                            updateGpuMesh(gpu, render);
-                        } else {
-                            ensureClipResources(document.mesh(), clipSource, gpuClipper, gpuClipperAvailable);
-                            if (gpuClipperAvailable) {
-                                updateGpuMeshWithClipCompute(gpuClipper, gpu, render, currentClip, activeCellScalars);
-                            } else {
-                                rebuildRenderMesh(clipSource, currentClip, render, visibleCells, activeCellScalars);
-                                updateGpuMesh(gpu, render);
-                            }
-                        }
-                    } else {
-                        if (activeCellMask != nullptr) {
-                            ensureThresholdClipSource();
-                            rebuildRenderMesh(
-                                clipSource,
-                                currentClip,
-                                render,
-                                visibleCells,
-                                activeCellScalars,
-                                activeCellMask);
-                        } else {
-                            rebuildRenderMesh(renderSource, currentClip, render, visibleCells, activeCellScalars);
-                        }
-                        updateGpuMesh(gpu, render);
-                    }
+                    updateVisibleMesh(currentClip, activeCellScalars);
                     lastClipKey = currentClipKey;
                 } catch (const std::exception& e) {
                     state.enableClip = false;
@@ -2295,14 +2066,7 @@ int main(int argc, char** argv) {
             glfwSwapBuffers(window);
         }
 
-        if (clipWarmupInProgress) {
-            try {
-                clipWarmupJob.get();
-            } catch (const std::exception& e) {
-                std::cerr << "Clip cache warmup ended during shutdown: " << e.what() << '\n';
-            }
-            clipWarmupInProgress = false;
-        }
+
 
         destroyGpuMesh(gpu);
         if (gpuClipperAvailable) {

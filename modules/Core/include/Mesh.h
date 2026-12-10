@@ -66,26 +66,17 @@ public:
     void saveMeshFile(const std::string& meshFileName) const;
     void saveBlocks(const std::string& outputDirectory,
                     const std::string& prefix = "block") const;
-    Mesh catmullClarkSubdivideCpu() const;
     Mesh catmullClarkSubdivideGpu() const;
-    Mesh catmullClarkSubdivideCpu(MeshSubdivisionTiming* timing) const;
     Mesh catmullClarkSubdivideGpu(MeshSubdivisionTiming* timing) const;
-    Mesh catmullClarkSubdivideCpu(uint32_t levels, std::vector<MeshSubdivisionTiming>* timings = nullptr) const;
     Mesh catmullClarkSubdivideGpu(uint32_t levels, std::vector<MeshSubdivisionTiming>* timings = nullptr) const;
-    Mesh catmullClarkSubdivideCpu(std::vector<RawMeshBlock> rawBlocks,
-                                  MeshSubdivisionTiming* timing) const;
     Mesh catmullClarkSubdivideGpu(std::vector<RawMeshBlock> rawBlocks,
                                   MeshSubdivisionTiming* timing) const;
     MeshSubdivisionWithBoundary catmullClarkSubdivideGpuWithBoundary(MeshSubdivisionTiming* timing = nullptr) const;
-    Mesh laplacianSmoothCpu(uint32_t iterations = 1,
-                            float lambda = 0.5f,
-                            bool preserveBoundary = true,
-                            MeshSmoothingTiming* timing = nullptr) const;
     Mesh laplacianSmoothGpu(uint32_t iterations = 1,
                             float lambda = 0.5f,
                             bool preserveBoundary = true,
                             MeshSmoothingTiming* timing = nullptr) const;
-    Mesh caeOptimizeCpu(uint32_t iterations = 1,
+    Mesh caeOptimizeGpu(uint32_t iterations = 1,
                         float lambda = 0.5f,
                         bool preserveBoundary = true,
                         MeshSmoothingTiming* timing = nullptr) const;
@@ -105,19 +96,9 @@ private:
     // 1. 根据 ClusteringParams 自动生成 RawMeshBlock。
     // 2. 单 block 且无 ribbon 时直接返回局部细分结果，跳过 global id 合并。
     // 3. 多 block 时逐块构建 TCSR/TCSC 并细分，再按全局 edge/face/cell slot 合并。
-    Mesh catmullClarkSubdivideImpl(bool useGpu,
-                                   MeshSubdivisionTiming* timing,
+    Mesh catmullClarkSubdivideImpl(MeshSubdivisionTiming* timing,
                                    std::vector<RawMeshBlock>* precomputedBlocks = nullptr,
                                    std::vector<std::array<uint32_t, 4>>* boundaryFaces = nullptr) const;
-    Mesh laplacianSmoothImpl(bool useGpu,
-                             uint32_t iterations,
-                             float lambda,
-                             bool preserveBoundary,
-                             MeshSmoothingTiming* timing) const;
-    Mesh caeOptimizeImpl(uint32_t iterations,
-                         float lambda,
-                         bool preserveBoundary,
-                         MeshSmoothingTiming* timing) const;
 };
 
 struct MeshSubdivisionWithBoundary {

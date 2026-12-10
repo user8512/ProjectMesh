@@ -88,7 +88,6 @@ def main():
     parser.add_argument("-k", "--clusters", default="auto", help="Number of clustering blocks or 'auto'.")
     parser.add_argument("--target-cells-per-block", type=int, default=200000)
     parser.add_argument("--single-block-max-cells", type=int, default=2000000)
-    parser.add_argument("--device", choices=["cpu", "gpu"], default="gpu")
     parser.add_argument("--write-subdiv", action="store_true", help="Write final after_subdiv.mesh.")
     parser.add_argument("--write-source", action="store_true", help="Write source.mesh.")
     parser.add_argument("--build-dir", default=None)
@@ -126,7 +125,7 @@ def main():
     detail_path = output_root / "timing_detail.txt"
     build_log_path = output_root / "build.log"
     summary_path = output_root / "summary.json"
-    build_dir = root / (args.build_dir or ("build" if args.device == "gpu" else "build_cpu"))
+    build_dir = root / (args.build_dir or "build")
 
     output_root.mkdir(parents=True, exist_ok=True)
     if not args.keep_output:
@@ -135,7 +134,7 @@ def main():
 
     if not args.skip_build:
         configure_output, configure_wall_ms = timed_run_command(
-            configure_command(root, build_dir, args.device),
+            configure_command(build_dir),
             cwd=root,
             capture=True,
             echo=False,
@@ -171,8 +170,6 @@ def main():
         "--no-subdivide-output",
         "--subdivide-output",
         str(subdiv_mesh),
-        "--subdivide-device",
-        args.device,
         "--subdivision-levels",
         str(args.subdivision_levels),
     ]
@@ -230,7 +227,7 @@ def main():
 
     summary = {
         "input": str(input_path),
-        "device": args.device,
+        "device": "gpu",
         "clusters": args.clusters,
         "target_cells_per_block": args.target_cells_per_block,
         "single_block_max_cells": args.single_block_max_cells,

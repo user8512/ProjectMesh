@@ -112,7 +112,6 @@ def run_case(
     clusters,
     single_block_max_cells,
     target_cells_per_block,
-    device,
     iterations,
     smoothing_lambda,
     move_boundary,
@@ -141,8 +140,6 @@ def run_case(
         "--single-block-max-cells",
         str(single_block_max_cells),
         "--profile-smooth",
-        "--smooth-device",
-        device,
         "--smooth-iterations",
         str(iterations),
         "--smooth-lambda",
@@ -226,7 +223,6 @@ def main():
         description="Compare Laplacian smoothing timing for single-block and blocked paths."
     )
     parser.add_argument("mesh", help="Input .mesh file. Bare names resolve under input/.")
-    parser.add_argument("--device", choices=["cpu", "gpu"], default="gpu")
     parser.add_argument(
         "--blocked-clusters",
         default="32",
@@ -264,7 +260,7 @@ def main():
 
     root = Path(__file__).resolve().parents[1]
     mesh_path = resolve_mesh_path(root, args.mesh)
-    build_dir = root / (args.build_dir or ("build" if args.device == "gpu" else "build_cpu"))
+    build_dir = root / (args.build_dir or "build")
     output_root = (
         Path(args.output_root)
         if args.output_root
@@ -281,7 +277,7 @@ def main():
 
     if not args.skip_build:
         configure_output, configure_wall_ms = timed_run_command(
-            configure_command(root, build_dir, args.device),
+            configure_command(build_dir),
             cwd=root,
             capture=True,
             echo=False,
@@ -315,7 +311,6 @@ def main():
             clusters="1",
             single_block_max_cells=0,
             target_cells_per_block=args.target_cells_per_block,
-            device=args.device,
             iterations=args.smooth_iterations,
             smoothing_lambda=args.smooth_lambda,
             move_boundary=args.smooth_move_boundary,
@@ -332,7 +327,6 @@ def main():
             clusters=args.blocked_clusters,
             single_block_max_cells=args.blocked_single_block_max_cells,
             target_cells_per_block=args.target_cells_per_block,
-            device=args.device,
             iterations=args.smooth_iterations,
             smoothing_lambda=args.smooth_lambda,
             move_boundary=args.smooth_move_boundary,
@@ -353,7 +347,7 @@ def main():
     print(f"  vertices: {mesh_info.get('source_vertices', 0)}")
     print(f"  cells: {mesh_info.get('source_cells', 0)}")
     print("Settings")
-    print(f"  device: {args.device}")
+    print("  device: gpu")
     print(f"  iterations: {args.smooth_iterations}")
     print(f"  lambda: {args.smooth_lambda}")
     print(f"  repeat: {args.repeat}")
@@ -377,7 +371,7 @@ def main():
 
     summary = {
         "input": str(mesh_path),
-        "device": args.device,
+        "device": "gpu",
         "smooth_iterations": args.smooth_iterations,
         "smooth_lambda": args.smooth_lambda,
         "smooth_move_boundary": args.smooth_move_boundary,

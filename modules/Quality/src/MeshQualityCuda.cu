@@ -1,6 +1,7 @@
+#include "MeshQuality.h"
 #include "MeshQualityCuda.cuh"
 
-#include <cuda_runtime.h>
+#include <math_constants.h>
 
 #include <algorithm>
 #include <cmath>
@@ -11,7 +12,9 @@
 namespace meshblock::quality {
 namespace {
 
-constexpr float kDegenerateEdgeEpsilon = 1.0e-14f;
+using namespace device;
+
+enum class Metric { ScaledJacobian, AspectRatio, Skewness };
 
 void checkCuda(cudaError_t error, const char* context) {
     if (error != cudaSuccess) {
@@ -19,124 +22,123 @@ void checkCuda(cudaError_t error, const char* context) {
     }
 }
 
-struct DeviceVec3 {
-    float x;
-    float y;
-    float z;
-};
-
-__device__ DeviceVec3 sub(DeviceVec3 a, DeviceVec3 b) {
-    return DeviceVec3{a.x - b.x, a.y - b.y, a.z - b.z};
-}
-
-__device__ DeviceVec3 cross(DeviceVec3 a, DeviceVec3 b) {
-    return DeviceVec3{
-        a.y * b.z - a.z * b.y,
-        a.z * b.x - a.x * b.z,
-        a.x * b.y - a.y * b.x,
+__device__ float aspectRatio(const DeviceVec3* points, bool& degenerate) {
+    constexpr unsigned int edges[12][2] = {
+        {0, 1}, {1, 2}, {2, 3}, {3, 0},
+        {4, 5}, {5, 6}, {6, 7}, {7, 4},
+        {0, 4}, {1, 5}, {2, 6}, {3, 7},
     };
-}
-
-__device__ float dot(DeviceVec3 a, DeviceVec3 b) {
-    return a.x * b.x + a.y * b.y + a.z * b.z;
-}
-
-__device__ float norm(DeviceVec3 v) {
-    return sqrtf(dot(v, v));
-}
-
-__device__ float clampUnit(float value) {
-    if (value < -1.0f) {
-        return -1.0f;
+    float shortest = CUDART_INF_F;
+    float longest = 0.0f;
+    for (const auto& edge : edges) {
+        const float length = norm(sub(points[edge[1]], points[edge[0]]));
+        shortest = fminf(shortest, length);
+        longest = fmaxf(longest, length);
     }
-    if (value > 1.0f) {
-        return 1.0f;
+    degenerate = shortest <= kDegenerateEdgeEpsilon;
+    return degenerate ? CUDART_INF_F : static_cast<float>(static_cast<double>(longest) / shortest);
+}
+
+__device__ float skewness(const DeviceVec3* points, bool& degenerate) {
+    float value = 0.0f;
+    for (unsigned int corner = 0; corner < 8; ++corner) {
+        DeviceVec3 edges[3];
+        cornerEdges(points, corner, edges);
+        const float lengths[3] = {norm(edges[0]), norm(edges[1]), norm(edges[2])};
+        for (unsigned int a = 0; a < 3; ++a) {
+            for (unsigned int b = a + 1; b < 3; ++b) {
+                const double denom = static_cast<double>(lengths[a]) * lengths[b];
+                if (denom <= kDegenerateEdgeEpsilon) {
+                    degenerate = true;
+                    return 1.0f;
+                }
+                const float cosine = static_cast<float>(dot(edges[a], edges[b]) / denom);
+                value = fmaxf(value, fabsf(clampUnit(cosine)));
+            }
+        }
     }
     return value;
 }
 
-__device__ float scaledJacobianAtCorner(const DeviceVec3* p,
-                                        const unsigned int* neighbors,
-                                        unsigned int corner,
-                                        bool& degenerate) {
-    const unsigned int base = corner * 3u;
-    const DeviceVec3 e0 = sub(p[neighbors[base + 0u]], p[corner]);
-    const DeviceVec3 e1 = sub(p[neighbors[base + 1u]], p[corner]);
-    const DeviceVec3 e2 = sub(p[neighbors[base + 2u]], p[corner]);
-    const float denom = norm(e0) * norm(e1) * norm(e2);
-    if (denom <= kDegenerateEdgeEpsilon) {
-        degenerate = true;
-        return 0.0f;
-    }
-    return clampUnit(dot(cross(e0, e1), e2) / denom);
-}
+struct CellQuality {
+    float value;
+    bool degenerate;
+};
 
-__global__ void scaledJacobianKernel(const DeviceVec3* positions,
-                                     const unsigned int* cells,
-                                     unsigned int cellCount,
-                                     float* values) {
-    constexpr unsigned int kCornerNeighbors[24] = {
-        1, 3, 4,
-        2, 0, 5,
-        3, 1, 6,
-        0, 2, 7,
-        7, 5, 0,
-        4, 6, 1,
-        5, 7, 2,
-        6, 4, 3,
-    };
-
+__global__ void qualityKernel(const DeviceVec3* positions,
+                              const unsigned int* cells,
+                              unsigned int cellCount,
+                              Metric metric,
+                              CellQuality* output) {
     const unsigned int cellId = blockIdx.x * blockDim.x + threadIdx.x;
     if (cellId >= cellCount) {
         return;
     }
 
-    DeviceVec3 p[8];
-    const unsigned int cellBase = cellId * 8u;
-    for (unsigned int i = 0; i < 8u; ++i) {
-        p[i] = positions[cells[cellBase + i]];
+    DeviceVec3 points[8];
+    const std::size_t cellBase = std::size_t(cellId) * 8;
+    for (unsigned int i = 0; i < 8; ++i) {
+        points[i] = positions[cells[cellBase + i]];
     }
 
-    bool degenerate = false;
-    float value = 2.0f;
-    for (unsigned int corner = 0; corner < 8u; ++corner) {
-        value = fminf(value, scaledJacobianAtCorner(p, kCornerNeighbors, corner, degenerate));
+    CellQuality result{};
+    switch (metric) {
+        case Metric::ScaledJacobian:
+            result.value = scaledJacobian(points, result.degenerate);
+            result.degenerate = result.degenerate || fabsf(result.value) <= 1.0e-6f;
+            break;
+        case Metric::AspectRatio:
+            result.value = aspectRatio(points, result.degenerate);
+            break;
+        case Metric::Skewness:
+            result.value = skewness(points, result.degenerate);
+            break;
     }
-    values[cellId] = value == 2.0f ? 0.0f : value;
+    output[cellId] = result;
 }
 
-ScaledJacobianResult summarizeValues(std::vector<float> values) {
-    ScaledJacobianResult result;
-    result.values = std::move(values);
-    result.rawValues = result.values;
-    if (result.values.empty()) {
-        return result;
+float displayScore(float value, Metric metric) {
+    switch (metric) {
+        case Metric::AspectRatio: return std::clamp((5.0f - value) / 4.0f, 0.0f, 1.0f);
+        case Metric::Skewness: return std::clamp(1.0f - value, 0.0f, 1.0f);
+        case Metric::ScaledJacobian: return value;
     }
+    return 0.0f;
+}
 
-    result.minValue = std::numeric_limits<float>::max();
-    result.maxValue = std::numeric_limits<float>::lowest();
+HexQualityResult summarizeValues(const std::vector<CellQuality>& values, Metric metric) {
+    HexQualityResult result;
+    result.values.reserve(values.size());
+    result.rawValues.reserve(values.size());
+    result.minValue = std::numeric_limits<float>::infinity();
+    result.maxValue = -std::numeric_limits<float>::infinity();
     double sum = 0.0;
-    for (float value : result.values) {
-        result.minValue = std::min(result.minValue, value);
-        result.maxValue = std::max(result.maxValue, value);
-        sum += value;
-        if (value < 0.0f) {
-            ++result.invertedCount;
-        }
-        if (std::abs(value) <= 1.0e-6f) {
-            ++result.degenerateCount;
-        }
+    for (const CellQuality& cell : values) {
+        result.rawValues.push_back(cell.value);
+        result.values.push_back(displayScore(cell.value, metric));
+        result.minValue = std::min(result.minValue, cell.value);
+        result.maxValue = std::max(result.maxValue, cell.value);
+        sum += cell.value;
+        result.invertedCount += cell.value < 0.0f;
+        result.degenerateCount += cell.degenerate;
     }
-    result.meanValue = sum / static_cast<double>(result.values.size());
+    result.meanValue = sum / static_cast<double>(values.size());
     return result;
 }
 
-} // namespace
-
-ScaledJacobianResult computeScaledJacobianCuda(const std::vector<Vec3>& positions,
-                                               const std::vector<MeshBlock::Hex>& cells) {
+HexQualityResult computeQualityCuda(const std::vector<Vec3>& positions,
+                                    const std::vector<MeshBlock::Hex>& cells,
+                                    Metric metric) {
     if (cells.empty()) {
         return {};
+    }
+
+    for (const MeshBlock::Hex& cell : cells) {
+        for (uint32_t vertex : cell) {
+            if (vertex >= positions.size()) {
+                throw std::runtime_error("Cell vertex index out of range while computing quality");
+            }
+        }
     }
 
     std::vector<DeviceVec3> packedPositions;
@@ -147,11 +149,11 @@ ScaledJacobianResult computeScaledJacobianCuda(const std::vector<Vec3>& position
 
     DeviceVec3* devicePositions = nullptr;
     unsigned int* deviceCells = nullptr;
-    float* deviceValues = nullptr;
+    CellQuality* deviceValues = nullptr;
 
     const std::size_t positionBytes = packedPositions.size() * sizeof(DeviceVec3);
     const std::size_t cellBytes = cells.size() * sizeof(MeshBlock::Hex);
-    const std::size_t valueBytes = cells.size() * sizeof(float);
+    const std::size_t valueBytes = cells.size() * sizeof(CellQuality);
 
     try {
         checkCuda(cudaMalloc(&devicePositions, positionBytes), "cudaMalloc quality positions");
@@ -165,24 +167,42 @@ ScaledJacobianResult computeScaledJacobianCuda(const std::vector<Vec3>& position
         constexpr unsigned int kBlockSize = 256;
         const unsigned int cellCount = static_cast<unsigned int>(cells.size());
         const unsigned int gridSize = (cellCount + kBlockSize - 1u) / kBlockSize;
-        scaledJacobianKernel<<<gridSize, kBlockSize>>>(devicePositions, deviceCells, cellCount, deviceValues);
-        checkCuda(cudaGetLastError(), "scaled Jacobian kernel launch");
-        checkCuda(cudaDeviceSynchronize(), "scaled Jacobian kernel");
+        qualityKernel<<<gridSize, kBlockSize>>>(devicePositions, deviceCells, cellCount, metric, deviceValues);
+        checkCuda(cudaGetLastError(), "quality kernel launch");
+        checkCuda(cudaDeviceSynchronize(), "quality kernel");
 
-        std::vector<float> values(cells.size(), 0.0f);
+        std::vector<CellQuality> values(cells.size());
         checkCuda(cudaMemcpy(values.data(), deviceValues, valueBytes, cudaMemcpyDeviceToHost),
                   "cudaMemcpy quality values");
 
+        HexQualityResult result = summarizeValues(values, metric);
         cudaFree(deviceValues);
         cudaFree(deviceCells);
         cudaFree(devicePositions);
-        return summarizeValues(std::move(values));
+        return result;
     } catch (...) {
         cudaFree(deviceValues);
         cudaFree(deviceCells);
         cudaFree(devicePositions);
         throw;
     }
+}
+
+} // namespace
+
+ScaledJacobianResult computeScaledJacobianGpu(const std::vector<Vec3>& positions,
+                                              const std::vector<MeshBlock::Hex>& cells) {
+    return computeQualityCuda(positions, cells, Metric::ScaledJacobian);
+}
+
+AspectRatioResult computeAspectRatioGpu(const std::vector<Vec3>& positions,
+                                        const std::vector<MeshBlock::Hex>& cells) {
+    return computeQualityCuda(positions, cells, Metric::AspectRatio);
+}
+
+SkewnessResult computeSkewnessGpu(const std::vector<Vec3>& positions,
+                                  const std::vector<MeshBlock::Hex>& cells) {
+    return computeQualityCuda(positions, cells, Metric::Skewness);
 }
 
 } // namespace meshblock::quality

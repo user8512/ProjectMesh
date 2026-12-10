@@ -291,18 +291,12 @@ def timed_run_command_with_memory(
     return output, elapsed_ms, metrics
 
 
-def configure_command(root, build_dir, device):
+def configure_command(build_dir, build_viewer=None):
     cmd = ["cmake", "-S", ".", "-B", str(build_dir)]
-    if device == "gpu":
-        cmd += [
-            "-DPROJECTMESH_ENABLE_CUDA=ON",
-            "-DCUDAToolkit_ROOT=D:/CUDA",
-            "-DCMAKE_CUDA_ARCHITECTURES=86",
-        ]
-        if (Path("D:/CUDA")).exists():
-            cmd += ["-T", "cuda=D:\\CUDA"]
-    else:
-        cmd += ["-DPROJECTMESH_ENABLE_CUDA=OFF"]
+    if build_viewer is not None:
+        cmd.append(f"-DPROJECTMESH_BUILD_VIEWER={'ON' if build_viewer else 'OFF'}")
+    if not (build_dir / "CMakeCache.txt").exists() and Path("D:/CUDA").exists():
+        cmd += ["-DCUDAToolkit_ROOT=D:/CUDA", "-T", r"cuda=D:\CUDA"]
     return cmd
 
 
@@ -476,12 +470,6 @@ def main():
         help="Use one block in auto mode up to this cell count. Use 0 to always partition by target.",
     )
     parser.add_argument(
-        "--device",
-        choices=["cpu", "gpu"],
-        default="gpu",
-        help="Build/run backend. Defaults to gpu; use --device cpu for the CPU path.",
-    )
-    parser.add_argument(
         "--write-subdiv",
         action="store_true",
         help="Write the subdivided global mesh under output/.",
@@ -580,7 +568,7 @@ def main():
     build_log_path = output_root / "build.log"
     summary_path = output_root / "summary.json"
 
-    build_dir = root / (args.build_dir or ("build" if args.device == "gpu" else "build_cpu"))
+    build_dir = root / (args.build_dir or "build")
 
     output_root.mkdir(parents=True, exist_ok=True)
     if not args.keep_output:
@@ -596,7 +584,7 @@ def main():
 
     if not args.skip_build:
         configure_output, configure_wall_ms = timed_run_command(
-            configure_command(root, build_dir, args.device),
+            configure_command(build_dir),
             cwd=root,
             capture=True,
             echo=False,
@@ -646,8 +634,6 @@ def main():
             str(args.smooth_lambda),
             "--smooth-output",
             str(smooth_mesh),
-            "--smooth-device",
-            args.device,
         ]
         if args.write_smooth:
             cmd += ["--smooth"]
@@ -665,8 +651,6 @@ def main():
         cmd += [
             "--subdivide-output",
             str(subdiv_mesh),
-            "--subdivide-device",
-            args.device,
         ]
 
     if args.profile_memory:
@@ -708,7 +692,7 @@ def main():
 
     summary = {
         "input": str(input_path),
-        "device": args.device,
+        "device": "gpu",
         "note": "GPU mode enables existing CUDA kernels and uses CUDA MeshBlock subdivision when subdivision profiling/output is requested.",
         "clusters": args.clusters,
         "target_cells_per_block": args.target_cells_per_block,

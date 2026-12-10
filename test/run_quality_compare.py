@@ -5,6 +5,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from run_full_pipeline import configure_command
+
 
 METRIC_ALIASES = {
     "Scaled Jacobian": "scaled_jacobian",
@@ -59,28 +61,6 @@ def test_executable(build_dir, config):
         if path.exists():
             return path
     return candidates[0]
-
-
-def configure_command(build_dir, device):
-    cmd = [
-        "cmake",
-        "-S",
-        ".",
-        "-B",
-        str(build_dir),
-        "-DPROJECTMESH_BUILD_VIEWER=OFF",
-    ]
-    if device == "gpu":
-        cmd += [
-            "-DPROJECTMESH_ENABLE_CUDA=ON",
-            "-DCUDAToolkit_ROOT=D:/CUDA",
-            "-DCMAKE_CUDA_ARCHITECTURES=86",
-        ]
-        if Path("D:/CUDA").exists():
-            cmd += ["-T", "cuda=D:\\CUDA"]
-    else:
-        cmd += ["-DPROJECTMESH_ENABLE_CUDA=OFF"]
-    return cmd
 
 
 def parse_quality_compare(output):
@@ -142,13 +122,16 @@ def parse_quality_compare(output):
             continue
 
         diff_match = re.match(
-            r"max raw diff:\s+([0-9.eE+-]+),\s+max display diff:\s+([0-9.eE+-]+)",
+            r"max raw diff:\s+([0-9.eE+-]+|inf),\s+max display diff:\s+([0-9.eE+-]+)",
             stripped,
         )
         if diff_match:
             metrics[current]["max_raw_diff"] = float(diff_match.group(1))
             metrics[current]["max_display_diff"] = float(diff_match.group(2))
 
+    for metric in METRIC_ALIASES.values():
+        if not {"direct", "blocked", "max_raw_diff", "max_display_diff"} <= metrics.get(metric, {}).keys():
+            raise SystemExit(f"Missing CUDA quality comparison results for {metric}")
     return metrics
 
 
@@ -181,12 +164,6 @@ def main():
     )
     parser.add_argument("mesh", help="Input .mesh file. Bare names resolve under input/.")
     parser.add_argument(
-        "--device",
-        choices=["cpu", "gpu"],
-        default="gpu",
-        help="Quality backend to use. GPU accelerates Scaled Jacobian when CUDA is enabled.",
-    )
-    parser.add_argument(
         "--clusters",
         default="32",
         help="Cluster count for the blocked path. Use auto for ClusteringParams auto mode.",
@@ -205,7 +182,7 @@ def main():
     parser.add_argument(
         "--build-dir",
         default=None,
-        help="CMake build directory. Defaults to build for gpu and build_cpu for cpu.",
+        help="CMake build directory. Defaults to build.",
     )
     parser.add_argument("--config", default="Release", help="CMake config for multi-config generators.")
     parser.add_argument("--skip-build", action="store_true", help="Skip CMake configure/build.")
@@ -218,12 +195,12 @@ def main():
 
     root = Path(__file__).resolve().parents[1]
     mesh_path = resolve_mesh_path(root, args.mesh)
-    build_dir = root / (args.build_dir or ("build" if args.device == "gpu" else "build_cpu"))
+    build_dir = root / (args.build_dir or "build")
     output_dir = Path(args.output_dir) if args.output_dir else root / "output" / mesh_path.stem / "quality_compare"
     output_dir.mkdir(parents=True, exist_ok=True)
 
     if not args.skip_build:
-        run_command(configure_command(build_dir, args.device), cwd=root)
+        run_command(configure_command(build_dir, build_viewer=False), cwd=root)
         run_command(
             [
                 "cmake",
@@ -253,8 +230,6 @@ def main():
                 str(output_dir / "blocks"),
                 args.clusters,
                 "--quality-compare",
-                "--quality-device",
-                args.device,
                 "--target-cells-per-block",
                 args.target_cells_per_block,
                 "--single-block-max-cells",
@@ -276,7 +251,7 @@ def main():
 
     summary = {
         "mesh": str(mesh_path),
-        "device": args.device,
+        "device": "gpu",
         "clusters": args.clusters,
         "target_cells_per_block": int(args.target_cells_per_block),
         "single_block_max_cells": int(args.single_block_max_cells),

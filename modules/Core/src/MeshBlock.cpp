@@ -1,10 +1,7 @@
 #include "MeshBlock.h"
-#include "configure.h"
 
-#ifdef PROJECTMESH_ENABLE_CUDA
 #include "MeshBlockConnectivityCuda.cuh"
 #include "MeshBlockCuda.cuh"
-#endif
 
 #include <algorithm>
 #include <fstream>
@@ -13,198 +10,9 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 
 namespace meshblock {
 namespace {
-
-// 六面体的 6 个面，每个面用 4 个局部顶点编号表示。
-// 该顺序会影响 face->edge 和 cell->face 中保存的方向符号。
-constexpr uint32_t HEX_FACES[6][4] = {
-    {0, 3, 2, 1},
-    {4, 5, 6, 7},
-    {0, 1, 5, 4},
-    {1, 2, 6, 5},
-    {2, 3, 7, 6},
-    {3, 0, 4, 7}
-};
-
-// 无向边 key：较小顶点放前，保证同一条边只有一个全局 id。
-struct EdgeKey {
-    uint32_t v0 = 0;
-    uint32_t v1 = 0;
-
-    bool operator==(const EdgeKey& other) const {
-        return v0 == other.v0 && v1 == other.v1;
-    }
-};
-
-// 无向面 key：排序后的 4 个顶点编号用于合并共享面。
-struct FaceKey {
-    std::array<uint32_t, 4> v{};
-
-    bool operator==(const FaceKey& other) const {
-        return v == other.v;
-    }
-};
-
-struct EdgeKeyHash {
-    std::size_t operator()(const EdgeKey& key) const {
-        return (std::size_t(key.v0) << 32) ^ std::size_t(key.v1);
-    }
-};
-
-struct FaceKeyHash {
-    std::size_t operator()(const FaceKey& key) const {
-        std::size_t h = 1469598103934665603ull;
-        for (uint32_t x : key.v) {
-            h ^= std::size_t(x);
-            h *= 1099511628211ull;
-        }
-        return h;
-    }
-};
-
-struct FaceRecord {
-    uint32_t id = 0;
-    std::array<uint32_t, 4> orientedVerts{};
-};
-
-#ifdef PROJECTMESH_ENABLE_CUDA
-constexpr std::size_t CUDA_CENTROID_MIN_CELLS = 1000000;
-constexpr std::size_t CUDA_CONNECTIVITY_MIN_CELLS = 1;
-#endif
-
-// TCSRView/TCSRStorage 用于把 top-down 关系转置成 bottom-up 关系。
-// indices 中的正负号表示局部方向，转置时保留符号。
-struct TCSRView {
-    uint32_t nrows = 0;
-    uint32_t ncols = 0;
-    const std::vector<uint32_t>* offsets = nullptr;
-    const std::vector<MeshBlock::EncodedIndex>* indices = nullptr;
-};
-
-struct TCSRStorage {
-    std::vector<uint32_t> offsets;
-    std::vector<MeshBlock::EncodedIndex> indices;
-};
-
-EdgeKey makeEdgeKey(uint32_t a, uint32_t b) {
-    return a < b ? EdgeKey{a, b} : EdgeKey{b, a};
-}
-
-FaceKey makeFaceKey(std::array<uint32_t, 4> face) {
-    std::sort(face.begin(), face.end());
-    return FaceKey{face};
-}
-
-bool sameOrientedQuad(const std::array<uint32_t, 4>& a,
-                      const std::array<uint32_t, 4>& b) {
-    for (uint32_t shift = 0; shift < 4; ++shift) {
-        bool ok = true;
-        for (uint32_t i = 0; i < 4; ++i) {
-            if (a[i] != b[(i + shift) % 4]) {
-                ok = false;
-                break;
-            }
-        }
-        if (ok) return true;
-    }
-    return false;
-}
-
-// 判断两个四边形是否方向相反。共享面正常情况下应当相反。
-bool reversedOrientedQuad(const std::array<uint32_t, 4>& a,
-                          const std::array<uint32_t, 4>& b) {
-    for (uint32_t shift = 0; shift < 4; ++shift) {
-        bool ok = true;
-        for (uint32_t i = 0; i < 4; ++i) {
-            if (a[i] != b[(shift + 4 - i) % 4]) {
-                ok = false;
-                break;
-            }
-        }
-        if (ok) return true;
-    }
-    return false;
-}
-
-bool hasDuplicateVerts(const MeshBlock::Hex& hex) {
-    auto sorted = hex;
-    std::sort(sorted.begin(), sorted.end());
-    return std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end();
-}
-
-Vec3 computeLocalHexCentroid(const std::vector<Vec3>& verts, const MeshBlock::Hex& cell) {
-    Vec3 centroid = Vec3::Zero();
-    for (uint32_t v : cell) {
-        if (v >= verts.size()) {
-            throw std::runtime_error("Hexahedra vertex index out of range");
-        }
-        centroid += verts[v];
-    }
-    return centroid / 8.0;
-}
-
-std::vector<Vec3> computeLocalHexCentroids(
-    const std::vector<Vec3>& verts,
-    const std::vector<MeshBlock::Hex>& cells) {
-#ifdef PROJECTMESH_ENABLE_CUDA
-    if (cells.size() >= CUDA_CENTROID_MIN_CELLS) {
-        return computeHexCentroidsCuda(verts, cells);
-    }
-#endif
-
-    std::vector<Vec3> centroids;
-    centroids.reserve(cells.size());
-    for (const MeshBlock::Hex& cell : cells) {
-        centroids.push_back(computeLocalHexCentroid(verts, cell));
-    }
-    return centroids;
-}
-
-// 根据 offset 生成每行元素个数数组，便于后续 GPU 或调试端直接读取。
-void fillNumsFromOffsets(const std::vector<uint32_t>& offsets,
-                         std::vector<uint32_t>& nums) {
-    nums.clear();
-    if (offsets.empty()) return;
-    nums.reserve(offsets.size() - 1);
-    for (std::size_t i = 0; i + 1 < offsets.size(); ++i) {
-        nums.push_back(offsets[i + 1] - offsets[i]);
-    }
-}
-
-// 通用 CSR 转置。输入 row -> signed col，输出 col -> signed row。
-TCSRStorage transposeTCSR(const TCSRView& src) {
-    TCSRStorage dst;
-    dst.offsets.assign(std::size_t(src.ncols) + 1, 0);
-    dst.indices.resize(src.indices->size());
-
-    for (MeshBlock::EncodedIndex encoded : *src.indices) {
-        const uint32_t col = MeshBlock::decodeIndex(encoded);
-        if (col >= src.ncols) {
-            throw std::runtime_error("TCSR transpose found an out-of-range column index");
-        }
-        ++dst.offsets[std::size_t(col) + 1];
-    }
-
-    for (std::size_t i = 1; i < dst.offsets.size(); ++i) {
-        dst.offsets[i] += dst.offsets[i - 1];
-    }
-
-    std::vector<uint32_t> cursor = dst.offsets;
-    for (uint32_t row = 0; row < src.nrows; ++row) {
-        for (uint32_t p = (*src.offsets)[row]; p < (*src.offsets)[std::size_t(row) + 1]; ++p) {
-            const MeshBlock::EncodedIndex encoded = (*src.indices)[p];
-            const uint32_t col = MeshBlock::decodeIndex(encoded);
-            const bool positive = encoded >= 0;
-            const uint32_t dstPos = cursor[col]++;
-            dst.indices[dstPos] = MeshBlock::encode(row, positive);
-        }
-    }
-
-    return dst;
-}
 
 std::string nextToken(std::istream& in) {
     std::string token;
@@ -220,80 +28,6 @@ uint32_t readCountAfterSectionToken(std::istream& in) {
         throw std::runtime_error("Invalid .mesh section count");
     }
     return static_cast<uint32_t>(count);
-}
-
-void finalizeTcsrTcsc(MeshBlock& block) {
-    fillNumsFromOffsets(block.edgeVertsOffset, block.edgeNums);
-    fillNumsFromOffsets(block.faceEdgesOffset, block.faceEdgesNums);
-    fillNumsFromOffsets(block.cellFacesOffset, block.cellFacesNums);
-
-    TCSRStorage edgeFaceStorage = transposeTCSR(TCSRView{
-        static_cast<uint32_t>(block.faceEdgesOffset.size() - 1),
-        static_cast<uint32_t>(block.edgeVerts.size()),
-        &block.faceEdgesOffset,
-        &block.faceEdges
-    });
-    block.edgeFacesOffset = std::move(edgeFaceStorage.offsets);
-    block.edgeFaces = std::move(edgeFaceStorage.indices);
-
-    TCSRStorage faceCellStorage = transposeTCSR(TCSRView{
-        static_cast<uint32_t>(block.cellFacesOffset.size() - 1),
-        static_cast<uint32_t>(block.faceEdgesOffset.size() - 1),
-        &block.cellFacesOffset,
-        &block.cellFaces
-    });
-    block.faceCellsOffset = std::move(faceCellStorage.offsets);
-    block.faceCells = std::move(faceCellStorage.indices);
-
-    block.vertEdgesOffset.assign(block.vertsPos.size() + 1, 0);
-    for (uint32_t e = 0; e < block.edgeVerts.size(); ++e) {
-        ++block.vertEdgesOffset[std::size_t(block.edgeVerts[e][0]) + 1];
-        ++block.vertEdgesOffset[std::size_t(block.edgeVerts[e][1]) + 1];
-    }
-    for (std::size_t i = 1; i < block.vertEdgesOffset.size(); ++i) {
-        block.vertEdgesOffset[i] += block.vertEdgesOffset[i - 1];
-    }
-
-    block.vertEdges.resize(block.edgeVerts.size() * 2);
-    std::vector<uint32_t> cursor = block.vertEdgesOffset;
-    for (uint32_t e = 0; e < block.edgeVerts.size(); ++e) {
-        const uint32_t v0 = block.edgeVerts[e][0];
-        const uint32_t v1 = block.edgeVerts[e][1];
-        block.vertEdges[cursor[v0]++] = MeshBlock::encode(e, true);
-        block.vertEdges[cursor[v1]++] = MeshBlock::encode(e, false);
-    }
-
-    fillNumsFromOffsets(block.vertEdgesOffset, block.vertEdgesNums);
-    fillNumsFromOffsets(block.edgeFacesOffset, block.edgeFacesNums);
-    fillNumsFromOffsets(block.faceCellsOffset, block.faceCellsNums);
-
-    block.faceOnSurf.assign(block.faceEdgesOffset.size() - 1, false);
-    for (uint32_t f = 0; f < block.faceOnSurf.size(); ++f) {
-        const uint32_t incidentCells = block.faceCellsOffset[f + 1] - block.faceCellsOffset[f];
-        block.faceOnSurf[f] = incidentCells == 1;
-    }
-
-    block.edgeOnSurf.assign(block.edgeVerts.size(), false);
-    for (uint32_t e = 0; e < block.edgeOnSurf.size(); ++e) {
-        for (uint32_t p = block.edgeFacesOffset[e]; p < block.edgeFacesOffset[e + 1]; ++p) {
-            const uint32_t f = MeshBlock::decodeIndex(block.edgeFaces[p]);
-            if (block.faceOnSurf[f]) {
-                block.edgeOnSurf[e] = true;
-                break;
-            }
-        }
-    }
-
-    block.vertOnSurf.assign(block.vertsPos.size(), false);
-    for (uint32_t v = 0; v < block.vertOnSurf.size(); ++v) {
-        for (uint32_t p = block.vertEdgesOffset[v]; p < block.vertEdgesOffset[v + 1]; ++p) {
-            const uint32_t e = MeshBlock::decodeIndex(block.vertEdges[p]);
-            if (block.edgeOnSurf[e]) {
-                block.vertOnSurf[v] = true;
-                break;
-            }
-        }
-    }
 }
 
 } // namespace
@@ -429,7 +163,7 @@ void MeshBlock::saveCellLabelsFile(const std::string& labelFileName) const {
 }
 
 void MeshBlock::buildFromHexes(std::vector<Vec3> verts, std::vector<Hex> hexes) {
-    std::vector<Vec3> centroids = computeLocalHexCentroids(verts, hexes);
+    std::vector<Vec3> centroids = computeHexCentroidsCuda(verts, hexes);
     buildFromHexes(std::move(verts), std::move(hexes), std::move(centroids));
 }
 
@@ -453,20 +187,12 @@ void MeshBlock::buildFromHexes(std::vector<Vec3> verts,
         globalCellIds[c] = c;
     }
 
-#ifdef PROJECTMESH_ENABLE_CUDA
-    if (cellVerts.size() >= CUDA_CONNECTIVITY_MIN_CELLS) {
-        buildConnectivityCuda(*this);
-    } else
-#endif
-    {
-        buildConnectivityCpuHash();
-    }
+    buildConnectivityCuda(*this);
 }
 
 void MeshBlock::buildFromHexesForGpuCompute(std::vector<Vec3> verts,
                                             std::vector<Hex> hexes,
                                             std::vector<Vec3> centroids) {
-#ifdef PROJECTMESH_ENABLE_CUDA
     clear();
     vertsPos = std::move(verts);
     cellVerts = std::move(hexes);
@@ -485,21 +211,17 @@ void MeshBlock::buildFromHexesForGpuCompute(std::vector<Vec3> verts,
     }
 
     buildConnectivityCuda(*this, false);
-#else
-    buildFromHexes(std::move(verts), std::move(hexes), std::move(centroids));
-#endif
 }
 
 void MeshBlock::buildFromHexesForGpuComputeDirect(std::vector<Vec3> verts,
                                                   std::vector<Hex> hexes) {
-    std::vector<Vec3> centroids = computeLocalHexCentroids(verts, hexes);
+    std::vector<Vec3> centroids = computeHexCentroidsCuda(verts, hexes);
     buildFromHexesForGpuComputeDirect(std::move(verts), std::move(hexes), std::move(centroids));
 }
 
 void MeshBlock::buildFromHexesForGpuComputeDirect(std::vector<Vec3> verts,
                                                   std::vector<Hex> hexes,
                                                   std::vector<Vec3> centroids) {
-#ifdef PROJECTMESH_ENABLE_CUDA
     clear();
     vertsPos = std::move(verts);
     cellVerts = std::move(hexes);
@@ -510,99 +232,6 @@ void MeshBlock::buildFromHexesForGpuComputeDirect(std::vector<Vec3> verts,
     coreCellCount = static_cast<uint32_t>(cellVerts.size());
 
     buildConnectivityCuda(*this, false);
-#else
-    buildFromHexes(std::move(verts), std::move(hexes), std::move(centroids));
-    globalVertIds.clear();
-    globalCellIds.clear();
-#endif
-}
-
-void MeshBlock::buildConnectivityCpuHash() {
-    std::unordered_map<FaceKey, FaceRecord, FaceKeyHash> faceMap;
-    std::unordered_map<EdgeKey, uint32_t, EdgeKeyHash> edgeMap;
-    faceMap.reserve(cellVerts.size() * 6);
-    edgeMap.reserve(cellVerts.size() * 12);
-
-    cellFacesOffset.reserve(cellVerts.size() + 1);
-    cellFacesOffset.push_back(0);
-    faceEdgesOffset.push_back(0);
-
-    for (uint32_t c = 0; c < cellVerts.size(); ++c) {
-        const Hex& hex = cellVerts[c];
-        if (hasDuplicateVerts(hex)) {
-            ++duplicateCellVerts;
-        }
-
-        for (uint32_t lf = 0; lf < 6; ++lf) {
-            std::array<uint32_t, 4> currentFace = {
-                hex[HEX_FACES[lf][0]],
-                hex[HEX_FACES[lf][1]],
-                hex[HEX_FACES[lf][2]],
-                hex[HEX_FACES[lf][3]]
-            };
-
-            for (uint32_t v : currentFace) {
-                if (v >= vertsPos.size()) {
-                    throw std::runtime_error("Hexahedra vertex index out of range");
-                }
-            }
-
-            const FaceKey faceKey = makeFaceKey(currentFace);
-            auto faceIt = faceMap.find(faceKey);
-            uint32_t faceId = 0;
-            bool facePositive = true;
-
-            if (faceIt == faceMap.end()) {
-                faceId = static_cast<uint32_t>(faceMap.size());
-                faceMap.emplace(faceKey, FaceRecord{faceId, currentFace});
-
-                for (uint32_t le = 0; le < 4; ++le) {
-                    const uint32_t a = currentFace[le];
-                    const uint32_t b = currentFace[(le + 1) % 4];
-                    const EdgeKey edgeKey = makeEdgeKey(a, b);
-                    auto edgeIt = edgeMap.find(edgeKey);
-                    uint32_t edgeId = 0;
-
-                    if (edgeIt == edgeMap.end()) {
-                        edgeId = static_cast<uint32_t>(edgeVerts.size());
-                        edgeMap.emplace(edgeKey, edgeId);
-                        edgeVerts.push_back({edgeKey.v0, edgeKey.v1});
-                    } else {
-                        edgeId = edgeIt->second;
-                    }
-
-                    const bool edgePositive = edgeKey.v0 == a && edgeKey.v1 == b;
-                    faceEdges.push_back(encode(edgeId, edgePositive));
-                }
-
-                faceEdgesOffset.push_back(static_cast<uint32_t>(faceEdges.size()));
-            } else {
-                faceId = faceIt->second.id;
-                const auto& canonicalFace = faceIt->second.orientedVerts;
-                if (sameOrientedQuad(currentFace, canonicalFace)) {
-                    facePositive = true;
-                    ++sharedFaceOrientationConflicts;
-                } else if (reversedOrientedQuad(currentFace, canonicalFace)) {
-                    facePositive = false;
-                } else {
-                    facePositive = true;
-                    ++invalidFaceOrientation;
-                }
-            }
-
-            cellFaces.push_back(encode(faceId, facePositive));
-        }
-
-        cellFacesOffset.push_back(static_cast<uint32_t>(cellFaces.size()));
-    }
-
-    edgeVertsOffset.reserve(edgeVerts.size() + 1);
-    edgeVertsOffset.push_back(0);
-    for (std::size_t e = 0; e < edgeVerts.size(); ++e) {
-        edgeVertsOffset.push_back(static_cast<uint32_t>((e + 1) * 2));
-    }
-
-    finalizeTcsrTcsc(*this);
 }
 
 MeshBlockStats MeshBlock::stats() const {

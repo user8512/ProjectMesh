@@ -145,7 +145,6 @@ def main():
         description="Run CAE_Optimize and quantify before/after quality changes."
     )
     parser.add_argument("mesh", help="Input .mesh file. Bare names resolve under input/.")
-    parser.add_argument("--device", choices=["cpu", "gpu"], default="gpu", help="Build and quality backend.")
     parser.add_argument("--clusters", default="32", help="Cluster count for CAE optimization.")
     parser.add_argument("--target-cells-per-block", type=int, default=200000)
     parser.add_argument("--single-block-max-cells", type=int, default=0)
@@ -163,7 +162,7 @@ def main():
 
     root = Path(__file__).resolve().parents[1]
     mesh_path = resolve_mesh_path(root, args.mesh)
-    build_dir = root / (args.build_dir or ("build" if args.device == "gpu" else "build_cpu"))
+    build_dir = root / (args.build_dir or "build")
     output_root = (
         Path(args.output_root)
         if args.output_root
@@ -184,7 +183,7 @@ def main():
 
     if not args.skip_build:
         configure_output, configure_wall_ms = timed_run_command(
-            configure_command(root, build_dir, args.device),
+            configure_command(build_dir),
             cwd=root,
             capture=True,
             echo=False,
@@ -223,8 +222,6 @@ def main():
         str(args.cae_lambda),
         "--cae-output",
         str(optimized_mesh),
-        "--quality-device",
-        args.device,
     ]
     if args.write_cae:
         cmd += ["--cae-optimize"]

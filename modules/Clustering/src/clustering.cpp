@@ -1,8 +1,6 @@
 #include "clustering.h"
 
-#ifdef PROJECTMESH_ENABLE_CUDA
 #include "MeshBlockCuda.cuh"
-#endif
 
 #include <algorithm>
 #include <array>
@@ -117,10 +115,6 @@ struct VertexCellAdjacency {
     std::vector<uint32_t> cells;
 };
 
-#ifdef PROJECTMESH_ENABLE_CUDA
-constexpr std::size_t CUDA_CENTROID_MIN_CELLS = 1000000;
-#endif
-
 std::vector<WorkRange> makeWorkRanges(uint32_t itemCount, uint32_t workerCount) {
     if (itemCount == 0 || workerCount == 0) {
         return {};
@@ -216,53 +210,6 @@ MeshBlock buildMeshBlockFromRaw(RawMeshBlock raw,
     return block;
 }
 
-Vec3 computeHexCentroid(const std::vector<Vec3>& verts, const MeshBlock::Hex& cell) {
-    Vec3 centroid = Vec3::Zero();
-    for (uint32_t v : cell) {
-        centroid += verts[v];
-    }
-    return centroid / 8.0;
-}
-
-// 涓烘瘡涓?cell 棰勮绠椾綋蹇冦€傚悗缁?AABB tree 鍙搷浣?cell id 鍜屼綋蹇冦€?
-std::vector<Vec3> computeCellCentroids(const std::vector<Vec3>& verts,
-                                       const std::vector<MeshBlock::Hex>& cells) {
-#ifdef PROJECTMESH_ENABLE_CUDA
-    if (cells.size() >= CUDA_CENTROID_MIN_CELLS) {
-        return computeHexCentroidsCuda(verts, cells);
-    }
-#endif
-
-    std::vector<Vec3> centroids(cells.size());
-    const uint32_t workerCount = std::min<uint32_t>(
-        std::max(1u, std::thread::hardware_concurrency()),
-        static_cast<uint32_t>((cells.size() + 32767) / 32768));
-    const std::vector<WorkRange> ranges = makeWorkRanges(static_cast<uint32_t>(cells.size()), workerCount);
-    if (ranges.size() <= 1) {
-        for (uint32_t c = 0; c < cells.size(); ++c) {
-            centroids[c] = computeHexCentroid(verts, cells[c]);
-        }
-        return centroids;
-    }
-
-    std::vector<std::thread> workers;
-    workers.reserve(ranges.size() - 1);
-    for (std::size_t i = 1; i < ranges.size(); ++i) {
-        workers.emplace_back([&, i]() {
-            for (uint32_t c = ranges[i].begin; c < ranges[i].end; ++c) {
-                centroids[c] = computeHexCentroid(verts, cells[c]);
-            }
-        });
-    }
-    for (uint32_t c = ranges[0].begin; c < ranges[0].end; ++c) {
-        centroids[c] = computeHexCentroid(verts, cells[c]);
-    }
-    for (std::thread& worker : workers) {
-        worker.join();
-    }
-    return centroids;
-}
-
 RawMeshBlock buildSingleRawMeshBlock(const std::vector<Vec3>& verts,
                                      const std::vector<MeshBlock::Hex>& cells) {
     RawMeshBlock raw;
@@ -270,7 +217,7 @@ RawMeshBlock buildSingleRawMeshBlock(const std::vector<Vec3>& verts,
     raw.coreCellCount = static_cast<uint32_t>(cells.size());
     raw.verts = verts;
     raw.cells = cells;
-    raw.cellCentroids = computeCellCentroids(verts, cells);
+    raw.cellCentroids = computeHexCentroidsCuda(verts, cells);
     raw.globalVertIds.resize(verts.size());
     for (uint32_t v = 0; v < raw.globalVertIds.size(); ++v) {
         raw.globalVertIds[v] = v;
@@ -814,7 +761,7 @@ std::vector<uint32_t> aabbTreePartitionHexes(
     if (clusterCount == 1) {
         return std::vector<uint32_t>(cells.size(), 0);
     }
-    const std::vector<Vec3> centroids = computeCellCentroids(verts, cells);
+    const std::vector<Vec3> centroids = computeHexCentroidsCuda(verts, cells);
     std::vector<uint32_t> labels = aabbTreePartitionCentroids(centroids, clusterCount);
     const std::vector<std::vector<uint32_t>> adjacency = buildCellFaceAdjacency(cells);
     labels = enforceConnectedLabels(std::move(labels), adjacency, clusterCount);
@@ -853,7 +800,7 @@ std::vector<RawMeshBlock> buildClusteredRawMeshBlocks(
     }
 
     const auto centroidsBegin = std::chrono::steady_clock::now();
-    const std::vector<Vec3> centroids = computeCellCentroids(verts, cells);
+    const std::vector<Vec3> centroids = computeHexCentroidsCuda(verts, cells);
     const auto centroidsEnd = std::chrono::steady_clock::now();
 
     const auto partitionBegin = std::chrono::steady_clock::now();
@@ -1017,7 +964,7 @@ ClusteredMeshBlockBuildResult buildClusteredMeshBlocksWithTiming(
     }
 
     const auto centroidsBegin = std::chrono::steady_clock::now();
-    const std::vector<Vec3> centroids = computeCellCentroids(verts, cells);
+    const std::vector<Vec3> centroids = computeHexCentroidsCuda(verts, cells);
     const auto centroidsEnd = std::chrono::steady_clock::now();
     result.timing.computeCellCentroidsMs = elapsedMs(centroidsBegin, centroidsEnd);
 
@@ -1202,7 +1149,7 @@ ClusteredMeshBlockBuildTiming buildClusteredMeshBlocksStreaming(
     }
 
     const auto centroidsBegin = std::chrono::steady_clock::now();
-    const std::vector<Vec3> centroids = computeCellCentroids(verts, cells);
+    const std::vector<Vec3> centroids = computeHexCentroidsCuda(verts, cells);
     const auto centroidsEnd = std::chrono::steady_clock::now();
     timing.computeCellCentroidsMs = elapsedMs(centroidsBegin, centroidsEnd);
 

@@ -68,7 +68,11 @@ std::vector<Vec3> computeHexCentroidsCuda(
     std::vector<CudaHex> hostCells(cells.size());
     for (std::size_t c = 0; c < cells.size(); ++c) {
         for (uint32_t i = 0; i < 8; ++i) {
-            hostCells[c].v[i] = cells[c][i];
+            const uint32_t vertex = cells[c][i];
+            if (vertex >= verts.size()) {
+                throw std::runtime_error("Hexahedra vertex index out of range");
+            }
+            hostCells[c].v[i] = vertex;
         }
     }
 
