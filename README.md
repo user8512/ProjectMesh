@@ -1,5 +1,7 @@
 # ProjectMesh
 
+`CPU` 分支是保留原有 CPU 计算路径的备份分支。
+
 ProjectMesh 是一个面向六面体体网格的 C++/CUDA 原型项目。当前代码的主表示是完整网格的“点坐标 + 六面体顶点索引”；`MeshBlock`、TCSR/TCSC 和分块结构只在细分等计算阶段临时构建。
 
 当前点坐标统一使用 `Vec3 = Eigen::Vector3f`，即每个顶点为 `3 * float`，用于降低大规模网格的主机/GPU 内存占用。
