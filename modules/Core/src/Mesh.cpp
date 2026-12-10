@@ -52,12 +52,12 @@ uint32_t readCountAfterSectionToken(std::istream& in) {
     return static_cast<uint32_t>(std::stoul(nextToken(in)));
 }
 
-void readMeshFileRaw(const std::string& meshFileName,
+void readMeshFileRaw(const std::filesystem::path& meshFileName,
                      std::vector<Vec3>& verts,
                      std::vector<MeshBlock::Hex>& hexes) {
     std::ifstream in(meshFileName);
     if (!in) {
-        throw std::runtime_error("Failed to open mesh file: " + meshFileName);
+        throw std::runtime_error("Failed to open mesh file: " + meshFileName.u8string());
     }
 
     verts.clear();
@@ -104,12 +104,12 @@ void readMeshFileRaw(const std::string& meshFileName,
     }
 }
 
-void saveMeshFileRaw(const std::string& meshFileName,
+void saveMeshFileRaw(const std::filesystem::path& meshFileName,
                      const std::vector<Vec3>& verts,
                      const std::vector<MeshBlock::Hex>& hexes) {
     std::ofstream out(meshFileName);
     if (!out) {
-        throw std::runtime_error("Failed to open mesh file for writing: " + meshFileName);
+        throw std::runtime_error("Failed to open mesh file for writing: " + meshFileName.u8string());
     }
 
     out << "MeshVersionFormatted 1\n";
@@ -871,7 +871,7 @@ MeshBlock buildSingleMeshBlockForSmoothing(const std::vector<Vec3>& verts,
 
 } // namespace
 
-Mesh::Mesh(const std::string& meshFileName, const ClusteringParams& params) {
+Mesh::Mesh(const std::filesystem::path& meshFileName, const ClusteringParams& params) {
     loadMeshFile(meshFileName, params);
 }
 
@@ -888,7 +888,7 @@ void Mesh::clear() {
     globalSubdivisionIndex.reset();
 }
 
-void Mesh::loadMeshFile(const std::string& meshFileName, const ClusteringParams& params) {
+void Mesh::loadMeshFile(const std::filesystem::path& meshFileName, const ClusteringParams& params) {
     clear();
 
     // source 保存完整输入网格；blocks 保存 AABB 分割后的局部块。
@@ -913,7 +913,7 @@ double Mesh::precomputeGlobalIds() {
     return elapsedMs(begin, std::chrono::steady_clock::now());
 }
 
-void Mesh::saveMeshFile(const std::string& meshFileName) const {
+void Mesh::saveMeshFile(const std::filesystem::path& meshFileName) const {
     saveMeshFileRaw(meshFileName, verts, hexes);
 }
 

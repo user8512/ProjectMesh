@@ -29,6 +29,7 @@ public:
     uint32_t subdivisionLevel() const { return currentState.subdivisionLevel; }
 
     bool canUndo() const { return undoState.has_value(); }
+    const MeshDocumentState* previousState() const { return undoState ? &*undoState : nullptr; }
     const std::string& undoLabel() const { return lastUndoLabel; }
 
     void replaceCurrent(MeshDocumentState nextState, std::string undoLabel);

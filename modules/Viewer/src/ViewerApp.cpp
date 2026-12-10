@@ -11,8 +11,10 @@
 #include "Mesh.h"
 #include "MeshDocument.h"
 #include "MeshQuality.h"
+#include "QualityStatistics.h"
 
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <imgui_impl_glfw.h>
 #include <imgui_impl_opengl3.h>
 
@@ -40,9 +42,11 @@
 #include <future>
 #include <iomanip>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -58,14 +62,18 @@ namespace {
 
 using meshblock::MeshBlock;
 using meshblock::Vec3;
+using namespace meshblock::quality;
 using namespace meshblock::viewer;
 
-enum class QualityMetric {
-    None,
-    ScaledJacobian,
-    AspectRatio,
-    Skewness,
+constexpr std::array qualityMetrics{
+    QualityMetric::ScaledJacobian,
+    QualityMetric::Skewness,
+    QualityMetric::AspectRatio,
 };
+constexpr char subdivisionUndoLabel[] = "Subdiv";
+constexpr char meshWindowTitle[] = "网格###Mesh";
+constexpr char histogramWindowTitle[] = "质量直方图###Quality histogram";
+constexpr char subdivisionQualityWindowTitle[] = "细分质量对比###Subdivision quality";
 
 struct Camera {
     glm::vec3 target = glm::vec3(0.0f);
@@ -101,8 +109,13 @@ struct ViewerState {
     bool qualityThresholdEnabled = false;
     float qualityThreshold = 0.5f;
     bool smoothBoundary = false;
-    std::string operationStatus = "Ready";
+    std::string operationStatus = "就绪";
 };
+
+void reportViewerError(std::string& status, std::string message, const std::exception& error) {
+    status = std::move(message);
+    std::cerr << status << " | " << error.what() << '\n';
+}
 
 struct ClipCacheKey {
     bool enabled = false;
@@ -123,6 +136,8 @@ struct SubdivisionJobResult {
     std::size_t sourceVertexCount = 0;
     std::size_t sourceCellCount = 0;
     double subdivideWallMs = 0.0;
+    QualityMetric parentMetric = QualityMetric::None;
+    float parentThreshold = 0.0f;
 };
 
 struct SmoothingJobResult {
@@ -219,6 +234,16 @@ void resetDisplaySettings(ViewerState& state) {
     state.qualityThreshold = 0.5f;
 }
 
+const char* qualityMetricName(QualityMetric metric) {
+    switch (metric) {
+    case QualityMetric::ScaledJacobian: return "归一化 Jacobian";
+    case QualityMetric::AspectRatio: return "长宽比";
+    case QualityMetric::Skewness: return "偏斜度";
+    case QualityMetric::None: return "选择指标";
+    }
+    return "选择指标";
+}
+
 float defaultQualityThreshold(QualityMetric metric) {
     switch (metric) {
     case QualityMetric::AspectRatio:
@@ -232,16 +257,91 @@ float defaultQualityThreshold(QualityMetric metric) {
     }
 }
 
-bool isWorseThanQualityThreshold(QualityMetric metric, float rawValue, float threshold) {
+HexQualityResult computeQuality(QualityMetric metric, const meshblock::Mesh& mesh) {
     switch (metric) {
     case QualityMetric::ScaledJacobian:
-        return rawValue < threshold;
+        return computeScaledJacobianGpu(mesh.positions(), mesh.cells());
     case QualityMetric::AspectRatio:
+        return computeAspectRatioGpu(mesh.positions(), mesh.cells());
     case QualityMetric::Skewness:
-        return rawValue > threshold;
+        return computeSkewnessGpu(mesh.positions(), mesh.cells());
     case QualityMetric::None:
-    default:
-        return false;
+        break;
+    }
+    throw std::invalid_argument("Select a quality metric");
+}
+
+double qualityPercent(std::size_t count, std::size_t total) {
+    return total == 0 ? 0.0 : 100.0 * static_cast<double>(count) / total;
+}
+
+double histogramPeak(const QualityHistogram& histogram) {
+    return qualityPercent(*std::max_element(histogram.bins.begin(), histogram.bins.end()), histogram.sampleCount);
+}
+
+void placeQualityWindow(float width, float height, float topMargin) {
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    const float availableWidth = std::max(1.0f, viewport->WorkSize.x - 24.0f);
+    const float availableHeight = std::max(1.0f, viewport->WorkSize.y - topMargin - 12.0f);
+    ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + viewport->WorkSize.x - 12.0f,
+                                   viewport->WorkPos.y + topMargin),
+                            ImGuiCond_FirstUseEver, ImVec2(1.0f, 0.0f));
+    ImGui::SetNextWindowSize(ImVec2(std::min(width, availableWidth), std::min(height, availableHeight)),
+                             ImGuiCond_FirstUseEver);
+}
+
+void drawQualityHistogram(const char* label, const QualityHistogram& histogram,
+                          std::optional<float> threshold, double peak,
+                          bool summarizeInTitle = false) {
+    const double lowQualityPercent = qualityPercent(histogram.lowQualityCount, histogram.sampleCount);
+    if (summarizeInTitle && threshold) {
+        ImGui::TextWrapped("%s（%zu个样本），低质量样本：%zu（%.2f%%）",
+                           label, histogram.sampleCount, histogram.lowQualityCount, lowQualityPercent);
+    } else {
+        ImGui::Text("%s（%zu 个样本）", label, histogram.sampleCount);
+    }
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    const ImVec2 size(std::max(1.0f, ImGui::GetContentRegionAvail().x), 100.0f);
+    ImGui::PushID(label);
+    ImGui::InvisibleButton("##plot", size);
+    ImGui::PopID();
+    const bool hovered = ImGui::IsItemHovered();
+    const float barWidth = size.x / QualityHistogram::binCount;
+    const auto hoverBin = hovered
+        ? static_cast<std::size_t>(std::clamp((ImGui::GetIO().MousePos.x - origin.x) / barWidth,
+                                            0.0f, static_cast<float>(QualityHistogram::binCount - 1)))
+        : QualityHistogram::binCount;
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    const float bottom = origin.y + size.y;
+    draw->AddRectFilled(origin, ImVec2(origin.x + size.x, bottom), ImGui::GetColorU32(ImGuiCol_FrameBg));
+    for (std::size_t index = 0; index < histogram.bins.size(); ++index) {
+        const float x = origin.x + static_cast<float>(index) * barWidth;
+        const double percent = qualityPercent(histogram.bins[index], histogram.sampleCount);
+        const float barHeight = size.y * static_cast<float>(percent / peak);
+        if (barHeight > 0.0f) {
+            draw->AddRectFilled(ImVec2(x, bottom - barHeight), ImVec2(x + barWidth, bottom),
+                                ImGui::GetColorU32(index == hoverBin ? ImGuiCol_PlotHistogramHovered
+                                                                    : ImGuiCol_PlotHistogram));
+        }
+    }
+    if (threshold && *threshold >= histogram.lower && *threshold <= histogram.upper) {
+        const float x = origin.x + size.x * static_cast<float>((*threshold - histogram.lower) /
+                                                              (histogram.upper - histogram.lower));
+        draw->AddLine(ImVec2(x, origin.y), ImVec2(x, bottom), IM_COL32(255, 125, 125, 255), 2.0f);
+    }
+    if (hovered) {
+        const auto count = histogram.bins[hoverBin];
+        ImGui::SetTooltip("[%.5g, %.5g%s\n%zu 个样本（%.2f%%）",
+                          histogram.binEdge(hoverBin), histogram.binEdge(hoverBin + 1),
+                          hoverBin + 1 == histogram.bins.size() ? "]" : ")", count,
+                          qualityPercent(count, histogram.sampleCount));
+    }
+    if (!summarizeInTitle && threshold) {
+        ImGui::Text("低质量样本：%zu（%.2f%%）", histogram.lowQualityCount, lowQualityPercent);
+    }
+    if (histogram.nonFiniteCount || histogram.belowRange || histogram.aboveRange) {
+        ImGui::TextWrapped("图外样本：非有限值 %zu，低于范围 %zu，高于范围 %zu",
+                           histogram.nonFiniteCount, histogram.belowRange, histogram.aboveRange);
     }
 }
 
@@ -422,13 +522,6 @@ bool hasFileExtension(const std::string& path) {
 std::string withPngExtension(std::string path) {
     if (!path.empty() && !hasFileExtension(path)) {
         path += ".png";
-    }
-    return path;
-}
-
-std::string withMeshExtension(std::string path) {
-    if (!path.empty() && !hasFileExtension(path)) {
-        path += ".mesh";
     }
     return path;
 }
@@ -620,43 +713,95 @@ void appendViewerRebuildTimingLog(const std::string& logPath,
     out << "  viewer cache total:   " << timing.totalMs << " ms\n";
 }
 
-std::string chooseImportMeshFile() {
+std::filesystem::path chooseMeshFile(bool save) {
 #ifdef _WIN32
-    std::array<char, 4096> fileName{};
-    OPENFILENAMEA ofn{};
+    std::array<wchar_t, 4096> fileName{};
+    OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.lpstrFile = fileName.data();
     ofn.nMaxFile = static_cast<DWORD>(fileName.size());
-    ofn.lpstrFilter = "Mesh files (*.mesh)\0*.mesh\0All files (*.*)\0*.*\0";
+    ofn.lpstrFilter = L"网格文件 (*.mesh)\0*.mesh\0所有文件 (*.*)\0*.*\0";
     ofn.nFilterIndex = 1;
-    ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    if (GetOpenFileNameA(&ofn) != FALSE) {
-        return fileName.data();
+    ofn.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (save) {
+        ofn.lpstrTitle = L"导出网格";
+        ofn.lpstrDefExt = L"mesh";
+        ofn.Flags |= OFN_OVERWRITEPROMPT;
+        if (GetSaveFileNameW(&ofn) != FALSE) {
+            std::filesystem::path path(fileName.data());
+            if (!path.has_extension()) {
+                path += L".mesh";
+            }
+            return path;
+        }
+    } else {
+        ofn.lpstrTitle = L"导入网格";
+        ofn.Flags |= OFN_FILEMUSTEXIST;
+        if (GetOpenFileNameW(&ofn) != FALSE) {
+            return fileName.data();
+        }
     }
-    return {};
-#else
-    return {};
 #endif
+    return {};
 }
 
-std::string chooseExportMeshFile() {
+void configureViewerFont() {
+    ImGuiIO& io = ImGui::GetIO();
+    std::vector<std::filesystem::path> fontPaths;
 #ifdef _WIN32
-    std::array<char, 4096> fileName{};
-    OPENFILENAMEA ofn{};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.lpstrFile = fileName.data();
-    ofn.nMaxFile = static_cast<DWORD>(fileName.size());
-    ofn.lpstrFilter = "Mesh files (*.mesh)\0*.mesh\0All files (*.*)\0*.*\0";
-    ofn.lpstrDefExt = "mesh";
-    ofn.nFilterIndex = 1;
-    ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    if (GetSaveFileNameA(&ofn) != FALSE) {
-        return withMeshExtension(fileName.data());
+    std::array<wchar_t, MAX_PATH> windowsDirectory{};
+    const auto length = GetWindowsDirectoryW(windowsDirectory.data(), static_cast<UINT>(windowsDirectory.size()));
+    if (length > 0 && length < windowsDirectory.size()) {
+        const auto fonts = std::filesystem::path(windowsDirectory.data()) / L"Fonts";
+        fontPaths = {fonts / L"msyh.ttc", fonts / L"Deng.ttf", fonts / L"simsun.ttc"};
     }
-    return {};
+#elif defined(__APPLE__)
+    fontPaths = {"/System/Library/Fonts/PingFang.ttc",
+                 "/System/Library/Fonts/Supplemental/Songti.ttc"};
 #else
-    return {};
+    fontPaths = {"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                 "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+                 "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"};
 #endif
+    static ImVector<ImWchar> glyphs;
+    if (glyphs.empty()) {
+        ImFontGlyphRangesBuilder builder;
+        builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
+        builder.AddText("轴阈…→");
+        builder.BuildRanges(&glyphs);
+    }
+    for (const auto& path : fontPaths) {
+        std::error_code error;
+        if (std::filesystem::is_regular_file(path, error)) {
+            // The bundled ImGui uses stb_truetype, which requires a font with TrueType or CFF outlines.
+            if (ImFont* font = io.Fonts->AddFontFromFileTTF(path.u8string().c_str(), 26.0f, nullptr, glyphs.Data)) {
+                io.FontDefault = font;
+                return;
+            }
+        }
+    }
+    io.FontGlobalScale = 2.0f;
+    std::cerr << "未找到可用的中文字体。\n";
+}
+
+void loadViewerWindowSettings() {
+    if (const char* path = ImGui::GetIO().IniFilename) {
+        ImGui::LoadIniSettingsFromDisk(path);
+    }
+    const auto inheritLayout = [](const char* previousName, const char* localizedName) {
+        const auto* previous = ImGui::FindWindowSettingsByID(ImHashStr(previousName));
+        if (previous && !ImGui::FindWindowSettingsByID(ImHashStr(localizedName))) {
+            const ImGuiWindowSettings layout = *previous;
+            auto* translated = ImGui::CreateNewWindowSettings(localizedName);
+            translated->Pos = layout.Pos;
+            translated->Size = layout.Size;
+            translated->Collapsed = layout.Collapsed;
+            translated->WantApply = true;
+        }
+    };
+    inheritLayout("Mesh", meshWindowTitle);
+    inheritLayout("Quality histogram", histogramWindowTitle);
+    inheritLayout("Subdivision quality", subdivisionQualityWindowTitle);
 }
 
 void updateCameraFromInput(GLFWwindow* window, ViewerState& state, float viewportWidth, float viewportHeight) {
@@ -924,7 +1069,7 @@ void main() {
 } // namespace
 
 int main(int argc, char** argv) {
-    std::string currentMeshPath;
+    std::filesystem::path currentMeshPath;
     const auto hasArgument = [&](const std::string& argument) {
         for (int i = 1; i < argc; ++i) {
             if (argv[i] != nullptr && argument == argv[i]) {
@@ -961,7 +1106,7 @@ int main(int argc, char** argv) {
                 ? meshblock::workbench::MeshDocument()
                 : meshblock::workbench::MeshDocument(
                     meshblock::Mesh(currentMeshPath, viewerClusteringParams()),
-                    currentMeshPath);
+                    currentMeshPath.u8string());
         RenderSource renderSource = currentMeshPath.empty()
             ? RenderSource{}
             : buildRenderSource(
@@ -1023,7 +1168,7 @@ int main(int argc, char** argv) {
             glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
         }
 
-        GLFWwindow* window = glfwCreateWindow(1280, 800, "ProjectMesh Viewer", nullptr, nullptr);
+        GLFWwindow* window = glfwCreateWindow(1280, 800, "ProjectMesh 网格查看器", nullptr, nullptr);
         if (!window) {
             glfwTerminate();
             throw std::runtime_error("Failed to create GLFW window");
@@ -1039,7 +1184,7 @@ int main(int argc, char** argv) {
         }
 
         ViewerState state;
-        state.operationStatus = currentMeshPath.empty() ? "No mesh loaded" : "Ready";
+        state.operationStatus = currentMeshPath.empty() ? "尚未加载网格" : "就绪";
         if (!currentMeshPath.empty()) {
             resetCameraToBounds(state, renderSource.bounds);
         }
@@ -1048,7 +1193,8 @@ int main(int argc, char** argv) {
 
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
-        ImGui::GetIO().FontGlobalScale = 2.0f;
+        configureViewerFont();
+        loadViewerWindowSettings();
         ImGui::StyleColorsDark();
         ImGui_ImplGlfw_InitForOpenGL(window, true);
         ImGui_ImplOpenGL3_Init("#version 450");
@@ -1071,6 +1217,45 @@ int main(int argc, char** argv) {
         bool hasAspectRatio = false;
         bool hasSkewness = false;
         std::vector<uint32_t> qualityThresholdMask;
+        bool showQualityHistogram = false;
+        QualityMetric histogramMetric = QualityMetric::None;
+        std::optional<float> histogramThreshold;
+        QualityHistogram histogram;
+
+        using ParentQualityValues = std::array<std::vector<float>, qualityMetrics.size()>;
+        ParentQualityValues pendingParentQuality;
+        ParentQualityValues parentQuality;
+        bool showSubdivisionQuality = false;
+        QualityMetric subdivisionMetric = QualityMetric::ScaledJacobian;
+        float subdivisionThreshold = defaultQualityThreshold(subdivisionMetric);
+        std::optional<SubdivisionQualityComparison> subdivisionComparison;
+        std::string subdivisionQualityError;
+
+        auto qualityCacheEntry = [&](QualityMetric metric) -> std::pair<HexQualityResult&, bool&> {
+            switch (metric) {
+            case QualityMetric::ScaledJacobian: return {scaledJacobian, hasScaledJacobian};
+            case QualityMetric::AspectRatio: return {aspectRatio, hasAspectRatio};
+            case QualityMetric::Skewness: return {skewness, hasSkewness};
+            case QualityMetric::None: break;
+            }
+            throw std::invalid_argument("Select a quality metric");
+        };
+
+        auto ensureQualityResult = [&](QualityMetric metric) -> const HexQualityResult& {
+            auto [result, available] = qualityCacheEntry(metric);
+            if (!available) {
+                result = computeQuality(metric, document.mesh());
+                available = true;
+            }
+            return result;
+        };
+
+        auto clearSubdivisionQuality = [&]() {
+            parentQuality = {};
+            showSubdivisionQuality = false;
+            subdivisionComparison.reset();
+            subdivisionQualityError.clear();
+        };
 
         auto clearQualityCache = [&]() {
             scaledJacobian = {};
@@ -1081,38 +1266,23 @@ int main(int argc, char** argv) {
             hasSkewness = false;
             qualityThresholdMask.clear();
             state.qualityThresholdEnabled = false;
+            histogramMetric = QualityMetric::None;
         };
 
         auto activeQualityRawValues = [&]() -> const std::vector<float>* {
-            if (!state.qualityEnabled) {
+            if (!state.qualityEnabled || state.activeQualityMetric == QualityMetric::None) {
                 return nullptr;
             }
-            if (state.activeQualityMetric == QualityMetric::ScaledJacobian && hasScaledJacobian) {
-                return &scaledJacobian.rawValues;
-            }
-            if (state.activeQualityMetric == QualityMetric::AspectRatio && hasAspectRatio) {
-                return &aspectRatio.rawValues;
-            }
-            if (state.activeQualityMetric == QualityMetric::Skewness && hasSkewness) {
-                return &skewness.rawValues;
-            }
-            return nullptr;
+            const auto [result, available] = qualityCacheEntry(state.activeQualityMetric);
+            return available ? &result.rawValues : nullptr;
         };
 
         auto activeQualityDisplayValues = [&]() -> const std::vector<float>* {
-            if (!state.qualityEnabled) {
+            if (!state.qualityEnabled || state.activeQualityMetric == QualityMetric::None) {
                 return nullptr;
             }
-            if (state.activeQualityMetric == QualityMetric::ScaledJacobian && hasScaledJacobian) {
-                return &scaledJacobian.values;
-            }
-            if (state.activeQualityMetric == QualityMetric::AspectRatio && hasAspectRatio) {
-                return &aspectRatio.values;
-            }
-            if (state.activeQualityMetric == QualityMetric::Skewness && hasSkewness) {
-                return &skewness.values;
-            }
-            return nullptr;
+            const auto [result, available] = qualityCacheEntry(state.activeQualityMetric);
+            return available ? &result.values : nullptr;
         };
 
         auto refreshQualityThresholdMask = [&]() -> const std::vector<uint32_t>* {
@@ -1234,7 +1404,13 @@ int main(int argc, char** argv) {
                             std::move(jobResult.subdivided.mesh),
                             document.path(),
                             document.subdivisionLevel() + 1},
-                        "Subdiv");
+                        subdivisionUndoLabel);
+                    clearSubdivisionQuality();
+                    parentQuality.swap(pendingParentQuality);
+                    subdivisionMetric = jobResult.parentMetric == QualityMetric::None
+                        ? QualityMetric::ScaledJacobian : jobResult.parentMetric;
+                    subdivisionThreshold = jobResult.parentMetric == QualityMetric::None
+                        ? defaultQualityThreshold(subdivisionMetric) : jobResult.parentThreshold;
                     clearQualityCache();
                     state.qualityEnabled = false;
                     state.activeQualityMetric = QualityMetric::None;
@@ -1253,7 +1429,7 @@ int main(int argc, char** argv) {
                         &boundaryFaces);
                     appendViewerRebuildTimingLog(logPath, viewerTiming);
                     state.operationStatus =
-                        "Subdivision complete: " + std::to_string(jobResult.timing.totalMs) + " ms";
+                        "细分完成，耗时 " + std::to_string(jobResult.timing.totalMs) + " ms";
                 } catch (const std::exception& e) {
                     if (gpu.vao == 0) {
                         try {
@@ -1271,9 +1447,9 @@ int main(int argc, char** argv) {
                             std::cerr << "Failed to restore render caches: " << rebuildError.what() << '\n';
                         }
                     }
-                    state.operationStatus = std::string("Subdivision failed: ") + e.what();
-                    std::cerr << state.operationStatus << '\n';
+                    reportViewerError(state.operationStatus, "细分失败", e);
                 }
+                pendingParentQuality = {};
                 subdivisionInProgress = false;
             }
 
@@ -1301,6 +1477,7 @@ int main(int argc, char** argv) {
                             document.path(),
                             currentLevel},
                         undoLabel);
+                    clearSubdivisionQuality();
                     clearQualityCache();
                     state.qualityEnabled = false;
                     state.activeQualityMetric = QualityMetric::None;
@@ -1322,7 +1499,7 @@ int main(int argc, char** argv) {
                         viewerTiming,
                         jobResult.qualityOptimize ? "Viewer post-cae-optimize" : "Viewer post-laplacian");
                     state.operationStatus =
-                        std::string(jobResult.qualityOptimize ? "CAE optimize complete: " : "Laplacian complete: ") +
+                        std::string(jobResult.qualityOptimize ? "CAE 优化完成，耗时 " : "Laplacian 平滑完成，耗时 ") +
                         std::to_string(jobResult.timing.totalMs) + " ms";
                 } catch (const std::exception& e) {
                     if (gpu.vao == 0) {
@@ -1341,38 +1518,37 @@ int main(int argc, char** argv) {
                             std::cerr << "Failed to restore render caches: " << rebuildError.what() << '\n';
                         }
                     }
-                    state.operationStatus = std::string("Optimization failed: ") + e.what();
-                    std::cerr << state.operationStatus << '\n';
+                    reportViewerError(state.operationStatus, "优化失败", e);
                 }
                 smoothingInProgress = false;
             }
 
             if (state.showStats) {
-                ImGui::Begin("Mesh", &state.showStats);
+                ImGui::Begin(meshWindowTitle, &state.showStats);
                 const bool hasMesh = !document.mesh().positions().empty() && !document.mesh().cells().empty();
                 const bool operationBusy = subdivisionInProgress || smoothingInProgress;
-                ImGui::Text("File: %s", hasMesh ? document.path().c_str() : "(none)");
-                ImGui::Text("Subdivision level: %u", document.subdivisionLevel());
-                ImGui::Text("Vertices: %zu", document.mesh().positions().size());
-                ImGui::Text("Hex cells: %zu", document.mesh().cells().size());
-                ImGui::Text("Visible cells: %u", render.visibleCells);
-                ImGui::Text("Visible faces: %u", render.boundaryFaces);
+                ImGui::Text("文件：%s", hasMesh ? document.path().c_str() : "无");
+                ImGui::Text("细分级别：%u", document.subdivisionLevel());
+                ImGui::Text("顶点数：%zu", document.mesh().positions().size());
+                ImGui::Text("六面体单元数：%zu", document.mesh().cells().size());
+                ImGui::Text("可见单元数：%u", render.visibleCells);
+                ImGui::Text("可见面数：%u", render.boundaryFaces);
                 int editedClusterBlocks = guiClusterBlocks;
                 ImGui::SetNextItemWidth(120.0f);
-                if (ImGui::InputInt("Cluster blocks", &editedClusterBlocks)) {
+                if (ImGui::InputInt("分块数", &editedClusterBlocks)) {
                     guiClusterBlocks = std::max(1, editedClusterBlocks);
                     if (hasMesh) {
                         document.mesh().setClusteringParams(viewerClusteringParams());
                     }
                 }
                 ImGui::SameLine();
-                ImGui::Checkbox("Smooth surface", &state.smoothBoundary);
+                ImGui::Checkbox("平滑外表面", &state.smoothBoundary);
                 ImGui::Separator();
                 if (operationBusy) {
                     ImGui::BeginDisabled();
                 }
-                if (ImGui::Button("Import")) {
-                    const std::string path = chooseImportMeshFile();
+                if (ImGui::Button("导入")) {
+                    const auto path = chooseMeshFile(false);
                     if (!path.empty()) {
                         try {
                             meshblock::Mesh imported(path, viewerClusteringParams());
@@ -1393,8 +1569,9 @@ int main(int argc, char** argv) {
                                 gpuClipper,
                                 gpuClipperAvailable);
                             document.replaceCurrent(
-                                meshblock::workbench::MeshDocumentState{std::move(imported), path, 0},
+                                meshblock::workbench::MeshDocumentState{std::move(imported), path.u8string(), 0},
                                 "Import");
+                            clearSubdivisionQuality();
                             clearQualityCache();
                             state.qualityEnabled = false;
                             state.activeQualityMetric = QualityMetric::None;
@@ -1406,10 +1583,9 @@ int main(int argc, char** argv) {
                             state.lockClipPlane = false;
                             gpu = uploadRenderMesh(render);
                             lastClipKey = makeClipCacheKey(ClipPlane{});
-                            state.operationStatus = "Imported mesh";
+                            state.operationStatus = "网格已导入";
                         } catch (const std::exception& e) {
-                            state.operationStatus = std::string("Import failed: ") + e.what();
-                            std::cerr << state.operationStatus << '\n';
+                            reportViewerError(state.operationStatus, "导入失败，请检查网格文件", e);
                         }
                     }
                 }
@@ -1420,15 +1596,14 @@ int main(int argc, char** argv) {
                 if (!hasMesh || subdivisionInProgress || smoothingInProgress) {
                     ImGui::BeginDisabled();
                 }
-                if (ImGui::Button("Export")) {
-                    const std::string path = chooseExportMeshFile();
+                if (ImGui::Button("导出")) {
+                    const auto path = chooseMeshFile(true);
                     if (!path.empty()) {
                         try {
                             document.mesh().saveMeshFile(path);
-                            state.operationStatus = "Exported mesh";
+                            state.operationStatus = "网格已导出";
                         } catch (const std::exception& e) {
-                            state.operationStatus = std::string("Export failed: ") + e.what();
-                            std::cerr << state.operationStatus << '\n';
+                            reportViewerError(state.operationStatus, "导出失败，请检查目标路径", e);
                         }
                     }
                 }
@@ -1440,10 +1615,11 @@ int main(int argc, char** argv) {
                 if (undoDisabled) {
                     ImGui::BeginDisabled();
                 }
-                if (ImGui::Button("Undo")) {
+                if (ImGui::Button("撤销")) {
                     try {
                         const std::string undoLabel = document.undoLabel();
                         if (document.undo()) {
+                            clearSubdivisionQuality();
                             clearQualityCache();
                             state.qualityEnabled = false;
                             state.activeQualityMetric = QualityMetric::None;
@@ -1470,11 +1646,10 @@ int main(int argc, char** argv) {
                                     gpuClipperAvailable,
                                     lastClipKey);
                             }
-                            state.operationStatus = "Undo complete";
+                            state.operationStatus = "已撤销上一步操作";
                         }
                     } catch (const std::exception& e) {
-                        state.operationStatus = std::string("Undo failed: ") + e.what();
-                        std::cerr << state.operationStatus << '\n';
+                        reportViewerError(state.operationStatus, "撤销失败", e);
                     }
                 }
                 if (undoDisabled) {
@@ -1485,7 +1660,7 @@ int main(int argc, char** argv) {
                 if (subdivDisabled) {
                     ImGui::BeginDisabled();
                 }
-                if (ImGui::Button("CC_Subdiv")) {
+                if (ImGui::Button("CC 体细分")) {
                     try {
                         const std::size_t sourceVertexCount = document.mesh().positions().size();
                         const std::size_t sourceCellCount = document.mesh().cells().size();
@@ -1495,6 +1670,14 @@ int main(int argc, char** argv) {
                         }
                         state.enableClip = false;
                         state.lockClipPlane = false;
+                        const QualityMetric parentMetric = state.activeQualityMetric;
+                        const float parentThreshold = state.qualityThreshold;
+                        for (std::size_t index = 0; index < qualityMetrics.size(); ++index) {
+                            auto [result, available] = qualityCacheEntry(qualityMetrics[index]);
+                            if (available) {
+                                pendingParentQuality[index] = std::move(result.rawValues);
+                            }
+                        }
                         clearQualityCache();
                         state.qualityEnabled = false;
                         state.activeQualityMetric = QualityMetric::None;
@@ -1507,10 +1690,12 @@ int main(int argc, char** argv) {
                         const meshblock::Mesh* sourceMesh = &document.mesh();
                         subdivisionJob = std::async(
                             std::launch::async,
-                            [sourceMesh, sourceVertexCount, sourceCellCount]() {
+                            [sourceMesh, sourceVertexCount, sourceCellCount, parentMetric, parentThreshold]() {
                                 SubdivisionJobResult result;
                                 result.sourceVertexCount = sourceVertexCount;
                                 result.sourceCellCount = sourceCellCount;
+                                result.parentMetric = parentMetric;
+                                result.parentThreshold = parentThreshold;
                                 const auto subdivideBegin = std::chrono::steady_clock::now();
                                 result.subdivided =
                                     sourceMesh->catmullClarkSubdivideGpuWithBoundary(&result.timing);
@@ -1521,8 +1706,9 @@ int main(int argc, char** argv) {
                                 return result;
                             });
                         subdivisionInProgress = true;
-                        state.operationStatus = "Subdividing...";
+                        state.operationStatus = "正在细分…";
                     } catch (const std::exception& e) {
+                        pendingParentQuality = {};
                         if (gpu.vao == 0) {
                             try {
                                 rebuildViewerCaches(
@@ -1539,12 +1725,11 @@ int main(int argc, char** argv) {
                                 std::cerr << "Failed to restore render caches: " << rebuildError.what() << '\n';
                             }
                         }
-                        state.operationStatus = std::string("Subdivision failed: ") + e.what();
-                        std::cerr << state.operationStatus << '\n';
+                        reportViewerError(state.operationStatus, "细分失败", e);
                     }
                 }
                 ImGui::SameLine();
-                if (ImGui::Button("Laplacian")) {
+                if (ImGui::Button("Laplacian 平滑")) {
                     try {
                         const std::size_t sourceVertexCount = document.mesh().positions().size();
                         const std::size_t sourceCellCount = document.mesh().cells().size();
@@ -1592,7 +1777,7 @@ int main(int argc, char** argv) {
                                 return result;
                             });
                         smoothingInProgress = true;
-                        state.operationStatus = "Smoothing...";
+                        state.operationStatus = "正在平滑…";
                     } catch (const std::exception& e) {
                         if (gpu.vao == 0) {
                             try {
@@ -1610,12 +1795,11 @@ int main(int argc, char** argv) {
                                 std::cerr << "Failed to restore render caches: " << rebuildError.what() << '\n';
                             }
                         }
-                        state.operationStatus = std::string("Laplacian failed: ") + e.what();
-                        std::cerr << state.operationStatus << '\n';
+                        reportViewerError(state.operationStatus, "Laplacian 平滑失败", e);
                     }
                 }
                 ImGui::SameLine();
-                if (ImGui::Button("CAE_Optimize")) {
+                if (ImGui::Button("CAE 优化")) {
                     try {
                         const std::size_t sourceVertexCount = document.mesh().positions().size();
                         const std::size_t sourceCellCount = document.mesh().cells().size();
@@ -1664,7 +1848,7 @@ int main(int argc, char** argv) {
                                 return result;
                             });
                         smoothingInProgress = true;
-                        state.operationStatus = "Optimizing...";
+                        state.operationStatus = "正在优化…";
                     } catch (const std::exception& e) {
                         if (gpu.vao == 0) {
                             try {
@@ -1682,8 +1866,7 @@ int main(int argc, char** argv) {
                                 std::cerr << "Failed to restore render caches: " << rebuildError.what() << '\n';
                             }
                         }
-                        state.operationStatus = std::string("CAE optimization failed: ") + e.what();
-                        std::cerr << state.operationStatus << '\n';
+                        reportViewerError(state.operationStatus, "CAE 优化失败", e);
                     }
                 }
                 if (subdivDisabled) {
@@ -1695,7 +1878,7 @@ int main(int argc, char** argv) {
                     ImGui::BeginDisabled();
                 }
                 bool qualityEnabled = state.qualityEnabled;
-                if (ImGui::Checkbox("Quality", &qualityEnabled)) {
+                if (ImGui::Checkbox("质量分析", &qualityEnabled)) {
                     try {
                         state.qualityEnabled = qualityEnabled;
                         if (!state.qualityEnabled) {
@@ -1714,126 +1897,53 @@ int main(int argc, char** argv) {
                         state.activeQualityMetric = QualityMetric::None;
                         state.qualityThresholdEnabled = false;
                         qualityThresholdMask.clear();
-                        state.operationStatus = std::string("Quality failed: ") + e.what();
-                        std::cerr << state.operationStatus << '\n';
+                        reportViewerError(state.operationStatus, "质量显示更新失败", e);
                     }
                 }
                 if (state.qualityEnabled) {
                     ImGui::SameLine();
-                    const char* preview = state.activeQualityMetric == QualityMetric::ScaledJacobian ? "Scaled Jacobian" :
-                        state.activeQualityMetric == QualityMetric::Skewness ? "Skewness" :
-                        state.activeQualityMetric == QualityMetric::AspectRatio ? "Aspect Ratio" :
-                        "Select metric";
                     ImGui::SetNextItemWidth(250.0f);
-                    if (ImGui::BeginCombo("##QualityMetric", preview)) {
-                        if (ImGui::Selectable("Scaled Jacobian",
-                                              state.activeQualityMetric == QualityMetric::ScaledJacobian)) {
-                            try {
-                                double computeMs = 0.0;
-                                if (!hasScaledJacobian) {
-                                    const auto qualityBegin = std::chrono::steady_clock::now();
-                                    scaledJacobian = meshblock::quality::computeScaledJacobianGpu(
-                                        document.mesh().positions(),
-                                        document.mesh().cells());
-                                    const auto qualityEnd = std::chrono::steady_clock::now();
-                                    computeMs = elapsedMs(qualityBegin, qualityEnd);
-                                    hasScaledJacobian = true;
-                                }
-
-                                if (state.activeQualityMetric != QualityMetric::ScaledJacobian) {
-                                    state.qualityThreshold = defaultQualityThreshold(QualityMetric::ScaledJacobian);
-                                }
-                                state.activeQualityMetric = QualityMetric::ScaledJacobian;
-                                applyQualityValues(scaledJacobian.values);
-
-                                std::ostringstream status;
-                                status << "Scaled Jacobian " << (computeMs > 0.0 ? "computed" : "cached")
-                                       << ": min " << scaledJacobian.minValue
-                                       << ", mean " << scaledJacobian.meanValue;
-                                if (computeMs > 0.0) {
-                                    status << ", " << computeMs << " ms";
-                                }
-                                state.operationStatus = status.str();
-                            } catch (const std::exception& e) {
-                                state.activeQualityMetric = QualityMetric::None;
-                                state.operationStatus = std::string("Scaled Jacobian failed: ") + e.what();
-                                std::cerr << state.operationStatus << '\n';
+                    if (ImGui::BeginCombo("##QualityMetric", qualityMetricName(state.activeQualityMetric))) {
+                        for (QualityMetric metric : qualityMetrics) {
+                            const char* name = qualityMetricName(metric);
+                            if (!ImGui::Selectable(name, state.activeQualityMetric == metric)) {
+                                continue;
                             }
-                        }
-                        if (ImGui::Selectable("Skewness", state.activeQualityMetric == QualityMetric::Skewness)) {
                             try {
-                                double computeMs = 0.0;
-                                if (!hasSkewness) {
-                                    const auto qualityBegin = std::chrono::steady_clock::now();
-                                    skewness = meshblock::quality::computeSkewnessGpu(
-                                        document.mesh().positions(),
-                                        document.mesh().cells());
-                                    const auto qualityEnd = std::chrono::steady_clock::now();
-                                    computeMs = elapsedMs(qualityBegin, qualityEnd);
-                                    hasSkewness = true;
-                                }
+                                const bool cached = qualityCacheEntry(metric).second;
+                                const auto begin = std::chrono::steady_clock::now();
+                                const auto& result = ensureQualityResult(metric);
+                                const double computeMs = elapsedMs(begin, std::chrono::steady_clock::now());
 
-                                if (state.activeQualityMetric != QualityMetric::Skewness) {
-                                    state.qualityThreshold = defaultQualityThreshold(QualityMetric::Skewness);
+                                if (state.activeQualityMetric != metric) {
+                                    state.qualityThreshold = defaultQualityThreshold(metric);
                                 }
-                                state.activeQualityMetric = QualityMetric::Skewness;
-                                applyQualityValues(skewness.values);
+                                state.activeQualityMetric = metric;
+                                applyQualityValues(result.values);
 
                                 std::ostringstream status;
-                                status << "Skewness " << (computeMs > 0.0 ? "computed" : "cached")
-                                       << ": min " << skewness.minValue
-                                       << ", mean " << skewness.meanValue
-                                       << ", max " << skewness.maxValue;
-                                if (computeMs > 0.0) {
+                                status << name << (cached ? "（已缓存）" : "（已计算）")
+                                       << "：最小值 " << result.minValue << "，平均值 " << result.meanValue;
+                                if (metric != QualityMetric::ScaledJacobian) {
+                                    status << "，最大值 " << result.maxValue;
+                                }
+                                if (!cached) {
                                     status << ", " << computeMs << " ms";
                                 }
                                 state.operationStatus = status.str();
                             } catch (const std::exception& e) {
                                 state.activeQualityMetric = QualityMetric::None;
-                                state.operationStatus = std::string("Skewness failed: ") + e.what();
-                                std::cerr << state.operationStatus << '\n';
-                            }
-                        }
-                        if (ImGui::Selectable("Aspect Ratio",
-                                              state.activeQualityMetric == QualityMetric::AspectRatio)) {
-                            try {
-                                double computeMs = 0.0;
-                                if (!hasAspectRatio) {
-                                    const auto qualityBegin = std::chrono::steady_clock::now();
-                                    aspectRatio = meshblock::quality::computeAspectRatioGpu(
-                                        document.mesh().positions(),
-                                        document.mesh().cells());
-                                    const auto qualityEnd = std::chrono::steady_clock::now();
-                                    computeMs = elapsedMs(qualityBegin, qualityEnd);
-                                    hasAspectRatio = true;
-                                }
-
-                                if (state.activeQualityMetric != QualityMetric::AspectRatio) {
-                                    state.qualityThreshold = defaultQualityThreshold(QualityMetric::AspectRatio);
-                                }
-                                state.activeQualityMetric = QualityMetric::AspectRatio;
-                                applyQualityValues(aspectRatio.values);
-
-                                std::ostringstream status;
-                                status << "Aspect Ratio " << (computeMs > 0.0 ? "computed" : "cached")
-                                       << ": min " << aspectRatio.minValue
-                                       << ", mean " << aspectRatio.meanValue
-                                       << ", max " << aspectRatio.maxValue;
-                                if (computeMs > 0.0) {
-                                    status << ", " << computeMs << " ms";
-                                }
-                                state.operationStatus = status.str();
-                            } catch (const std::exception& e) {
-                                state.activeQualityMetric = QualityMetric::None;
-                                state.operationStatus = std::string("Aspect Ratio failed: ") + e.what();
-                                std::cerr << state.operationStatus << '\n';
+                                reportViewerError(state.operationStatus, std::string(name) + " 计算或显示失败", e);
                             }
                         }
                         ImGui::EndCombo();
                     }
                     if (state.activeQualityMetric != QualityMetric::None && activeQualityRawValues() != nullptr) {
+                        if (ImGui::Button("质量直方图")) {
+                            showQualityHistogram = true;
+                        }
                         bool thresholdEnabled = state.qualityThresholdEnabled;
-                        if (ImGui::Checkbox("Quality threshold", &thresholdEnabled)) {
+                        if (ImGui::Checkbox("质量阈值", &thresholdEnabled)) {
                             try {
                                 state.qualityThresholdEnabled = thresholdEnabled;
                                 const std::vector<float>* values = activeQualityDisplayValues();
@@ -1844,8 +1954,7 @@ int main(int argc, char** argv) {
                             } catch (const std::exception& e) {
                                 state.qualityThresholdEnabled = false;
                                 qualityThresholdMask.clear();
-                                state.operationStatus = std::string("Quality threshold failed: ") + e.what();
-                                std::cerr << state.operationStatus << '\n';
+                                reportViewerError(state.operationStatus, "质量阈值筛选失败", e);
                             }
                         }
                         if (state.qualityThresholdEnabled) {
@@ -1863,11 +1972,15 @@ int main(int argc, char** argv) {
                                     }
                                     lastClipKey = ClipCacheKey{false, 999999.0f, glm::vec3(0.0f)};
                                 } catch (const std::exception& e) {
-                                    state.operationStatus = std::string("Quality threshold failed: ") + e.what();
-                                    std::cerr << state.operationStatus << '\n';
+                                    reportViewerError(state.operationStatus, "质量阈值筛选失败", e);
                                 }
                             }
                         }
+                    }
+                }
+                if (document.previousState() && document.undoLabel() == subdivisionUndoLabel) {
+                    if (ImGui::Button("细分质量对比")) {
+                        showSubdivisionQuality = true;
                     }
                 }
                 if (qualityDisabled) {
@@ -1876,7 +1989,8 @@ int main(int argc, char** argv) {
                 if (state.qualityEnabled &&
                     state.activeQualityMetric == QualityMetric::ScaledJacobian &&
                     hasScaledJacobian) {
-                    ImGui::Text("Scaled Jacobian min %.4f  mean %.4f  inverted %u  degenerate %u",
+                    ImGui::Text("%s 最小值 %.4f  平均值 %.4f  倒置 %u  退化 %u",
+                                qualityMetricName(QualityMetric::ScaledJacobian),
                                 scaledJacobian.minValue,
                                 scaledJacobian.meanValue,
                                 scaledJacobian.invertedCount,
@@ -1885,7 +1999,7 @@ int main(int argc, char** argv) {
                 if (state.qualityEnabled &&
                     state.activeQualityMetric == QualityMetric::Skewness &&
                     hasSkewness) {
-                    ImGui::Text("Skewness min %.4f  mean %.4f  max %.4f  degenerate %u",
+                    ImGui::Text("偏斜度 最小值 %.4f  平均值 %.4f  最大值 %.4f  退化 %u",
                                 skewness.minValue,
                                 skewness.meanValue,
                                 skewness.maxValue,
@@ -1894,22 +2008,22 @@ int main(int argc, char** argv) {
                 if (state.qualityEnabled &&
                     state.activeQualityMetric == QualityMetric::AspectRatio &&
                     hasAspectRatio) {
-                    ImGui::Text("Aspect Ratio min %.4f  mean %.4f  max %.4f  degenerate %u",
+                    ImGui::Text("长宽比 最小值 %.4f  平均值 %.4f  最大值 %.4f  退化 %u",
                                 aspectRatio.minValue,
                                 aspectRatio.meanValue,
                                 aspectRatio.maxValue,
                                 aspectRatio.degenerateCount);
                 }
                 ImGui::Separator();
-                ImGui::Text("Status: %s", state.operationStatus.c_str());
+                ImGui::TextWrapped("状态：%s", state.operationStatus.c_str());
                 ImGui::Separator();
-                ImGui::Checkbox("Surface", &state.showSurface);
+                ImGui::Checkbox("表面", &state.showSurface);
                 ImGui::SameLine();
-                ImGui::Checkbox("Wire", &state.showWireframe);
+                ImGui::Checkbox("线框", &state.showWireframe);
                 if (!hasMesh || operationBusy) {
                     ImGui::BeginDisabled();
                 }
-                if (ImGui::Checkbox("View clip", &state.enableClip)) {
+                if (ImGui::Checkbox("视角剖切", &state.enableClip)) {
                     if (state.enableClip) {
                         state.clipPosition = -1.1f;
                         state.pendingClipPosition = state.clipPosition;
@@ -1922,34 +2036,34 @@ int main(int argc, char** argv) {
                 }
                 if (state.enableClip) {
                     ImGui::SameLine();
-                    if (ImGui::Checkbox("Lock clip plane", &state.lockClipPlane) && state.lockClipPlane) {
+                    if (ImGui::Checkbox("锁定剖切平面", &state.lockClipPlane) && state.lockClipPlane) {
                         state.lockedClipNormal = makeViewClipNormal(state);
                     }
-                    if (ImGui::SliderFloat("Clip position", &state.clipPosition, -1.1f, 1.1f, "%.3f")) {
+                    if (ImGui::SliderFloat("剖切位置", &state.clipPosition, -1.1f, 1.1f, "%.3f")) {
                         state.pendingClipPosition = state.clipPosition;
                     }
                     ImGui::SetNextItemWidth(195.0f);
                     ImGui::InputFloat("##ClipValue", &state.pendingClipPosition, 0.001f, 0.01f, "%.3f");
                     ImGui::SameLine();
-                    if (ImGui::Button("Apply")) {
+                    if (ImGui::Button("应用")) {
                         state.clipPosition = std::clamp(state.pendingClipPosition, -1.1f, 1.1f);
                         state.pendingClipPosition = state.clipPosition;
                     }
                     ImGui::SameLine();
-                    ImGui::TextUnformatted("Clip value");
+                    ImGui::TextUnformatted("精确位置");
                 }
                 if (!hasMesh || operationBusy) {
                     state.enableClip = false;
                     state.lockClipPlane = false;
                     ImGui::EndDisabled();
                 }
-                ImGui::SliderFloat("Line width", &state.lineWidth, 1.0f, 4.0f, "%.1f");
-                ImGui::ColorEdit3("Surface color", glm::value_ptr(state.surfaceColor));
-                ImGui::ColorEdit3("Wire color", glm::value_ptr(state.wireColor));
+                ImGui::SliderFloat("线宽", &state.lineWidth, 1.0f, 4.0f, "%.1f");
+                ImGui::ColorEdit3("表面颜色", glm::value_ptr(state.surfaceColor));
+                ImGui::ColorEdit3("线框颜色", glm::value_ptr(state.wireColor));
                 if (!hasMesh || operationBusy) {
                     ImGui::BeginDisabled();
                 }
-                if (ImGui::Button("Reset")) {
+                if (ImGui::Button("重置")) {
                     resetCameraToBounds(state, renderSource.bounds);
                     resetDisplaySettings(state);
                     if ((hasScaledJacobian || hasAspectRatio || hasSkewness) && !renderSource.positions.empty()) {
@@ -1958,16 +2072,145 @@ int main(int argc, char** argv) {
                     }
                 }
                 ImGui::SameLine();
-                if (ImGui::Button("Screenshot")) {
+                if (ImGui::Button("截图")) {
                     const std::filesystem::path screenshotDirectory =
                         startupDirectory / "output" / "screenshots";
                     pendingScreenshotPath =
                         (screenshotDirectory / ("viewer_screenshot_" + timestampForFileName() + ".png")).string();
                     screenshotPending = true;
-                    state.operationStatus = "Screenshot pending...";
+                    state.operationStatus = "正在截图…";
                 }
                 if (!hasMesh || operationBusy) {
                     ImGui::EndDisabled();
+                }
+                ImGui::End();
+            }
+
+            if (showQualityHistogram) {
+                placeQualityWindow(560.0f, 360.0f, 12.0f);
+                if (ImGui::Begin(histogramWindowTitle, &showQualityHistogram)) {
+                    const auto* values = activeQualityRawValues();
+                    if (values) {
+                        const QualityMetric metric = state.activeQualityMetric;
+                        const auto threshold = std::isfinite(state.qualityThreshold)
+                            ? std::optional<float>{state.qualityThreshold} : std::nullopt;
+                        if (histogramMetric != metric || histogramThreshold != threshold) {
+                            histogram = buildQualityHistogram(metric, *values, threshold);
+                            histogramMetric = metric;
+                            histogramThreshold = threshold;
+                        }
+                        if (threshold) {
+                            ImGui::Text("%s｜低质量判定：%s %.5g", qualityMetricName(metric),
+                                        metric == QualityMetric::ScaledJacobian ? "<" : ">", *threshold);
+                        } else {
+                            ImGui::Text("%s｜请输入有限的质量阈值", qualityMetricName(metric));
+                        }
+                        drawQualityHistogram("全网格", histogram, threshold, std::max(1.0, histogramPeak(histogram)));
+                        const auto& activeResult = qualityCacheEntry(metric).first;
+                        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.45f, 1.0f), "退化单元（%s）：%u（%.2f%%）",
+                                           qualityMetricName(metric), activeResult.degenerateCount,
+                                           qualityPercent(activeResult.degenerateCount, values->size()));
+                        if (hasScaledJacobian) {
+                            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.45f, 1.0f), "含倒置角点的单元：%u（%.2f%%）",
+                                               scaledJacobian.invertedCount,
+                                               qualityPercent(scaledJacobian.invertedCount, values->size()));
+                        } else {
+                            ImGui::TextWrapped("选择%s可检查单元是否含有倒置角点。",
+                                               qualityMetricName(QualityMetric::ScaledJacobian));
+                        }
+                    } else {
+                        ImGui::TextUnformatted("请启用质量分析并选择指标。");
+                    }
+                }
+                ImGui::End();
+            }
+
+            if (showSubdivisionQuality) {
+                placeQualityWindow(580.0f, 720.0f, 64.0f);
+                if (ImGui::Begin(subdivisionQualityWindowTitle, &showSubdivisionQuality)) {
+                    const auto* parent = document.previousState();
+                    if (subdivisionInProgress || smoothingInProgress) {
+                        ImGui::TextUnformatted("正在等待当前网格操作完成。");
+                    } else if (parent && document.undoLabel() == subdivisionUndoLabel) {
+                        ImGui::Text("细分级别：%u → %u", parent->subdivisionLevel, document.subdivisionLevel());
+                        ImGui::SetNextItemWidth(0.5f * ImGui::CalcItemWidth());
+                        if (ImGui::BeginCombo("指标", qualityMetricName(subdivisionMetric))) {
+                            for (QualityMetric metric : qualityMetrics) {
+                                if (ImGui::Selectable(qualityMetricName(metric), subdivisionMetric == metric) &&
+                                    subdivisionMetric != metric) {
+                                    subdivisionMetric = metric;
+                                    subdivisionThreshold = defaultQualityThreshold(metric);
+                                    subdivisionComparison.reset();
+                                    subdivisionQualityError.clear();
+                                }
+                            }
+                            ImGui::EndCombo();
+                        }
+                        ImGui::SameLine();
+                        const bool compareRequested = ImGui::Button("比较父子单元质量");
+                        ImGui::SetNextItemWidth(150.0f);
+                        if (ImGui::InputFloat(subdivisionMetric == QualityMetric::ScaledJacobian
+                                                 ? "低于此值判为低质量##criterion" : "高于此值判为低质量##criterion",
+                                             &subdivisionThreshold, 0.0f, 0.0f, "%.5g")) {
+                            subdivisionComparison.reset();
+                            subdivisionQualityError.clear();
+                        }
+                        if (compareRequested) {
+                            subdivisionQualityError.clear();
+                            try {
+                                if (!std::isfinite(subdivisionThreshold)) {
+                                    throw std::invalid_argument("请输入有限的质量阈值");
+                                }
+                                const auto metricIndex = std::find(qualityMetrics.begin(), qualityMetrics.end(),
+                                                                    subdivisionMetric) - qualityMetrics.begin();
+                                auto& parentValues = parentQuality[metricIndex];
+                                if (parentValues.empty()) {
+                                    parentValues = computeQuality(subdivisionMetric, parent->mesh).rawValues;
+                                }
+                                const auto& childValues = ensureQualityResult(subdivisionMetric).rawValues;
+                                subdivisionComparison = compareSubdivisionQuality(subdivisionMetric, parentValues,
+                                                                                  childValues, subdivisionThreshold);
+                            } catch (const std::exception& e) {
+                                subdivisionComparison.reset();
+                                reportViewerError(subdivisionQualityError, "细分质量对比失败，请检查指标和阈值", e);
+                            }
+                        }
+                        if (!subdivisionQualityError.empty()) {
+                            ImGui::TextWrapped("%s", subdivisionQualityError.c_str());
+                        }
+                        if (subdivisionComparison) {
+                            const auto& comparison = *subdivisionComparison;
+                            const auto total = comparison.parents.sampleCount;
+                            const auto affected = total - comparison.parentsByLowQualityChildCount[0];
+                            ImGui::Text("含低质量子单元的父单元：%zu / %zu（%.2f%%）",
+                                        affected, total, qualityPercent(affected, total));
+                            ImGui::BulletText("细分前已低质：%zu（占全部父单元 %.2f%%）",
+                                              comparison.alreadyLowQualityParents,
+                                              qualityPercent(comparison.alreadyLowQualityParents, total));
+                            ImGui::BulletText("细分前达标：%zu（占全部父单元 %.2f%%）",
+                                              comparison.newlyLowQualityRegions,
+                                              qualityPercent(comparison.newlyLowQualityRegions, total));
+                            if (comparison.unknownParentQualityRegions) {
+                                ImGui::BulletText("父单元质量未知：%zu（占全部父单元 %.2f%%）",
+                                                  comparison.unknownParentQualityRegions,
+                                                  qualityPercent(comparison.unknownParentQualityRegions, total));
+                            }
+                            if (ImGui::TreeNode("每个父单元中的低质量子单元数")) {
+                                for (std::size_t count = 0; count < comparison.parentsByLowQualityChildCount.size(); ++count) {
+                                    const auto parents = comparison.parentsByLowQualityChildCount[count];
+                                    ImGui::Text("%zu / 8（%.1f%%）：%zu 个父单元（%.2f%%）", count,
+                                                qualityPercent(count, 8), parents, qualityPercent(parents, total));
+                                }
+                                ImGui::TreePop();
+                            }
+                            const double peak = std::max({1.0, histogramPeak(comparison.parents),
+                                histogramPeak(comparison.children), histogramPeak(comparison.worstChildren)});
+                            drawQualityHistogram("父单元", comparison.parents, subdivisionThreshold, peak, true);
+                            drawQualityHistogram("全部子单元", comparison.children, subdivisionThreshold, peak, true);
+                            drawQualityHistogram("最差子单元", comparison.worstChildren,
+                                                 subdivisionThreshold, peak, true);
+                        }
+                    }
                 }
                 ImGui::End();
             }
@@ -1987,8 +2230,7 @@ int main(int argc, char** argv) {
                     state.enableClip = false;
                     state.lockClipPlane = false;
                     lastClipKey = makeClipCacheKey(ClipPlane{});
-                    state.operationStatus = std::string("Clip setup failed: ") + e.what();
-                    std::cerr << state.operationStatus << '\n';
+                    reportViewerError(state.operationStatus, "剖切设置失败", e);
                 }
             }
 
@@ -2047,10 +2289,9 @@ int main(int argc, char** argv) {
                 try {
                     drawMeshScene(glm::vec3(1.0f));
                     writeScreenshotPng(pendingScreenshotPath, width, height);
-                    state.operationStatus = "Screenshot saved: " + pendingScreenshotPath;
+                    state.operationStatus = "截图已保存：" + std::filesystem::path(pendingScreenshotPath).u8string();
                 } catch (const std::exception& e) {
-                    state.operationStatus = std::string("Screenshot failed: ") + e.what();
-                    std::cerr << state.operationStatus << '\n';
+                    reportViewerError(state.operationStatus, "截图保存失败", e);
                 }
                 screenshotPending = false;
                 pendingScreenshotPath.clear();

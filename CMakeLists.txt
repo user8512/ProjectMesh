@@ -57,6 +57,8 @@ set(PROJECTMESH_WORKBENCH_SOURCES
 
 set(PROJECTMESH_QUALITY_SOURCES
     modules/Quality/include/MeshQuality.h
+    modules/Quality/include/QualityStatistics.h
+    modules/Quality/src/QualityStatistics.cpp
 )
 
 add_library(meshblock

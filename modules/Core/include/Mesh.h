@@ -5,6 +5,7 @@
 #include "clustering.h"
 
 #include <array>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -55,15 +56,15 @@ struct MeshSmoothingTiming {
 class Mesh {
 public:
     Mesh() = default;
-    explicit Mesh(const std::string& meshFileName, const ClusteringParams& params = {});
+    explicit Mesh(const std::filesystem::path& meshFileName, const ClusteringParams& params = {});
     Mesh(std::vector<Vec3> positions,
          std::vector<MeshBlock::Hex> cells,
          const ClusteringParams& params = {});
 
-    void loadMeshFile(const std::string& meshFileName, const ClusteringParams& params = {});
+    void loadMeshFile(const std::filesystem::path& meshFileName, const ClusteringParams& params = {});
     void setClusteringParams(const ClusteringParams& params);
     double precomputeGlobalIds();
-    void saveMeshFile(const std::string& meshFileName) const;
+    void saveMeshFile(const std::filesystem::path& meshFileName) const;
     void saveBlocks(const std::string& outputDirectory,
                     const std::string& prefix = "block") const;
     Mesh catmullClarkSubdivideGpu() const;

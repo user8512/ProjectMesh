@@ -21,7 +21,7 @@ ProjectMesh 是一个面向六面体体网格的 C++/CUDA 原型项目。当前�
 - 支持六面体体网格 Catmull-Clark 体细分。
 - 支持 CUDA 路径，加速体心计算、局部 TCSR/TCSC 构建、单个 `MeshBlock` 上的细分点计算和子 hex 生成。
 - 支持 OpenGL/ImGui Mesh 工作台：导入 `.mesh`、导出当前网格、对当前网格执行 CC 体细分、Laplacian 平滑和 CAE 质量优化，并在 GUI 中刷新显示。
-- 支持轻量工作台文档状态层：维护当前网格、文件路径、细分级别和一次操作前快照，用于 Import、CC_Subdiv、Laplacian、CAE_Optimize 等编辑操作的单步回退。
+- 支持轻量工作台文档状态层：维护当前网格、文件路径、细分级别和一次操作前快照，用于导入、CC 体细分、Laplacian 平滑、CAE 优化等编辑操作的单步回退。
 - Viewer 中的 Scaled Jacobian、Aspect Ratio 和 Skewness 均由 CUDA 计算，可用于表面着色、剖切着色和阈值过滤。
 - Laplacian 体网格平滑由 CUDA 执行，GUI 默认执行 1 次迭代。
 - 支持面向 CAE 的保守质量优化操作：以 Scaled Jacobian 为接受准则，对候选 Laplacian 位移做局部质量检查和回退，避免接受会降低局部最差质量或导致负 Jacobian 的移动。
@@ -126,7 +126,7 @@ cmake --build build --config Release
 查看器代码拆分为两部分：`ViewerApp` 负责窗口、UI 和绘制循环，`ViewerRender`
 负责准备表面与剖切数据、管理 OpenGL 缓冲，以及执行 GPU 剖切。
 
-`meshblock_viewer` 是当前的基础 Mesh 操作应用。程序通过 `meshblock::workbench::MeshDocument` 维护一个“当前网格” `meshblock::Mesh` 作为唯一数据源，同时记录当前文件路径、细分级别和最近一次可回退操作前的快照；OpenGL 顶点缓冲、可见 cell 缓存和剖切结果都只是从当前网格派生出来的渲染缓存。导入新网格、细分完成或执行 Undo 后，当前网格会被替换，GUI 展示也会同步重建。
+`meshblock_viewer` 是当前的基础 Mesh 操作应用。程序通过 `meshblock::workbench::MeshDocument` 维护一个“当前网格” `meshblock::Mesh` 作为唯一数据源，同时记录当前文件路径、细分级别和最近一次可回退操作前的快照；OpenGL 顶点缓冲、可见 cell 缓存和剖切结果都只是从当前网格派生出来的渲染缓存。导入新网格、细分完成或执行 撤销 后，当前网格会被替换，GUI 展示也会同步重建。
 
 运行示例：
 
@@ -134,7 +134,7 @@ cmake --build build --config Release
 python test\run_viewer.py cow.mesh
 ```
 
-也可以不传 mesh，直接打开空工作台，再在 GUI 中使用 `Import` 导入：
+也可以不传网格文件，直接打开空工作台，再点击 `导入`：
 
 ```powershell
 python test\run_viewer.py
@@ -155,36 +155,39 @@ python test\run_viewer.py cow.mesh --extract-only
 
 当前查看器支持：
 
-- `Import`：弹出 Windows 文件选择窗口，读取 `.mesh` 并覆盖为当前网格。
-- `Export`：弹出 Windows 保存窗口，把当前网格写出为 `.mesh`；未输入扩展名时自动补 `.mesh`。
-- `CC_Subdiv`：在后台 worker 中对当前网格执行一次 `Mesh::catmullClarkSubdivideGpuWithBoundary()`，UI 线程保持响应。GUI 默认使用 `Cluster blocks = 32` 的显式分块数。细分过程中状态栏显示 `Subdividing...`，并暂时禁用会修改文档或剖切缓存的操作；细分成功后结果覆盖为当前网格，保留当前观察角度并在 UI 线程重建渲染缓存。
-- `Laplacian`：在后台 worker 中对当前体网格执行 1 次 Laplacian 平滑，默认 `lambda = 0.5`。该操作保持 cell 拓扑不变，只更新顶点坐标；GUI 使用当前 `Cluster blocks` 分块参数，并把结果覆盖为当前网格。
-- `CAE_Optimize`：在后台 worker 中使用 CUDA 执行 1 次保守质量优化。它以 Laplacian 位移作为候选移动，使用 incident hex 的最小 Scaled Jacobian 做接受准则；若候选移动没有改善局部最差 Scaled Jacobian 或会造成非正质量，则拒绝或回退步长。该操作保持 cell 拓扑不变。
-- `Cluster blocks`：GUI 中的块数输入框，默认 `32`。导入网格和点击 `CC_Subdiv`、`Laplacian`、`CAE_Optimize` 前都会把该值写入当前 `Mesh` 的 `ClusteringParams`；设为 `1` 可测试单块 direct baseline，设为更大值可测试多块流水线。
-- `Smooth surface`：控制 Laplacian/CAE 是否移动外表面顶点。关闭时固定表面，只优化内部顶点；开启时表面也参与移动。
-- `Undo`：执行一次单步回退，恢复最近一次 Import、CC_Subdiv、Laplacian 或 CAE_Optimize 前的 `MeshDocument` 状态；回退后会重建查看器渲染缓存。
+- `导入`：弹出 Windows 文件选择窗口，读取 `.mesh` 并覆盖为当前网格。
+- `导出`：弹出 Windows 保存窗口，把当前网格写出为 `.mesh`；未输入扩展名时自动补 `.mesh`。
+- `CC 体细分`：在后台 worker 中对当前网格执行一次 `Mesh::catmullClarkSubdivideGpuWithBoundary()`，UI 线程保持响应。GUI 默认使用 `分块数 = 32` 的显式分块数。细分过程中状态栏显示 `正在细分…`，并暂时禁用会修改文档或剖切缓存的操作；细分成功后结果覆盖为当前网格，保留当前观察角度并在 UI 线程重建渲染缓存。
+- `Laplacian 平滑`：在后台 worker 中对当前体网格执行 1 次 Laplacian 平滑，默认 `lambda = 0.5`。该操作保持 cell 拓扑不变，只更新顶点坐标；GUI 使用当前 `分块数` 分块参数，并把结果覆盖为当前网格。
+- `CAE 优化`：在后台 worker 中使用 CUDA 执行 1 次保守质量优化。它以 Laplacian 位移作为候选移动，使用 incident hex 的最小 Scaled Jacobian 做接受准则；若候选移动没有改善局部最差 Scaled Jacobian 或会造成非正质量，则拒绝或回退步长。该操作保持 cell 拓扑不变。
+- `分块数`：GUI 中的块数输入框，默认 `32`。导入网格和点击 `CC 体细分`、`Laplacian 平滑`、`CAE 优化` 前都会把该值写入当前 `Mesh` 的 `ClusteringParams`；设为 `1` 可测试单块 direct baseline，设为更大值可测试多块流水线。
+- `平滑外表面`：控制 Laplacian/CAE 是否移动外表面顶点。关闭时固定表面，只优化内部顶点；开启时表面也参与移动。
+- `撤销`：回退到最近一次导入、CC 体细分、Laplacian 平滑或 CAE 优化前的 `MeshDocument` 状态，随后重建查看器渲染缓存。
 - 外表面着色渲染。
 - 边界线框叠加显示。
 - 鼠标左键旋转网格，中键平移视图，右键缩放，滚轮缩放。
 - ImGui 面板显示顶点数、hex 数、可见 cell/face 数，并可切换表面/线框显示、调整线宽和颜色。
-- 视角剖面：`View clip` 根据当前视角方向启用裁剪，`Clip position` 沿视线方向推进平面，只保留完全在平面前方的 hex，并显示被裁开的内部暴露面。
-- 质量分析：勾选 `Quality` 后可在右侧下拉框选择 `Scaled Jacobian`、`Aspect Ratio` 或 `Skewness`。只勾选 `Quality` 而未选择指标时不会计算。当前网格未改变时会缓存计算结果；Import、CC_Subdiv、Laplacian、CAE_Optimize、Undo 后清空质量缓存。选择指标后可勾选 `Quality threshold` 并输入阈值，Viewer 会只显示比阈值更差的 cell：Scaled Jacobian 使用 `raw < threshold`，Aspect Ratio 和 Skewness 使用 `raw > threshold`。
+- 视角剖面：`视角剖切` 根据当前视角方向启用裁剪，`剖切位置` 沿视线方向推进平面，只保留完全在平面前方的 hex，并显示被裁开的内部暴露面。
+- 质量分析：勾选 `质量分析` 后，在右侧下拉框选择 `归一化 Jacobian`、`长宽比` 或 `偏斜度` 以开始计算。结果按当前网格缓存，导入、CC 体细分、Laplacian 平滑、CAE 优化或撤销会清空缓存。勾选 `质量阈值` 后，归一化 Jacobian 仅显示低于阈值的单元，长宽比和偏斜度仅显示高于阈值的单元。
 
 视角剖切保留内部暴露面。OpenGL 计算着色器判断单元可见性、统计可见面并写入渲染缓冲。
 
-Quality 指标说明：
+- `质量直方图`：选择质量指标后，按原始指标值统计全网格的单元分布、低质量占比和退化情况。
+- `细分质量对比`：完成一次 CC 体细分后，可用同一指标和阈值比较三个分布。图表标题分别为「父单元」「全部子单元」和「最差子单元」，其中「最差子单元」取每个父单元的八个直接子单元中的最差值。窗口还会统计细分后新出现低质量子单元的父区域。
+
+质量指标说明：
 
 - Scaled Jacobian 对每个 hex 独立计算 8 个角点的归一化 Jacobian，并取最小值作为该 cell 的质量值。取值通常在 `[-1, 1]`：`1` 接近规则正交单元，`0` 表示退化，负值表示局部翻转或反向。
 - Aspect Ratio 使用单元边长比例衡量拉伸，越接近 `1` 越好；Skewness 衡量角度/形状偏斜，越接近 `0` 越好。
 - 三项逐单元质量指标由 CUDA kernel 计算。主机汇总质量统计。
 - Viewer 使用 Parula-like 色带显示质量显示值：好质量接近蓝色，差质量接近黄色；负 Scaled Jacobian 用紫色标记。Aspect Ratio 和 Skewness 会先转换为“越大越好”的显示分数，但阈值过滤始终使用 raw metric。
-- CUDA 计算的质量值用于剖切面着色。启用 `Quality threshold` 后，GPU 也会根据筛选掩码生成可见面，支持与视角剖切同时使用。
+- CUDA 计算的质量值用于剖切面着色。启用 `质量阈值` 后，GPU 也会根据筛选掩码生成可见面，支持与视角剖切同时使用。
 
-`Clip position` 可用滑块交互调整。需要精确放置时，可以编辑 `Clip value`，然后点击 `Apply`；单独编辑数值输入框不会更新剖切平面，因此大网格不会在每输入一位数字时重新计算剖切。
+`剖切位置` 可用滑块交互调整。需要精确放置时，可以编辑 `精确位置`，然后点击 `应用`；单独编辑数值输入框不会更新剖切平面，因此大网格不会在每输入一位数字时重新计算剖切。
 
 大网格显示说明：
 
-- GUI `CC_Subdiv` 现在使用 `Mesh::catmullClarkSubdivideGpuWithBoundary()`。核心细分会同时返回新的 `Mesh` 和细分后的边界四边形面，因此细分后的普通显示不再需要扫描所有 hex face 来重新发现外表面。
+- GUI `CC 体细分` 现在使用 `Mesh::catmullClarkSubdivideGpuWithBoundary()`。核心细分会同时返回新的 `Mesh` 和细分后的边界四边形面，因此细分后的普通显示不再需要扫描所有 hex face 来重新发现外表面。
 - `buildRenderSourceFromBoundaryFaces()` 直接根据这些边界面构建普通表面渲染缓存，并且只复制/重映射边界顶点。这让大网格 GUI 细分后的普通显示成本与可见边界规模相关，而不是与总体 cell 数相关。
 - GUI 细分计时会写入启动目录下的 `output/subdiv_log/gui_subdiv_<timestamp>.log`。日志包含细分计时，以及 `Viewer post-subdiv` 中表面源构建、渲染网格生成、OpenGL 上传和查看器缓存重建总耗时；写日志本身保留，但不再向终端打印日志路径。
 - 首次启用剖切或质量筛选时，查看器构建并上传完整的面邻接数据，后续交互复用显存中的数据。可剖切的网格规模取决于显存、OpenGL 存储缓冲区与索引上限。超过限制时，状态栏会报告剖切失败。
@@ -194,7 +197,7 @@ Quality 指标说明：
 build\Release\meshblock_viewer.exe input\cow.mesh --subdiv-extract-smoke
 ```
 
-为降低细分的峰值内存，查看器在执行 `CC_Subdiv` 前会释放可重建的主机表面缓存和 GPU 剖切缓存，并保留用于预览的 GPU 网格缓冲。细分在后台 worker 中运行，OpenGL 和 ImGui 资源仍由 UI 线程管理。
+为降低细分的峰值内存，查看器在执行 `CC 体细分` 前会释放可重建的主机表面缓存和 GPU 剖切缓存，并保留用于预览的 GPU 网格缓冲。细分在后台 worker 中运行，OpenGL 和 ImGui 资源仍由 UI 线程管理。
 
 GPU 剖切冒烟测试：
 
