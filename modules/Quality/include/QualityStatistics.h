@@ -33,6 +33,10 @@ struct SubdivisionQualityComparison {
     QualityHistogram parents;
     QualityHistogram children;
     QualityHistogram worstChildren;
+    // One difference per parent. Positive values indicate worse quality.
+    QualityHistogram worstChildDifferences;
+    std::size_t improvedParentCount = 0;
+    std::size_t worsenedParentCount = 0;
     std::array<std::size_t, 9> parentsByLowQualityChildCount{};
     std::size_t alreadyLowQualityParents = 0;
     std::size_t newlyLowQualityRegions = 0;

@@ -290,16 +290,8 @@ void placeQualityWindow(float width, float height, float topMargin) {
                              ImGuiCond_FirstUseEver);
 }
 
-void drawQualityHistogram(const char* label, const QualityHistogram& histogram,
-                          std::optional<float> threshold, double peak,
-                          bool summarizeInTitle = false) {
-    const double lowQualityPercent = qualityPercent(histogram.lowQualityCount, histogram.sampleCount);
-    if (summarizeInTitle && threshold) {
-        ImGui::TextWrapped("%s（%zu个样本），低质量样本：%zu（%.2f%%）",
-                           label, histogram.sampleCount, histogram.lowQualityCount, lowQualityPercent);
-    } else {
-        ImGui::Text("%s（%zu 个样本）", label, histogram.sampleCount);
-    }
+void drawQualityHistogramPlot(const char* label, const QualityHistogram& histogram,
+                              std::optional<float> marker, ImU32 markerColor, double peak) {
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     const ImVec2 size(std::max(1.0f, ImGui::GetContentRegionAvail().x), 100.0f);
     ImGui::PushID(label);
@@ -324,10 +316,10 @@ void drawQualityHistogram(const char* label, const QualityHistogram& histogram,
                                                                     : ImGuiCol_PlotHistogram));
         }
     }
-    if (threshold && *threshold >= histogram.lower && *threshold <= histogram.upper) {
-        const float x = origin.x + size.x * static_cast<float>((*threshold - histogram.lower) /
+    if (marker && *marker >= histogram.lower && *marker <= histogram.upper) {
+        const float x = origin.x + size.x * static_cast<float>((*marker - histogram.lower) /
                                                               (histogram.upper - histogram.lower));
-        draw->AddLine(ImVec2(x, origin.y), ImVec2(x, bottom), IM_COL32(255, 125, 125, 255), 2.0f);
+        draw->AddLine(ImVec2(x, origin.y), ImVec2(x, bottom), markerColor, 2.0f);
     }
     if (hovered) {
         const auto count = histogram.bins[hoverBin];
@@ -336,12 +328,41 @@ void drawQualityHistogram(const char* label, const QualityHistogram& histogram,
                           hoverBin + 1 == histogram.bins.size() ? "]" : ")", count,
                           qualityPercent(count, histogram.sampleCount));
     }
+}
+
+void drawQualityHistogram(const char* label, const QualityHistogram& histogram,
+                          std::optional<float> threshold, double peak,
+                          bool summarizeInTitle = false) {
+    const double lowQualityPercent = qualityPercent(histogram.lowQualityCount, histogram.sampleCount);
+    if (summarizeInTitle && threshold) {
+        ImGui::TextWrapped("%s（%zu个样本），低质量样本：%zu（%.2f%%）",
+                           label, histogram.sampleCount, histogram.lowQualityCount, lowQualityPercent);
+    } else {
+        ImGui::Text("%s（%zu 个样本）", label, histogram.sampleCount);
+    }
+    drawQualityHistogramPlot(label, histogram, threshold, IM_COL32(255, 125, 125, 255), peak);
     if (!summarizeInTitle && threshold) {
         ImGui::Text("低质量样本：%zu（%.2f%%）", histogram.lowQualityCount, lowQualityPercent);
     }
     if (histogram.nonFiniteCount || histogram.belowRange || histogram.aboveRange) {
         ImGui::TextWrapped("图外样本：非有限值 %zu，低于范围 %zu，高于范围 %zu",
                            histogram.nonFiniteCount, histogram.belowRange, histogram.aboveRange);
+    }
+}
+
+void drawWorstChildDifferences(const SubdivisionQualityComparison& comparison) {
+    const auto& differences = comparison.worstChildDifferences;
+    const auto valid = differences.sampleCount - differences.nonFiniteCount;
+    const auto unchanged = valid - comparison.improvedParentCount - comparison.worsenedParentCount;
+    ImGui::TextWrapped("每个父单元与其最差子单元比较。负值表示改善，正值表示变差。");
+    ImGui::TextWrapped("改善 %zu，持平 %zu，变差 %zu（共 %zu 个有效差值）",
+                       comparison.improvedParentCount, unchanged, comparison.worsenedParentCount, valid);
+    if (differences.nonFiniteCount > 0) {
+        ImGui::Text("无法计算差值：%zu 个父单元", differences.nonFiniteCount);
+    }
+    if (valid > 0) {
+        drawQualityHistogramPlot("父子质量差值", differences, 0.0f, ImGui::GetColorU32(ImGuiCol_Text),
+                                 std::max(1.0, histogramPeak(differences)));
     }
 }
 
@@ -2201,6 +2222,10 @@ int main(int argc, char** argv) {
                                     ImGui::Text("%zu / 8（%.1f%%）：%zu 个父单元（%.2f%%）", count,
                                                 qualityPercent(count, 8), parents, qualityPercent(parents, total));
                                 }
+                                ImGui::TreePop();
+                            }
+                            if (ImGui::TreeNode("父子质量差值")) {
+                                drawWorstChildDifferences(comparison);
                                 ImGui::TreePop();
                             }
                             const double peak = std::max({1.0, histogramPeak(comparison.parents),
