@@ -361,6 +361,12 @@ void drawQualityDifferences(const QualityDifferences& result, const char* unit) 
         ImGui::Text("无法计算差值：%zu 个%s", differences.nonFiniteCount, unit);
     }
     if (valid > 0) {
+        if (result.relativeMeanChangePercent) {
+            ImGui::TextWrapped("平均变化：%+.5g，平均相对变化：%+.4g%%",
+                               result.meanChange, *result.relativeMeanChangePercent);
+        } else {
+            ImGui::TextWrapped("平均变化：%+.5g。原指标均值为 0，无法计算相对变化。", result.meanChange);
+        }
         drawQualityHistogramPlot("质量差值", differences, 0.0f, ImGui::GetColorU32(ImGuiCol_Text),
                                  std::max(1.0, histogramPeak(differences)));
     }
@@ -2259,7 +2265,7 @@ int main(int argc, char** argv) {
                                 ImGui::TreePop();
                             }
                             if (ImGui::TreeNode("父子质量差值")) {
-                                ImGui::TextWrapped("每个父单元与其最差子单元比较。负值表示改善，正值表示变差。");
+                                ImGui::TextWrapped("每个父单元与其最差子单元比较。正值表示改善，负值表示变差。");
                                 drawQualityDifferences(comparison.worstChildDifferences, "父单元");
                                 ImGui::TreePop();
                             }
@@ -2277,7 +2283,7 @@ int main(int argc, char** argv) {
                             drawQualityHistogram("操作前", comparison.before, comparisonThreshold, peak, true);
                             drawQualityHistogram("操作后", comparison.after, comparisonThreshold, peak, true);
                             if (ImGui::TreeNodeEx("逐单元质量差值", ImGuiTreeNodeFlags_DefaultOpen)) {
-                                ImGui::TextWrapped("按同一单元配对。负值表示改善，正值表示变差。");
+                                ImGui::TextWrapped("按同一单元配对。正值表示改善，负值表示变差。");
                                 drawQualityDifferences(comparison.differences, "单元");
                                 ImGui::TreePop();
                             }

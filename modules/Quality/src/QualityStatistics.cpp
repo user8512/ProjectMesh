@@ -64,16 +64,29 @@ QualityDifferences comparePairedValues(QualityMetric metric,
             return std::numeric_limits<double>::quiet_NaN();
         }
         const double difference = static_cast<double>(after[cell]) - before[cell];
-        return metric == QualityMetric::ScaledJacobian ? -difference : difference;
+        return metric == QualityMetric::ScaledJacobian ? difference : -difference;
     };
     QualityDifferences result;
+    std::size_t validCount = 0;
+    double changeSum = 0.0;
+    double baselineSum = 0.0;
     double maxDifference = 0.0;
     for (std::size_t cell = 0; cell < before.size(); ++cell) {
         const double difference = differenceAt(cell);
         if (std::isfinite(difference)) {
+            ++validCount;
+            changeSum += difference;
+            baselineSum += before[cell];
             maxDifference = std::max(maxDifference, std::abs(difference));
-            result.improved += difference < 0.0;
-            result.worsened += difference > 0.0;
+            result.improved += difference > 0.0;
+            result.worsened += difference < 0.0;
+        }
+    }
+    if (validCount > 0) {
+        result.meanChange = changeSum / validCount;
+        const double baselineMean = baselineSum / validCount;
+        if (baselineMean != 0.0) {
+            result.relativeMeanChangePercent = 100.0 * result.meanChange / std::abs(baselineMean);
         }
     }
     result.histogram.upper = maxDifference > 0.0 ? maxDifference : 1.0;

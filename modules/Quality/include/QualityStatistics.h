@@ -33,6 +33,10 @@ struct QualityDifferences {
     QualityHistogram histogram;
     std::size_t improved = 0;
     std::size_t worsened = 0;
+    // Signed mean over finite pairs, with improvements represented by positive changes.
+    double meanChange = 0.0;
+    // Relative to the magnitude of the mean baseline over those same pairs.
+    std::optional<double> relativeMeanChangePercent;
 };
 
 struct SameTopologyQualityComparison {
@@ -51,7 +55,7 @@ struct SubdivisionQualityComparison {
     QualityHistogram parents;
     QualityHistogram children;
     QualityHistogram worstChildren;
-    // One difference per parent. Positive values indicate worse quality.
+    // One difference per parent. Positive values indicate improved quality.
     QualityDifferences worstChildDifferences;
     std::array<std::size_t, 9> parentsByLowQualityChildCount{};
     std::size_t alreadyLowQualityParents = 0;
