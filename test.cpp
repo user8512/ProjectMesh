@@ -417,6 +417,133 @@ void printQualitySnapshot(const char* label, const QualitySnapshot& snapshot) {
     printQualityResult("Skewness", snapshot.skewness);
 }
 
+void compareValidationMeshes(const meshblock::Mesh& reference, const meshblock::Mesh& candidate,
+                             double absoluteTolerance, double relativeTolerance,
+                             const meshblock::Mesh* source = nullptr, bool preserveBoundary = false) {
+    const auto& referenceCells = reference.cells();
+    const auto& candidateCells = candidate.cells();
+    const auto& referenceVertices = reference.positions();
+    const auto& candidateVertices = candidate.positions();
+    const bool matchingSizes = referenceCells.size() == candidateCells.size() &&
+        referenceVertices.size() == candidateVertices.size() &&
+        (!source || (source->cells().size() == candidateCells.size() &&
+                     source->positions().size() == candidateVertices.size()));
+    std::cout << "matching_sizes " << matchingSizes << '\n';
+    if (!matchingSizes || referenceCells.empty() || referenceVertices.empty()) {
+        std::cout << "equivalent 0\n";
+        return;
+    }
+
+    const uint32_t unassigned = std::numeric_limits<uint32_t>::max();
+    std::vector<uint32_t> toCandidate(source ? 0 : referenceVertices.size(), unassigned);
+    std::vector<uint32_t> toReference(source ? 0 : candidateVertices.size(), unassigned);
+    std::size_t mismatchedCells = 0;
+    for (std::size_t cell = 0; cell < referenceCells.size(); ++cell) {
+        auto referenceCorners = referenceCells[cell];
+        auto candidateCorners = candidateCells[cell];
+        std::sort(referenceCorners.begin(), referenceCorners.end());
+        std::sort(candidateCorners.begin(), candidateCorners.end());
+        if (referenceCorners.back() >= referenceVertices.size() ||
+            candidateCorners.back() >= candidateVertices.size() ||
+            std::adjacent_find(referenceCorners.begin(), referenceCorners.end()) != referenceCorners.end() ||
+            std::adjacent_find(candidateCorners.begin(), candidateCorners.end()) != candidateCorners.end()) {
+            ++mismatchedCells;
+            continue;
+        }
+        if (source) {
+            mismatchedCells += referenceCells[cell] != candidateCells[cell] ||
+                               source->cells()[cell] != candidateCells[cell];
+            continue;
+        }
+        bool consistent = true;
+        // Both paths emit children in parent/child order with the same cell corner convention.
+        for (std::size_t corner = 0; corner < referenceCorners.size(); ++corner) {
+            const uint32_t a = referenceCells[cell][corner];
+            const uint32_t b = candidateCells[cell][corner];
+            if ((toCandidate[a] != unassigned && toCandidate[a] != b) ||
+                (toReference[b] != unassigned && toReference[b] != a)) {
+                consistent = false;
+                continue;
+            }
+            toCandidate[a] = b;
+            toReference[b] = a;
+        }
+        mismatchedCells += !consistent;
+    }
+    std::cout << "connectivity_mismatched_cells " << mismatchedCells << '\n';
+    if (mismatchedCells > 0) {
+        std::cout << "equivalent 0\n";
+        return;
+    }
+
+    Eigen::Vector3d lower = Eigen::Vector3d::Constant(std::numeric_limits<double>::infinity());
+    Eigen::Vector3d upper = -lower;
+    std::size_t nonfiniteVertices = 0;
+    const auto& originalVertices = source ? source->positions() : referenceVertices;
+    for (const auto& vertex : originalVertices) {
+        if (vertex.allFinite()) {
+            lower = lower.cwiseMin(vertex.cast<double>());
+            upper = upper.cwiseMax(vertex.cast<double>());
+        }
+    }
+    const double diagonal = lower.allFinite() ? (upper - lower).norm() : 0.0;
+    const double tolerance = absoluteTolerance + relativeTolerance * diagonal;
+    if (!std::isfinite(tolerance)) {
+        throw std::invalid_argument("Combined coordinate tolerance is not finite");
+    }
+    double maxError = 0.0;
+    double squaredError = 0.0;
+    std::size_t overTolerance = 0;
+    std::size_t unreferencedVertices = 0;
+    std::size_t nextUnused = 0;
+    const auto boundary = source && preserveBoundary ? source->boundaryVertexFlags() : std::vector<uint8_t>{};
+    std::size_t boundaryVertices = 0;
+    std::size_t boundaryOverTolerance = 0;
+    double maxBoundaryDisplacement = 0.0;
+    for (std::size_t vertex = 0; vertex < referenceVertices.size(); ++vertex) {
+        std::size_t candidateId = source ? vertex : toCandidate[vertex];
+        if (candidateId == unassigned) {
+            // Unused original vertices keep their relative order in both outputs.
+            while (toReference[nextUnused] != unassigned) {
+                ++nextUnused;
+            }
+            candidateId = nextUnused++;
+            ++unreferencedVertices;
+        }
+        const auto& a = referenceVertices[vertex];
+        const auto& b = candidateVertices[candidateId];
+        if (!a.allFinite() || !b.allFinite() || !originalVertices[vertex].allFinite()) {
+            ++nonfiniteVertices;
+            continue;
+        }
+        const double error = (a.cast<double>() - b.cast<double>()).norm();
+        maxError = std::max(maxError, error);
+        squaredError += error * error;
+        overTolerance += error > tolerance;
+        if (!boundary.empty() && boundary[vertex]) {
+            ++boundaryVertices;
+            const double displacement = (originalVertices[vertex].cast<double>() - b.cast<double>()).norm();
+            maxBoundaryDisplacement = std::max(maxBoundaryDisplacement, displacement);
+            boundaryOverTolerance += displacement > tolerance;
+        }
+    }
+    const auto finiteVertices = referenceVertices.size() - nonfiniteVertices;
+    std::cout << std::setprecision(17)
+              << "bounding_box_diagonal " << diagonal << '\n'
+              << "position_tolerance " << tolerance << '\n'
+              << "max_position_error " << maxError << '\n'
+              << "rms_position_error " << (finiteVertices > 0 ? std::sqrt(squaredError / finiteVertices) : 0.0) << '\n'
+              << "vertices_over_tolerance " << overTolerance << '\n'
+              << "nonfinite_vertex_pairs " << nonfiniteVertices << '\n'
+              << "unreferenced_vertices " << unreferencedVertices << '\n';
+    if (source && preserveBoundary) {
+        std::cout << "boundary_vertices " << boundaryVertices << '\n'
+                  << "max_boundary_displacement " << maxBoundaryDisplacement << '\n'
+                  << "boundary_vertices_over_tolerance " << boundaryOverTolerance << '\n';
+    }
+    std::cout << "equivalent " << (nonfiniteVertices == 0 && overTolerance == 0 && boundaryOverTolerance == 0) << '\n';
+}
+
 void runQualityComparison(const std::vector<meshblock::Vec3>& positions,
                           const std::vector<meshblock::MeshBlock::Hex>& cells,
                           const meshblock::ClusteringParams& params) {
@@ -502,6 +629,34 @@ int main(int argc, char** argv) {
     const std::string meshPath = argc > 1 ? argv[1] : "input/bunny_hex.mesh";
 
     try {
+        const bool compareSameTopology = hasFlag(argc, argv, "--compare-same-topology-meshes");
+        if (compareSameTopology || hasFlag(argc, argv, "--compare-subdivision-meshes")) {
+            const auto referencePath = optionValue(argc, argv, "--reference-mesh", "");
+            const double absoluteTolerance = std::stod(optionValue(argc, argv, "--absolute-tolerance", "1e-6"));
+            const double relativeTolerance = std::stod(optionValue(argc, argv, "--relative-tolerance", "1e-6"));
+            if (referencePath.empty() || !std::isfinite(absoluteTolerance) || absoluteTolerance < 0.0 ||
+                !std::isfinite(relativeTolerance) || relativeTolerance < 0.0) {
+                throw std::invalid_argument("Mesh comparison requires a reference and non-negative finite tolerances");
+            }
+            const meshblock::Mesh candidate(meshPath);
+            if (compareSameTopology) {
+                const auto sourcePath = optionValue(argc, argv, "--input-mesh", "");
+                if (sourcePath.empty()) {
+                    throw std::invalid_argument("Same-topology comparison requires the original mesh");
+                }
+                const meshblock::Mesh source(sourcePath);
+                const bool fixedBoundary = hasFlag(argc, argv, "--check-fixed-boundary");
+                if (referencePath == meshPath) {
+                    compareValidationMeshes(candidate, candidate, absoluteTolerance, relativeTolerance, &source, fixedBoundary);
+                } else {
+                    const meshblock::Mesh reference(referencePath);
+                    compareValidationMeshes(reference, candidate, absoluteTolerance, relativeTolerance, &source, fixedBoundary);
+                }
+            } else {
+                compareValidationMeshes(meshblock::Mesh(referencePath), candidate, absoluteTolerance, relativeTolerance);
+            }
+            return 0;
+        }
         meshblock::ClusteringParams params;
         if (argc > 4 && !isFlagArgument(argv[4]) && std::string(argv[4]) != "auto") {
             params.clusterCount = static_cast<uint32_t>(std::stoul(argv[4]));

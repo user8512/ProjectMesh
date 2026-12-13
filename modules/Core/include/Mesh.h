@@ -73,6 +73,7 @@ public:
     Mesh catmullClarkSubdivideGpu(std::vector<RawMeshBlock> rawBlocks,
                                   MeshSubdivisionTiming* timing) const;
     MeshSubdivisionWithBoundary catmullClarkSubdivideGpuWithBoundary(MeshSubdivisionTiming* timing = nullptr) const;
+    std::vector<uint8_t> boundaryVertexFlags() const;
     Mesh laplacianSmoothGpu(uint32_t iterations = 1,
                             float lambda = 0.5f,
                             bool preserveBoundary = true,

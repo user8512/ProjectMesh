@@ -1218,6 +1218,10 @@ MeshSubdivisionWithBoundary Mesh::catmullClarkSubdivideGpuWithBoundary(MeshSubdi
     return result;
 }
 
+std::vector<uint8_t> Mesh::boundaryVertexFlags() const {
+    return computeGlobalBoundaryVertices(hexes, verts.size());
+}
+
 Mesh Mesh::laplacianSmoothGpu(uint32_t iterations,
                                float lambda,
                                bool preserveBoundary,
@@ -1236,8 +1240,7 @@ Mesh Mesh::laplacianSmoothGpu(uint32_t iterations,
     }
 
     const auto boundaryBegin = std::chrono::steady_clock::now();
-    const std::vector<uint8_t> globalBoundary =
-        computeGlobalBoundaryVertices(current.hexes, current.verts.size());
+    const std::vector<uint8_t> globalBoundary = current.boundaryVertexFlags();
     localTiming.buildBoundaryMs = elapsedMs(boundaryBegin, std::chrono::steady_clock::now());
 
     for (uint32_t iteration = 0; iteration < iterations; ++iteration) {
@@ -1359,8 +1362,7 @@ Mesh Mesh::caeOptimizeGpu(uint32_t iterations,
     }
 
     const auto boundaryBegin = std::chrono::steady_clock::now();
-    const std::vector<uint8_t> globalBoundary =
-        computeGlobalBoundaryVertices(current.hexes, current.verts.size());
+    const std::vector<uint8_t> globalBoundary = current.boundaryVertexFlags();
     localTiming.buildBoundaryMs = elapsedMs(boundaryBegin, std::chrono::steady_clock::now());
 
     for (uint32_t iteration = 0; iteration < iterations; ++iteration) {

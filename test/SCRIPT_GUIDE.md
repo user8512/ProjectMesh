@@ -8,15 +8,10 @@
 | --- | --- |
 | 打开查看器或检查表面提取 | [run_viewer.py](#run_viewerpy) |
 | 统计网格的顶点、边、面和单元 | [mesh_stats.py](#mesh_statspy) |
-| 跑一次 CC 体细分，或导出分块网格 | [run_full_pipeline.py](#run_full_pipelinepy) |
-| 连续执行多级 CC 体细分 | [run_multilevel_subdivision.py](#run_multilevel_subdivisionpy) |
-| 对比单块和多块细分的阶段耗时、内存和显存 | [run_subdivision_reviewer_breakdown.py](#run_subdivision_reviewer_breakdownpy) |
-| 对比单块和多块 Laplacian 平滑的耗时 | [run_laplacian_smoothing_compare.py](#run_laplacian_smoothing_comparepy) |
-| 衡量 CAE 优化前后的质量变化 | [run_cae_quality_compare.py](#run_cae_quality_comparepy) |
-| 核对直接和分块计算的 CUDA 质量指标 | [run_quality_compare.py](#run_quality_comparepy) |
-| 从同一次细分结果出发，对比 Laplacian 和 CAE | [run_post_subdivision_quality_pilot.py](#run_post_subdivision_quality_pilotpy) |
+| 执行单级或多级 CC 体细分，或导出分块网格 | [run_full_pipeline.py](#run_full_pipelinepy) |
+| 对比单块和多块细分或 Laplacian 平滑的阶段耗时、内存和显存 | [run_mesh_performance_breakdown.py](#run_mesh_performance_breakdownpy) |
+| 验证单块和多块的细分、平滑或 CAE 优化结果是否一致，并测量不同块数的效率 | [run_mesh_validation.py](#run_mesh_validationpy) |
 | 查看分块及各块的核心区与 ribbon | [visualize_blocks.py](#visualize_blockspy) |
-| 把已有的分块数和细分耗时画成图 | [plot_subdivision_block_scaling.py](#plot_subdivision_block_scalingpy) |
 
 ## 通用参数
 
@@ -50,95 +45,58 @@ python test/mesh_stats.py cow.mesh
 
 ### `run_full_pipeline.py`
 
-读取网格并执行单级 CC 体细分计时。可选输出原网格、细分网格和带标签的分块文件，也可以在输入网格上独立跑 Laplacian 平滑。
+读取网格并执行单级或多级 CC 体细分。连续细分时，每一级以上一级的结果为输入。可选输出原网格、最后一级细分网格和初始输入的带标签分块，也可以在输入网格上独立跑 Laplacian 平滑。
 
 ```powershell
 python test/run_full_pipeline.py input/cow.mesh --write-subdiv
+python test/run_full_pipeline.py input/cow.mesh --subdivision-levels 2 --profile-memory
 python test/run_full_pipeline.py input/cow.mesh --write-blocks -k 4
 python test/run_full_pipeline.py input/cow.mesh --no-profile-subdiv --profile-smooth
 ```
 
 - `-k N` 或 `--clusters N` 指定块数，默认 `auto`。自动模式支持 `--target-cells-per-block` 和 `--single-block-max-cells`，后者默认 `2000000`。
+- `--subdivision-levels N` 默认 `1`。终端和 `summary.json` 都会列出每一级的细分耗时。
 - `--write-source`、`--write-subdiv` 和 `--write-blocks` 分别写出 `source.mesh`、`after_subdiv.mesh` 和 `blocks/`。细分默认计时，网格文件按需生成。`--no-subdiv-output` 明确禁止写出细分结果。
 - `--no-profile-subdiv` 关闭默认细分。需要跳过细分时，同时省略 `--write-subdiv`。`--profile-subdiv` 是保留的兼容参数。`--cluster-only` 只测构建分块的耗时。
 - `--profile-smooth` 执行平滑计时。`--write-smooth` 执行平滑并写出 `after_smooth.mesh`。`--smooth-iterations N` 默认 `1`，`--smooth-lambda X` 默认 `0.5`，`--smooth-move-boundary` 允许移动外表面顶点。
-- 支持通用构建和内存采样参数。`--output-root DIR` 默认是 `output/<网格名>/`，含 `pipeline.log`、`timing_detail.txt` 和 `summary.json`。`--keep-output` 跳过脚本的运行前清理，重新生成的文件仍可能覆盖同名文件。
+- 支持通用构建和内存采样参数。`--output-root DIR` 可覆盖默认目录。单级默认写入 `output/<网格名>/`，多级默认写入 `output/<网格名>_levels_<N>/`。两者都包含 `pipeline.log`、`timing_detail.txt` 和 `summary.json`。`--keep-output` 跳过脚本的运行前清理，重新生成的文件仍可能覆盖同名文件。
 
-### `run_multilevel_subdivision.py`
+### `run_mesh_performance_breakdown.py`
 
-在同一个进程里连续细分，每一级使用上一级的结果。适合测试网格规模增长和逐级耗时。
-
-```powershell
-python test/run_multilevel_subdivision.py input/cow.mesh --subdivision-levels 2 --profile-memory
-```
-
-- `--subdivision-levels N` 默认 `2`。`-k` 或 `--clusters` 默认 `auto`，也支持 `--target-cells-per-block` 和 `--single-block-max-cells`，默认单块阈值为 `2000000`。
-- `--write-source` 和 `--write-subdiv` 分别输出原网格和最后一级网格。
-- 支持通用构建和内存采样参数。`--output-root DIR` 默认是 `output/<网格名>_levels_<N>/`，含日志、计时明细和 `summary.json`。`--keep-output` 跳过脚本的运行前清理。
-
-### `run_subdivision_reviewer_breakdown.py`
-
-对同一个网格分别运行单块和多块细分，输出聚类、拓扑构建、CUDA 计算、合并等阶段的耗时及内存采样结果。
+对同一个网格分别运行单块和多块配置。两种算法都输出逐轮日志、各阶段耗时、内存和显存采样、相对单块的加速比，以及同口径下的显存变化。
 
 ```powershell
-python test/run_subdivision_reviewer_breakdown.py cow.mesh --blocked-clusters 4 --repeat 3
+python test/run_mesh_performance_breakdown.py cow.mesh --blocked-clusters 4 --repeat 3
+python test/run_mesh_performance_breakdown.py cow.mesh --algorithm laplacian --blocked-clusters 4 --smooth-iterations 3 --repeat 3
 ```
 
-- `--blocked-clusters N|auto` 默认 `auto`。自适应模式支持 `--target-cells-per-block` 和 `--single-block-max-cells`，默认单块阈值为 `0`。小网格可显式指定多个块。
-- `--repeat N` 默认 `1`。`--no-profile-memory` 关闭默认启用的内存采样，`--memory-sample-interval SECONDS` 默认 `0.1`。
-- 支持通用构建参数。用 `--output-root DIR` 覆盖 `output/reviewer_subdivision_breakdown/<网格名>/`。报告包括 `component_breakdown.csv`、`.json` 和 `.txt`。
+- `--algorithm subdivision|laplacian` 默认 `subdivision`。细分阶段包含聚类、拓扑构建、CUDA 计算和合并。平滑阶段包含边界构建、块结构构建、顶点平滑和合并。
+- `--blocked-clusters N|auto` 在细分模式默认 `auto`，平滑模式默认 `32`。自适应模式支持 `--target-cells-per-block` 和 `--single-block-max-cells`（别名 `--blocked-single-block-max-cells`），默认单块阈值为 `0`。小网格可显式指定多个块。
+- `--repeat N` 默认 `1`。`--no-profile-memory` 关闭默认启用的内存采样，`--memory-sample-interval SECONDS` 默认 `0.1`。只有一次采样的运行仍留在逐轮明细里，但不会进入内存峰值汇总。
+- 平滑可设 `--smooth-iterations N`（默认 `1`）、`--smooth-lambda X`（默认 `0.5`）和 `--smooth-move-boundary`（默认固定边界）。`--write-smooth` 会单独导出每组的 `after_smooth.mesh`，导出运行不计入采样和计时。
+- 支持通用构建参数。`--output-root DIR` 可覆盖默认目录 `output/reviewer_<算法>_breakdown/<网格名>/`。报告包括 `component_breakdown.csv`、`.json` 和 `.txt`。
 
-## 平滑、优化与质量
+### `run_mesh_validation.py`
 
-### `run_laplacian_smoothing_compare.py`
-
-在相同输入上对比单块和多块 Laplacian 平滑的耗时。两组使用相同的迭代次数、步长和边界处理。
+以单块为基线，逐个测试指定的多块配置。计时运行不写网格，单独运行正确性检查。细分按父子单元顺序匹配拓扑，允许输出使用不同的全局顶点编号。Laplacian 平滑和 CAE 优化要求输出与输入的单元连接关系相同，按原顶点编号比较坐标。固定边界时还会核对边界顶点相对于输入的位移，使用相同的坐标容差。运行时显存不足会记录该配置并继续测试其余配置。
 
 ```powershell
-python test/run_laplacian_smoothing_compare.py cow.mesh --blocked-clusters 4 --repeat 3
+python test/run_mesh_validation.py
+python test/run_mesh_validation.py cow.mesh input/original/BU.mesh --clusters 4 16 32 --repeat 5
+python test/run_mesh_validation.py cow.mesh --algorithm laplacian --clusters 4 32 --iterations 3
+python test/run_mesh_validation.py cow.mesh --algorithm cae --clusters 4 32 --iterations 3
 ```
 
-- `--blocked-clusters N|auto` 默认 `32`。自适应模式支持 `--target-cells-per-block` 和 `--blocked-single-block-max-cells`，默认单块阈值为 `0`。
-- `--smooth-iterations N` 默认 `1`，`--smooth-lambda X` 默认 `0.5`，`--smooth-move-boundary` 允许移动外表面。`--repeat N` 默认 `1`。
-- `--write-smooth` 保存各组的 `after_smooth.mesh`。支持通用构建和内存采样参数。`--output-root DIR` 默认是 `output/<网格名>_smooth_compare/`，含各组日志和 `summary.json`。
+- 位置参数可传多个网格。默认使用 `cow.mesh` 和 `input/original/good-bracket_1.hh.sat.mesh`。`--clusters 4 16 32` 设置待比较的多块配置，单块基线自动加入。`--repeat N` 默认 `3`。
+- `--algorithm subdivision|laplacian|cae` 默认 `subdivision`，执行一级 CC 体细分。平滑和优化可设 `--iterations N`（默认 `1`）、`--lambda X`（默认 `0.5`）和 `--move-boundary`（默认固定边界）。
+- `--absolute-tolerance X` 和 `--relative-tolerance X` 均默认 `1e-6`。坐标误差的判定上限是绝对容差加上相对容差乘以包围盒对角线长度。细分使用单块输出的包围盒，平滑和优化使用输入网格的包围盒。
+- 正确性检查默认不限规模。可手动通过 `--max-correctness-cells N` 限制参与校验的输出单元数，`0` 表示不限。`--skip-correctness` 仅计时和检查输出规模。大模型若单块运行失败，报告会注明无法执行基线对比。
+- `--no-profile-memory` 禁用默认启用的采样。`--memory-sample-interval SECONDS` 默认 `0.1`，最小 `0.05`。汇总排除只有一次采样的运行，以及未观测到显存占用或增量的运行。只有显存采样口径一致时才计算相对降幅。
+- 支持通用构建参数。默认按 `output/<网格名>/<参数设置>/` 写出，例如 `output/cow/细分验证_块数1-4-16-32_每组3次_Release_内存采样100毫秒_校验不限规模/`。非默认坐标容差也会写入名称。配置需要缩写或使用自定义构建目录时，附加短标识。同一组参数重新执行时会追加 `_02`、`_03` 等后缀。`--output-dir DIR` 可指定其他输出根目录。
+- 先读 `report.json`。它用中文列出结论、各块数的正确性和关键指标。耗时或显存相对单块的变化为正表示增加，为负表示减少。逐轮数据、完整汇总 CSV、JSON 和日志放在同级的 `details/` 中。单块容量不足或因规模上限跳过正确性检查时，报告为「部分完成」。计算报错或正确性不通过时，报告为「失败」，进程返回非零。
 
-### `run_cae_quality_compare.py`
 
-在指定网格上执行 CAE 优化，记录优化前后三项质量指标的最小值、平均值、最大值，以及倒置和退化计数。
-
-```powershell
-python test/run_cae_quality_compare.py cow.mesh --clusters 32 --write-cae
-```
-
-- `--clusters N|auto` 默认 `32`。自适应模式支持 `--target-cells-per-block` 和 `--single-block-max-cells`，默认单块阈值为 `0`。
-- `--cae-iterations N` 默认 `1`，`--cae-lambda X` 默认 `0.5`，`--cae-move-boundary` 允许移动外表面。
-- `--write-cae` 保存 `after_cae_optimize.mesh`。支持通用构建和内存采样参数。`--output-root DIR` 默认是 `output/<网格名>_cae_quality_compare/`，含 `cae_quality_compare.log` 和 `summary.json`。
-
-### `run_quality_compare.py`
-
-对同一网格直接计算和分块计算 CUDA 质量指标，比较原始值与显示值的误差，以及两条计算路径的耗时。
-
-```powershell
-python test/run_quality_compare.py cow.mesh --clusters 4 --repeat 3
-```
-
-- `--clusters N|auto` 默认 `32`。自适应模式支持 `--target-cells-per-block` 和 `--single-block-max-cells`，默认单块阈值为 `0`。
-- `--repeat N` 默认 `1`。支持通用构建参数。`--output-dir DIR` 默认是 `output/<网格名>/quality_compare/`，含 `quality_compare.log` 和 `summary.json`。
-
-### `run_post_subdivision_quality_pilot.py`
-
-每个输入网格执行一次 CC 体细分，然后以同一份细分结果分别执行 Laplacian 平滑和 CAE 优化。三组单元连接关系经检查后按单元配对。报告包含低质量比例、差端分位数、最差值、倒置与退化计数，以及逐单元改善、变差和阈值跨越统计。此脚本需要 Python 3.10 或更新版本。
-
-```powershell
-python test/run_post_subdivision_quality_pilot.py
-python test/run_post_subdivision_quality_pilot.py cow.mesh input/original/good-bracket_1.hh.sat.mesh --skip-build
-```
-
-- 位置参数可传一个或多个网格，省略时使用上例中的两个网格。
-- `--clusters N` 默认 `32`，`--iterations N` 默认 `1`，`--lambda X` 默认 `0.5`，`--move-boundary` 允许两个操作移动外表面。
-- 支持通用构建参数。`--output-dir DIR` 指定一个尚不存在的输出目录，默认是 `output/post_subdivision_quality_pilot/<运行时间>/`。其中 `summary.csv` 是汇总，分网格日志包含三组的原始逐单元数据和运行命令。
-
-## 可视化与绘图
+## 分块可视化
 
 ### `visualize_blocks.py`
 
@@ -152,16 +110,6 @@ python test/visualize_blocks.py output/cow/blocks --show-blocks --block 1 --save
 - 位置参数 `target` 可以是结果目录名、结果目录路径或 `blocks/` 路径。`--blocks-dir DIR` 显式指定分块文件所在目录。`--prefix PREFIX` 默认 `block`。
 - `--show-blocks` 显示各块，`--block N` 限定单个编号，`--no-global` 跳过全局图，`--show-edges` 显示边线。
 - `--save PATH` 保存截图。输出多张图时可传目录，单块截图可传 PNG 路径。
-
-### `plot_subdivision_block_scaling.py`
-
-用 Matplotlib 将已有的分块数和细分耗时画成图。脚本默认使用内置数据，实际实验绘图应传入对应的测量值。
-
-```powershell
-python test/plot_subdivision_block_scaling.py --blocks "1,4,8" --times-ms "850,580,460" --output output/scaling.png
-```
-
-`--blocks` 和 `--times-ms` 都是逗号分隔列表，长度必须相同。`--output PATH` 默认是 `output/subdivision_block_scaling.png`。
 
 ## 终端计时含义
 
@@ -243,30 +191,23 @@ subdivide detail
 
 命令行明细还记录了 core lists、顶点到单元邻接、raw block 组装，以及连通性构建中的输入上传、局部实体生成、top-down 数据回传和 TCSC 构建。字段后缀 `[wall]`、`[span]`、`[sum]`、`[max]` 分别表示阶段实际耗时、跨任务起止时间跨度、各块耗时之和和单块最大耗时。多块流水线各阶段可能重叠，不能通过相加推算总耗时。
 
-### 多级脚本摘要
+### 逐级细分耗时
 
-多级脚本摘要中的：
-
-```text
-Timing1
-  user compute wall: 115.297 ms
-```
-
-这里的 `user compute wall` 名称有历史原因，实际解析自 C++ 输出的：
+终端显示每一级在 C++ 中测得的细分耗时：
 
 ```text
 subdivision level 1: 115.297 ms
 ```
 
-也就是该级的 `MeshSubdivisionTiming::totalMs`，不是 Python 对该级单独掐表的 wall time。每一级的详细分解仍在 `timing_detail.txt` 的对应 `subdivision level N` 后面。
+`summary.json` 的 `level_timings` 用 `level` 和 `subdivision_ms` 保存级数和耗时。各级的阶段分解见 `timing_detail.txt`。整个子进程的 `user compute wall` 仍在总计时中单独列出。
 
 ### 内存和显存监控
 
-`run_full_pipeline.py` 和 `run_multilevel_subdivision.py` 都支持可选外层采样：
+`run_full_pipeline.py` 的单级与多级模式均支持外部采样：
 
 ```powershell
 python test\run_full_pipeline.py input\cow_subdiv_4.mesh --profile-memory --no-subdiv-output
-python test\run_multilevel_subdivision.py input\cow.mesh --subdivision-levels 5 --profile-memory
+python test\run_full_pipeline.py input\cow.mesh --subdivision-levels 5 --profile-memory
 ```
 
 默认采样间隔是 0.5 秒，可用 `--memory-sample-interval` 调整：

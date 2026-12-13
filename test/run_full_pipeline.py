@@ -367,8 +367,18 @@ def parse_mesh_sizes(output):
     return mesh_size, subdivided_size, smoothed_size
 
 
-def single_level_user_timing_ms(timings):
-    return timings.get("total measured") or timings.get("subdivide mesh")
+def parse_level_timings(output, single_level_ms=None):
+    levels = []
+    for line in output.splitlines():
+        label, separator, value = line.strip().partition(":")
+        if not separator or not label.startswith("subdivision level ") or not value.endswith(" ms"):
+            continue
+        level = label[len("subdivision level "):]
+        if level.isdigit():
+            levels.append({"level": int(level), "subdivision_ms": float(value[:-3])})
+    if not levels and single_level_ms is not None:
+        levels.append({"level": 1, "subdivision_ms": single_level_ms})
+    return levels
 
 
 def print_memory_summary(memory_metrics):
@@ -392,7 +402,8 @@ def print_memory_summary(memory_metrics):
     print(f"  samples: {memory_metrics.get('samples', 0)}")
 
 
-def print_concise_timing(mesh_size, subdivided_size, smoothed_size, timings, wall_timings, detail_path, memory_metrics=None):
+def print_concise_timing(mesh_size, subdivided_size, smoothed_size, timings, wall_timings,
+                         level_timings, detail_path, memory_metrics=None):
     if mesh_size:
         print("Mesh")
         if "vertices" in mesh_size:
@@ -419,6 +430,8 @@ def print_concise_timing(mesh_size, subdivided_size, smoothed_size, timings, wal
     user_compute = wall_timings.get("user compute")
     if user_compute is not None:
         print(f"  user compute wall: {user_compute:.3f} ms")
+    for item in level_timings:
+        print(f"  subdivision level {item['level']}: {item['subdivision_ms']:.3f} ms")
     print_memory_summary(memory_metrics)
     print(f"[detail] {detail_path}")
 
@@ -448,7 +461,7 @@ def parse_blocks(output):
 def main():
     script_begin = time.perf_counter()
     parser = argparse.ArgumentParser(
-        description="Run mesh read, clustering, TCSR/TCSC build, and optional CC subdivision."
+        description="Run mesh read, clustering, and single- or multilevel CC subdivision."
     )
     parser.add_argument("mesh", help="Input .mesh path, e.g. input/rockerarm_subdiv_2.mesh")
     parser.add_argument(
@@ -470,9 +483,15 @@ def main():
         help="Use one block in auto mode up to this cell count. Use 0 to always partition by target.",
     )
     parser.add_argument(
+        "--subdivision-levels",
+        type=int,
+        default=1,
+        help="Number of consecutive CC subdivision levels. Default: 1.",
+    )
+    parser.add_argument(
         "--write-subdiv",
         action="store_true",
-        help="Write the subdivided global mesh under output/.",
+        help="Write the final subdivided global mesh under output/.",
     )
     parser.add_argument(
         "--profile-smooth",
@@ -535,7 +554,7 @@ def main():
     parser.add_argument(
         "--output-root",
         default=None,
-        help="Override output directory. Defaults to output/<input_stem>.",
+        help="Override output directory. Defaults to output/<input_stem> or output/<input_stem>_levels_<N>.",
     )
     parser.add_argument("--config", default="Release", help="CMake config for multi-config generators.")
     parser.add_argument("--skip-build", action="store_true", help="Skip CMake configure/build.")
@@ -552,11 +571,14 @@ def main():
         help="Seconds between memory samples when --profile-memory is enabled.",
     )
     args = parser.parse_args()
+    if not 1 <= args.subdivision_levels < 2**32:
+        parser.error("--subdivision-levels must be between 1 and 4294967295")
 
     root = Path(__file__).resolve().parents[1]
     input_path = Path(args.mesh)
     input_stem = input_path.stem
-    output_root = Path(args.output_root) if args.output_root is not None else root / "output" / input_stem
+    output_case = input_stem if args.subdivision_levels == 1 else f"{input_stem}_levels_{args.subdivision_levels}"
+    output_root = Path(args.output_root) if args.output_root is not None else root / "output" / output_case
     if not output_root.is_absolute():
         output_root = root / output_root
     blocks_dir = output_root / "blocks"
@@ -649,6 +671,8 @@ def main():
         if args.write_subdiv:
             cmd += ["--subdivide"]
         cmd += [
+            "--subdivision-levels",
+            str(args.subdivision_levels),
             "--subdivide-output",
             str(subdiv_mesh),
         ]
@@ -674,6 +698,8 @@ def main():
     log_path.write_text(output, encoding="utf-8")
     detail_path.write_text(output, encoding="utf-8")
     timings = parse_timing(output)
+    single_level_ms = timings.get("subdivide mesh") if args.subdivision_levels == 1 else None
+    level_timings = parse_level_timings(output, single_level_ms)
     mesh_size, subdivided_size, smoothed_size = parse_mesh_sizes(output)
     script_total_ms = (time.perf_counter() - script_begin) * 1000.0
     user_compute_ms = user_compute_wall_ms(executable_wall_ms, timings)
@@ -683,12 +709,12 @@ def main():
         "build": build_wall_ms,
         "test executable": executable_wall_ms,
         "user compute": user_compute_ms,
-        # C++ measures this around Mesh::catmullClarkSubdivide*() itself,
-        # i.e. from entering the subdivision entrypoint to returning the mesh.
+        # The CLI reports the sum of the internal subdivision timings.
         "subdivide entry": timings.get("subdivide mesh"),
         "smooth entry": timings.get("smooth mesh"),
     }
-    print_concise_timing(mesh_size, subdivided_size, smoothed_size, timings, wall_timings, detail_path, memory_metrics)
+    print_concise_timing(mesh_size, subdivided_size, smoothed_size, timings, wall_timings,
+                         level_timings, detail_path, memory_metrics)
 
     summary = {
         "input": str(input_path),
@@ -697,6 +723,8 @@ def main():
         "clusters": args.clusters,
         "target_cells_per_block": args.target_cells_per_block,
         "single_block_max_cells": args.single_block_max_cells,
+        "subdivision_levels": args.subdivision_levels,
+        "level_timings": level_timings,
         "output_mesh": str(output_mesh) if args.write_source else None,
         "blocks_dir": str(blocks_dir) if args.write_blocks else None,
         "subdivided_mesh": str(subdiv_mesh) if args.write_subdiv and not args.no_subdiv_output else None,
