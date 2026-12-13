@@ -56,6 +56,34 @@ void addSample(QualityHistogram& histogram, double value, bool lowQuality) {
     }
 }
 
+QualityDifferences comparePairedValues(QualityMetric metric,
+                                       const std::vector<float>& before,
+                                       const std::vector<float>& after) {
+    const auto differenceAt = [&](std::size_t cell) {
+        if (!std::isfinite(before[cell]) || !std::isfinite(after[cell])) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        const double difference = static_cast<double>(after[cell]) - before[cell];
+        return metric == QualityMetric::ScaledJacobian ? -difference : difference;
+    };
+    QualityDifferences result;
+    double maxDifference = 0.0;
+    for (std::size_t cell = 0; cell < before.size(); ++cell) {
+        const double difference = differenceAt(cell);
+        if (std::isfinite(difference)) {
+            maxDifference = std::max(maxDifference, std::abs(difference));
+            result.improved += difference < 0.0;
+            result.worsened += difference > 0.0;
+        }
+    }
+    result.histogram.upper = maxDifference > 0.0 ? maxDifference : 1.0;
+    result.histogram.lower = -result.histogram.upper;
+    for (std::size_t cell = 0; cell < before.size(); ++cell) {
+        addSample(result.histogram, differenceAt(cell), false);
+    }
+    return result;
+}
+
 } // namespace
 
 bool isWorseThanQualityThreshold(QualityMetric metric, float value, float threshold) {
@@ -85,6 +113,24 @@ QualityHistogram buildQualityHistogram(QualityMetric metric,
     return histogram;
 }
 
+SameTopologyQualityComparison compareSameTopologyQuality(QualityMetric metric,
+                                                         const std::vector<float>& before,
+                                                         const std::vector<float>& after,
+                                                         float threshold) {
+    if (before.size() != after.size()) {
+        throw std::invalid_argument("Quality comparison requires the same number of cells");
+    }
+    SameTopologyQualityComparison result;
+    result.before = histogramForMetric(metric, before, &after);
+    result.after = result.before;
+    for (std::size_t cell = 0; cell < before.size(); ++cell) {
+        addSample(result.before, before[cell], isWorseThanQualityThreshold(metric, before[cell], threshold));
+        addSample(result.after, after[cell], isWorseThanQualityThreshold(metric, after[cell], threshold));
+    }
+    result.differences = comparePairedValues(metric, before, after);
+    return result;
+}
+
 SubdivisionQualityComparison compareSubdivisionQuality(QualityMetric metric,
                                                         const std::vector<float>& parents,
                                                         const std::vector<float>& children,
@@ -99,17 +145,9 @@ SubdivisionQualityComparison compareSubdivisionQuality(QualityMetric metric,
     comparison.children = comparison.parents;
     comparison.worstChildren = comparison.parents;
     const bool lowerIsWorse = metric == QualityMetric::ScaledJacobian;
-    const auto qualityDifference = [lowerIsWorse](float parent, float worstChild) {
-        if (!std::isfinite(parent) || !std::isfinite(worstChild)) {
-            return std::numeric_limits<double>::quiet_NaN();
-        }
-        const double difference = static_cast<double>(worstChild) - parent;
-        return lowerIsWorse ? -difference : difference;
-    };
     // Retain only the worst value per parent until the symmetric bin range is known.
     std::vector<float> worstChildValues;
     worstChildValues.reserve(parents.size());
-    double maxDifference = 0.0;
 
     for (std::size_t parent = 0; parent < parents.size(); ++parent) {
         const float parentValue = parents[parent];
@@ -131,12 +169,6 @@ SubdivisionQualityComparison compareSubdivisionQuality(QualityMetric metric,
 
         addSample(comparison.worstChildren, worst, lowQualityChildren > 0);
         worstChildValues.push_back(worst);
-        const double difference = qualityDifference(parentValue, worst);
-        if (std::isfinite(difference)) {
-            maxDifference = std::max(maxDifference, std::abs(difference));
-            comparison.improvedParentCount += difference < 0.0;
-            comparison.worsenedParentCount += difference > 0.0;
-        }
         ++comparison.parentsByLowQualityChildCount[lowQualityChildren];
         if (lowQualityChildren > 0) {
             if (lowQualityParent) {
@@ -148,12 +180,7 @@ SubdivisionQualityComparison compareSubdivisionQuality(QualityMetric metric,
             }
         }
     }
-    auto& differences = comparison.worstChildDifferences;
-    differences.upper = maxDifference > 0.0 ? maxDifference : 1.0;
-    differences.lower = -differences.upper;
-    for (std::size_t parent = 0; parent < parents.size(); ++parent) {
-        addSample(differences, qualityDifference(parents[parent], worstChildValues[parent]), false);
-    }
+    comparison.worstChildDifferences = comparePairedValues(metric, parents, worstChildValues);
     return comparison;
 }
 

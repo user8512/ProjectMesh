@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <exception>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -375,6 +376,40 @@ QualitySnapshot computeQualitySnapshot(const meshblock::Mesh& mesh) {
     };
 }
 
+void runPostSubdivisionQualityPilot(const meshblock::Mesh& source, uint32_t iterations,
+                                    float lambda, bool preserveBoundary) {
+    meshblock::MeshSubdivisionTiming subdivisionTiming;
+    const auto baseline = source.catmullClarkSubdivideGpu(&subdivisionTiming);
+    meshblock::MeshSmoothingTiming laplacianTiming;
+    const auto smoothed = baseline.laplacianSmoothGpu(iterations, lambda, preserveBoundary, &laplacianTiming);
+    meshblock::MeshSmoothingTiming caeTiming;
+    const auto optimized = baseline.caeOptimizeGpu(iterations, lambda, preserveBoundary, &caeTiming);
+    if (baseline.cells().empty() || baseline.cells() != smoothed.cells() || baseline.cells() != optimized.cells()) {
+        throw std::runtime_error("Pilot requires identical, nonempty cell connectivity in all three cases");
+    }
+
+    const auto before = computeQualitySnapshot(baseline);
+    const auto afterLaplacian = computeQualitySnapshot(smoothed);
+    const auto afterCae = computeQualitySnapshot(optimized);
+    std::cout << "pilot_timing\t" << subdivisionTiming.totalMs << '\t'
+              << laplacianTiming.totalMs << '\t' << caeTiming.totalMs << '\n';
+    const auto printPairedValues = [](const char* metric, const auto& baselineResult,
+                                     const auto& laplacianResult, const auto& caeResult) {
+        for (const auto* result : {&baselineResult, &laplacianResult, &caeResult}) {
+            std::cout << "pilot_counts\t" << metric << '\t' << result->rawValues.size() << '\t'
+                      << result->invertedCount << '\t' << result->degenerateCount << '\n';
+        }
+        for (std::size_t cell = 0; cell < baselineResult.rawValues.size(); ++cell) {
+            std::cout << "pilot_cell\t" << metric << '\t' << baselineResult.rawValues[cell] << '\t'
+                      << laplacianResult.rawValues[cell] << '\t' << caeResult.rawValues[cell] << '\n';
+        }
+    };
+    std::cout << std::setprecision(std::numeric_limits<float>::max_digits10);
+    printPairedValues("scaled_jacobian", before.scaledJacobian, afterLaplacian.scaledJacobian, afterCae.scaledJacobian);
+    printPairedValues("aspect_ratio", before.aspectRatio, afterLaplacian.aspectRatio, afterCae.aspectRatio);
+    printPairedValues("skewness", before.skewness, afterLaplacian.skewness, afterCae.skewness);
+}
+
 void printQualitySnapshot(const char* label, const QualitySnapshot& snapshot) {
     std::cout << label << '\n';
     printQualityResult("Scaled Jacobian", snapshot.scaledJacobian);
@@ -531,6 +566,12 @@ int main(int argc, char** argv) {
             std::stoul(optionValue(argc, argv, "--cae-iterations", "1"))));
         const float caeLambda = std::stof(optionValue(argc, argv, "--cae-lambda", "0.5"));
         const bool preserveCaeBoundary = !hasFlag(argc, argv, "--cae-move-boundary");
+        if (hasFlag(argc, argv, "--post-subdivision-quality-pilot")) {
+            params.clusterCount = static_cast<uint32_t>(std::stoul(optionValue(argc, argv, "--clusters", "32")));
+            const meshblock::Mesh source(meshPath, params);
+            runPostSubdivisionQualityPilot(source, smoothingIterations, smoothingLambda, preserveSmoothingBoundary);
+            return 0;
+        }
         const bool runSubdivision = writeSubdividedMesh || profileSubdivision;
         const bool runSmoothing = writeSmoothedMesh || profileSmoothing;
         const bool runCaeOptimization = writeCaeOptimizedMesh || profileCaeOptimization || caeQualityCompare;

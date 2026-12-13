@@ -29,14 +29,30 @@ QualityHistogram buildQualityHistogram(QualityMetric metric,
                                        const std::vector<float>& values,
                                        std::optional<float> threshold);
 
+struct QualityDifferences {
+    QualityHistogram histogram;
+    std::size_t improved = 0;
+    std::size_t worsened = 0;
+};
+
+struct SameTopologyQualityComparison {
+    QualityHistogram before;
+    QualityHistogram after;
+    QualityDifferences differences;
+};
+
+// Both arrays must use the same cell order.
+SameTopologyQualityComparison compareSameTopologyQuality(QualityMetric metric,
+                                                         const std::vector<float>& before,
+                                                         const std::vector<float>& after,
+                                                         float threshold);
+
 struct SubdivisionQualityComparison {
     QualityHistogram parents;
     QualityHistogram children;
     QualityHistogram worstChildren;
     // One difference per parent. Positive values indicate worse quality.
-    QualityHistogram worstChildDifferences;
-    std::size_t improvedParentCount = 0;
-    std::size_t worsenedParentCount = 0;
+    QualityDifferences worstChildDifferences;
     std::array<std::size_t, 9> parentsByLowQualityChildCount{};
     std::size_t alreadyLowQualityParents = 0;
     std::size_t newlyLowQualityRegions = 0;

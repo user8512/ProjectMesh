@@ -71,9 +71,12 @@ constexpr std::array qualityMetrics{
     QualityMetric::AspectRatio,
 };
 constexpr char subdivisionUndoLabel[] = "Subdiv";
+constexpr char laplacianUndoLabel[] = "Laplacian";
+constexpr char caeUndoLabel[] = "CAE_Optimize";
 constexpr char meshWindowTitle[] = "网格###Mesh";
 constexpr char histogramWindowTitle[] = "质量直方图###Quality histogram";
 constexpr char subdivisionQualityWindowTitle[] = "细分质量对比###Subdivision quality";
+constexpr char smoothingQualityWindowTitle[] = "平滑/优化前后质量对比###Smoothing quality";
 
 struct Camera {
     glm::vec3 target = glm::vec3(0.0f);
@@ -136,8 +139,6 @@ struct SubdivisionJobResult {
     std::size_t sourceVertexCount = 0;
     std::size_t sourceCellCount = 0;
     double subdivideWallMs = 0.0;
-    QualityMetric parentMetric = QualityMetric::None;
-    float parentThreshold = 0.0f;
 };
 
 struct SmoothingJobResult {
@@ -350,18 +351,17 @@ void drawQualityHistogram(const char* label, const QualityHistogram& histogram,
     }
 }
 
-void drawWorstChildDifferences(const SubdivisionQualityComparison& comparison) {
-    const auto& differences = comparison.worstChildDifferences;
+void drawQualityDifferences(const QualityDifferences& result, const char* unit) {
+    const auto& differences = result.histogram;
     const auto valid = differences.sampleCount - differences.nonFiniteCount;
-    const auto unchanged = valid - comparison.improvedParentCount - comparison.worsenedParentCount;
-    ImGui::TextWrapped("每个父单元与其最差子单元比较。负值表示改善，正值表示变差。");
+    const auto unchanged = valid - result.improved - result.worsened;
     ImGui::TextWrapped("改善 %zu，持平 %zu，变差 %zu（共 %zu 个有效差值）",
-                       comparison.improvedParentCount, unchanged, comparison.worsenedParentCount, valid);
+                       result.improved, unchanged, result.worsened, valid);
     if (differences.nonFiniteCount > 0) {
-        ImGui::Text("无法计算差值：%zu 个父单元", differences.nonFiniteCount);
+        ImGui::Text("无法计算差值：%zu 个%s", differences.nonFiniteCount, unit);
     }
     if (valid > 0) {
-        drawQualityHistogramPlot("父子质量差值", differences, 0.0f, ImGui::GetColorU32(ImGuiCol_Text),
+        drawQualityHistogramPlot("质量差值", differences, 0.0f, ImGui::GetColorU32(ImGuiCol_Text),
                                  std::max(1.0, histogramPeak(differences)));
     }
 }
@@ -1243,14 +1243,17 @@ int main(int argc, char** argv) {
         std::optional<float> histogramThreshold;
         QualityHistogram histogram;
 
-        using ParentQualityValues = std::array<std::vector<float>, qualityMetrics.size()>;
-        ParentQualityValues pendingParentQuality;
-        ParentQualityValues parentQuality;
-        bool showSubdivisionQuality = false;
-        QualityMetric subdivisionMetric = QualityMetric::ScaledJacobian;
-        float subdivisionThreshold = defaultQualityThreshold(subdivisionMetric);
+        using BeforeQualityValues = std::array<std::vector<float>, qualityMetrics.size()>;
+        BeforeQualityValues pendingBeforeQuality;
+        BeforeQualityValues beforeQuality;
+        QualityMetric pendingComparisonMetric = QualityMetric::None;
+        float pendingComparisonThreshold = 0.0f;
+        bool showOperationQuality = false;
+        QualityMetric comparisonMetric = QualityMetric::ScaledJacobian;
+        float comparisonThreshold = defaultQualityThreshold(comparisonMetric);
         std::optional<SubdivisionQualityComparison> subdivisionComparison;
-        std::string subdivisionQualityError;
+        std::optional<SameTopologyQualityComparison> smoothingComparison;
+        std::string comparisonError;
 
         auto qualityCacheEntry = [&](QualityMetric metric) -> std::pair<HexQualityResult&, bool&> {
             switch (metric) {
@@ -1271,11 +1274,30 @@ int main(int argc, char** argv) {
             return result;
         };
 
-        auto clearSubdivisionQuality = [&]() {
-            parentQuality = {};
-            showSubdivisionQuality = false;
+        auto clearOperationQuality = [&]() {
+            beforeQuality = {};
+            showOperationQuality = false;
             subdivisionComparison.reset();
-            subdivisionQualityError.clear();
+            smoothingComparison.reset();
+            comparisonError.clear();
+        };
+        auto saveQualityBeforeOperation = [&]() {
+            pendingComparisonMetric = state.activeQualityMetric;
+            pendingComparisonThreshold = state.qualityThreshold;
+            for (std::size_t index = 0; index < qualityMetrics.size(); ++index) {
+                auto [result, available] = qualityCacheEntry(qualityMetrics[index]);
+                if (available) {
+                    pendingBeforeQuality[index] = std::move(result.rawValues);
+                }
+            }
+        };
+        auto installOperationQuality = [&]() {
+            clearOperationQuality();
+            beforeQuality.swap(pendingBeforeQuality);
+            comparisonMetric = pendingComparisonMetric == QualityMetric::None
+                ? QualityMetric::ScaledJacobian : pendingComparisonMetric;
+            comparisonThreshold = pendingComparisonMetric == QualityMetric::None
+                ? defaultQualityThreshold(comparisonMetric) : pendingComparisonThreshold;
         };
 
         auto clearQualityCache = [&]() {
@@ -1426,12 +1448,7 @@ int main(int argc, char** argv) {
                             document.path(),
                             document.subdivisionLevel() + 1},
                         subdivisionUndoLabel);
-                    clearSubdivisionQuality();
-                    parentQuality.swap(pendingParentQuality);
-                    subdivisionMetric = jobResult.parentMetric == QualityMetric::None
-                        ? QualityMetric::ScaledJacobian : jobResult.parentMetric;
-                    subdivisionThreshold = jobResult.parentMetric == QualityMetric::None
-                        ? defaultQualityThreshold(subdivisionMetric) : jobResult.parentThreshold;
+                    installOperationQuality();
                     clearQualityCache();
                     state.qualityEnabled = false;
                     state.activeQualityMetric = QualityMetric::None;
@@ -1470,7 +1487,7 @@ int main(int argc, char** argv) {
                     }
                     reportViewerError(state.operationStatus, "细分失败", e);
                 }
-                pendingParentQuality = {};
+                pendingBeforeQuality = {};
                 subdivisionInProgress = false;
             }
 
@@ -1491,14 +1508,14 @@ int main(int argc, char** argv) {
                         jobResult.smoothWallMs,
                         jobResult.timing);
                     const uint32_t currentLevel = document.subdivisionLevel();
-                    const char* undoLabel = jobResult.qualityOptimize ? "CAE_Optimize" : "Laplacian";
+                    const char* undoLabel = jobResult.qualityOptimize ? caeUndoLabel : laplacianUndoLabel;
                     document.replaceCurrent(
                         meshblock::workbench::MeshDocumentState{
                             std::move(jobResult.smoothed),
                             document.path(),
                             currentLevel},
                         undoLabel);
-                    clearSubdivisionQuality();
+                    installOperationQuality();
                     clearQualityCache();
                     state.qualityEnabled = false;
                     state.activeQualityMetric = QualityMetric::None;
@@ -1541,6 +1558,7 @@ int main(int argc, char** argv) {
                     }
                     reportViewerError(state.operationStatus, "优化失败", e);
                 }
+                pendingBeforeQuality = {};
                 smoothingInProgress = false;
             }
 
@@ -1592,7 +1610,7 @@ int main(int argc, char** argv) {
                             document.replaceCurrent(
                                 meshblock::workbench::MeshDocumentState{std::move(imported), path.u8string(), 0},
                                 "Import");
-                            clearSubdivisionQuality();
+                            clearOperationQuality();
                             clearQualityCache();
                             state.qualityEnabled = false;
                             state.activeQualityMetric = QualityMetric::None;
@@ -1640,7 +1658,7 @@ int main(int argc, char** argv) {
                     try {
                         const std::string undoLabel = document.undoLabel();
                         if (document.undo()) {
-                            clearSubdivisionQuality();
+                            clearOperationQuality();
                             clearQualityCache();
                             state.qualityEnabled = false;
                             state.activeQualityMetric = QualityMetric::None;
@@ -1691,14 +1709,7 @@ int main(int argc, char** argv) {
                         }
                         state.enableClip = false;
                         state.lockClipPlane = false;
-                        const QualityMetric parentMetric = state.activeQualityMetric;
-                        const float parentThreshold = state.qualityThreshold;
-                        for (std::size_t index = 0; index < qualityMetrics.size(); ++index) {
-                            auto [result, available] = qualityCacheEntry(qualityMetrics[index]);
-                            if (available) {
-                                pendingParentQuality[index] = std::move(result.rawValues);
-                            }
-                        }
+                        saveQualityBeforeOperation();
                         clearQualityCache();
                         state.qualityEnabled = false;
                         state.activeQualityMetric = QualityMetric::None;
@@ -1711,12 +1722,10 @@ int main(int argc, char** argv) {
                         const meshblock::Mesh* sourceMesh = &document.mesh();
                         subdivisionJob = std::async(
                             std::launch::async,
-                            [sourceMesh, sourceVertexCount, sourceCellCount, parentMetric, parentThreshold]() {
+                            [sourceMesh, sourceVertexCount, sourceCellCount]() {
                                 SubdivisionJobResult result;
                                 result.sourceVertexCount = sourceVertexCount;
                                 result.sourceCellCount = sourceCellCount;
-                                result.parentMetric = parentMetric;
-                                result.parentThreshold = parentThreshold;
                                 const auto subdivideBegin = std::chrono::steady_clock::now();
                                 result.subdivided =
                                     sourceMesh->catmullClarkSubdivideGpuWithBoundary(&result.timing);
@@ -1729,7 +1738,7 @@ int main(int argc, char** argv) {
                         subdivisionInProgress = true;
                         state.operationStatus = "正在细分…";
                     } catch (const std::exception& e) {
-                        pendingParentQuality = {};
+                        pendingBeforeQuality = {};
                         if (gpu.vao == 0) {
                             try {
                                 rebuildViewerCaches(
@@ -1763,6 +1772,7 @@ int main(int argc, char** argv) {
                         }
                         state.enableClip = false;
                         state.lockClipPlane = false;
+                        saveQualityBeforeOperation();
                         clearQualityCache();
                         state.qualityEnabled = false;
                         state.activeQualityMetric = QualityMetric::None;
@@ -1800,6 +1810,7 @@ int main(int argc, char** argv) {
                         smoothingInProgress = true;
                         state.operationStatus = "正在平滑…";
                     } catch (const std::exception& e) {
+                        pendingBeforeQuality = {};
                         if (gpu.vao == 0) {
                             try {
                                 rebuildViewerCaches(
@@ -1833,6 +1844,7 @@ int main(int argc, char** argv) {
                         }
                         state.enableClip = false;
                         state.lockClipPlane = false;
+                        saveQualityBeforeOperation();
                         clearQualityCache();
                         state.qualityEnabled = false;
                         state.activeQualityMetric = QualityMetric::None;
@@ -1871,6 +1883,7 @@ int main(int argc, char** argv) {
                         smoothingInProgress = true;
                         state.operationStatus = "正在优化…";
                     } catch (const std::exception& e) {
+                        pendingBeforeQuality = {};
                         if (gpu.vao == 0) {
                             try {
                                 rebuildViewerCaches(
@@ -1999,10 +2012,14 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                if (document.previousState() && document.undoLabel() == subdivisionUndoLabel) {
-                    if (ImGui::Button("细分质量对比")) {
-                        showSubdivisionQuality = true;
-                    }
+                if (document.previousState() && document.undoLabel() == subdivisionUndoLabel &&
+                    ImGui::Button("细分质量对比")) {
+                    showOperationQuality = true;
+                }
+                if (document.previousState() &&
+                    (document.undoLabel() == laplacianUndoLabel || document.undoLabel() == caeUndoLabel) &&
+                    ImGui::Button("平滑/优化前后质量对比")) {
+                    showOperationQuality = true;
                 }
                 if (qualityDisabled) {
                     ImGui::EndDisabled();
@@ -2146,58 +2163,75 @@ int main(int argc, char** argv) {
                 ImGui::End();
             }
 
-            if (showSubdivisionQuality) {
+            if (showOperationQuality) {
+                const bool isSubdivision = document.undoLabel() == subdivisionUndoLabel;
                 placeQualityWindow(580.0f, 720.0f, 64.0f);
-                if (ImGui::Begin(subdivisionQualityWindowTitle, &showSubdivisionQuality)) {
-                    const auto* parent = document.previousState();
+                if (ImGui::Begin(isSubdivision ? subdivisionQualityWindowTitle : smoothingQualityWindowTitle,
+                                 &showOperationQuality)) {
+                    const auto* before = document.previousState();
                     if (subdivisionInProgress || smoothingInProgress) {
                         ImGui::TextUnformatted("正在等待当前网格操作完成。");
-                    } else if (parent && document.undoLabel() == subdivisionUndoLabel) {
-                        ImGui::Text("细分级别：%u → %u", parent->subdivisionLevel, document.subdivisionLevel());
+                    } else if (before) {
+                        if (isSubdivision) {
+                            ImGui::Text("细分级别：%u → %u", before->subdivisionLevel, document.subdivisionLevel());
+                        } else {
+                            ImGui::TextUnformatted(document.undoLabel() == caeUndoLabel ? "CAE 优化" : "Laplacian 平滑");
+                        }
                         ImGui::SetNextItemWidth(0.5f * ImGui::CalcItemWidth());
-                        if (ImGui::BeginCombo("指标", qualityMetricName(subdivisionMetric))) {
+                        if (ImGui::BeginCombo("指标", qualityMetricName(comparisonMetric))) {
                             for (QualityMetric metric : qualityMetrics) {
-                                if (ImGui::Selectable(qualityMetricName(metric), subdivisionMetric == metric) &&
-                                    subdivisionMetric != metric) {
-                                    subdivisionMetric = metric;
-                                    subdivisionThreshold = defaultQualityThreshold(metric);
+                                if (ImGui::Selectable(qualityMetricName(metric), comparisonMetric == metric) &&
+                                    comparisonMetric != metric) {
+                                    comparisonMetric = metric;
+                                    comparisonThreshold = defaultQualityThreshold(metric);
                                     subdivisionComparison.reset();
-                                    subdivisionQualityError.clear();
+                                    smoothingComparison.reset();
+                                    comparisonError.clear();
                                 }
                             }
                             ImGui::EndCombo();
                         }
                         ImGui::SameLine();
-                        const bool compareRequested = ImGui::Button("比较父子单元质量");
+                        const bool compareRequested = ImGui::Button(isSubdivision ? "比较父子单元质量" : "比较前后质量");
                         ImGui::SetNextItemWidth(150.0f);
-                        if (ImGui::InputFloat(subdivisionMetric == QualityMetric::ScaledJacobian
+                        if (ImGui::InputFloat(comparisonMetric == QualityMetric::ScaledJacobian
                                                  ? "低于此值判为低质量##criterion" : "高于此值判为低质量##criterion",
-                                             &subdivisionThreshold, 0.0f, 0.0f, "%.5g")) {
+                                             &comparisonThreshold, 0.0f, 0.0f, "%.5g")) {
                             subdivisionComparison.reset();
-                            subdivisionQualityError.clear();
+                            smoothingComparison.reset();
+                            comparisonError.clear();
                         }
                         if (compareRequested) {
-                            subdivisionQualityError.clear();
+                            comparisonError.clear();
                             try {
-                                if (!std::isfinite(subdivisionThreshold)) {
+                                if (!std::isfinite(comparisonThreshold)) {
                                     throw std::invalid_argument("请输入有限的质量阈值");
                                 }
-                                const auto metricIndex = std::find(qualityMetrics.begin(), qualityMetrics.end(),
-                                                                    subdivisionMetric) - qualityMetrics.begin();
-                                auto& parentValues = parentQuality[metricIndex];
-                                if (parentValues.empty()) {
-                                    parentValues = computeQuality(subdivisionMetric, parent->mesh).rawValues;
+                                if (!isSubdivision && before->mesh.cells() != document.mesh().cells()) {
+                                    throw std::runtime_error("操作前后的单元连接关系不同");
                                 }
-                                const auto& childValues = ensureQualityResult(subdivisionMetric).rawValues;
-                                subdivisionComparison = compareSubdivisionQuality(subdivisionMetric, parentValues,
-                                                                                  childValues, subdivisionThreshold);
+                                const auto metricIndex = std::find(qualityMetrics.begin(), qualityMetrics.end(),
+                                                                    comparisonMetric) - qualityMetrics.begin();
+                                auto& beforeValues = beforeQuality[metricIndex];
+                                if (beforeValues.empty()) {
+                                    beforeValues = computeQuality(comparisonMetric, before->mesh).rawValues;
+                                }
+                                const auto& afterValues = ensureQualityResult(comparisonMetric).rawValues;
+                                if (isSubdivision) {
+                                    subdivisionComparison = compareSubdivisionQuality(comparisonMetric, beforeValues,
+                                                                                      afterValues, comparisonThreshold);
+                                } else {
+                                    smoothingComparison = compareSameTopologyQuality(comparisonMetric, beforeValues,
+                                                                                     afterValues, comparisonThreshold);
+                                }
                             } catch (const std::exception& e) {
                                 subdivisionComparison.reset();
-                                reportViewerError(subdivisionQualityError, "细分质量对比失败，请检查指标和阈值", e);
+                                smoothingComparison.reset();
+                                reportViewerError(comparisonError, "质量对比失败，请检查指标和阈值", e);
                             }
                         }
-                        if (!subdivisionQualityError.empty()) {
-                            ImGui::TextWrapped("%s", subdivisionQualityError.c_str());
+                        if (!comparisonError.empty()) {
+                            ImGui::TextWrapped("%s", comparisonError.c_str());
                         }
                         if (subdivisionComparison) {
                             const auto& comparison = *subdivisionComparison;
@@ -2225,15 +2259,28 @@ int main(int argc, char** argv) {
                                 ImGui::TreePop();
                             }
                             if (ImGui::TreeNode("父子质量差值")) {
-                                drawWorstChildDifferences(comparison);
+                                ImGui::TextWrapped("每个父单元与其最差子单元比较。负值表示改善，正值表示变差。");
+                                drawQualityDifferences(comparison.worstChildDifferences, "父单元");
                                 ImGui::TreePop();
                             }
                             const double peak = std::max({1.0, histogramPeak(comparison.parents),
                                 histogramPeak(comparison.children), histogramPeak(comparison.worstChildren)});
-                            drawQualityHistogram("父单元", comparison.parents, subdivisionThreshold, peak, true);
-                            drawQualityHistogram("全部子单元", comparison.children, subdivisionThreshold, peak, true);
+                            drawQualityHistogram("父单元", comparison.parents, comparisonThreshold, peak, true);
+                            drawQualityHistogram("全部子单元", comparison.children, comparisonThreshold, peak, true);
                             drawQualityHistogram("最差子单元", comparison.worstChildren,
-                                                 subdivisionThreshold, peak, true);
+                                                 comparisonThreshold, peak, true);
+                        }
+                        if (smoothingComparison) {
+                            const auto& comparison = *smoothingComparison;
+                            const double peak = std::max({1.0, histogramPeak(comparison.before),
+                                histogramPeak(comparison.after)});
+                            drawQualityHistogram("操作前", comparison.before, comparisonThreshold, peak, true);
+                            drawQualityHistogram("操作后", comparison.after, comparisonThreshold, peak, true);
+                            if (ImGui::TreeNodeEx("逐单元质量差值", ImGuiTreeNodeFlags_DefaultOpen)) {
+                                ImGui::TextWrapped("按同一单元配对。负值表示改善，正值表示变差。");
+                                drawQualityDifferences(comparison.differences, "单元");
+                                ImGui::TreePop();
+                            }
                         }
                     }
                 }
