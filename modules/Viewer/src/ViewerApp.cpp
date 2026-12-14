@@ -100,6 +100,13 @@ struct ViewerState {
     bool showWireframe = true;
     bool showStats = true;
     bool enableClip = false;
+    bool enablePeel = false;
+    int peelLayers = 0;
+    int pendingPeelLayers = 0;
+    static constexpr int defaultShellOpacity = 14;
+    int shellOpacity = defaultShellOpacity;
+
+    int activePeelLayers() const { return enablePeel ? peelLayers : 0; }
     bool lockClipPlane = false;
     float clipPosition = -1.1f;
     float pendingClipPosition = -1.1f;
@@ -124,6 +131,7 @@ struct ClipCacheKey {
     bool enabled = false;
     float offset = 0.0f;
     glm::vec3 objectNormal = glm::vec3(0.0f);
+    int peelLayers = 0;
 };
 
 struct ViewerRebuildTiming {
@@ -223,6 +231,8 @@ void resetDisplaySettings(ViewerState& state) {
     state.showSurface = true;
     state.showWireframe = true;
     state.enableClip = false;
+    state.enablePeel = false;
+    state.shellOpacity = ViewerState::defaultShellOpacity;
     state.lockClipPlane = false;
     state.clipPosition = -1.1f;
     state.pendingClipPosition = state.clipPosition;
@@ -404,7 +414,7 @@ ClipCacheKey makeClipCacheKey(const ClipPlane& clip) {
 }
 
 bool clipCacheChanged(const ClipCacheKey& a, const ClipCacheKey& b) {
-    if (a.enabled != b.enabled) {
+    if (a.enabled != b.enabled || a.peelLayers != b.peelLayers) {
         return true;
     }
     if (!a.enabled) {
@@ -488,6 +498,7 @@ void rebuildViewerCaches(const meshblock::Mesh& mesh,
     source = boundaryFaces != nullptr
         ? buildRenderSourceFromBoundaryFaces(mesh.positions(), *boundaryFaces)
         : buildRenderSource(mesh.positions(), mesh.cells(), RenderSourceMode::SurfaceOnly);
+    source.cells = &mesh.cells();
     const auto sourceEnd = std::chrono::steady_clock::now();
 
     const auto renderBegin = std::chrono::steady_clock::now();
@@ -512,6 +523,7 @@ void rebuildViewerCaches(const meshblock::Mesh& mesh,
         clipperAvailable = false;
     }
     state.enableClip = false;
+    state.enablePeel = false;
     state.lockClipPlane = false;
     lastClipKey = makeClipCacheKey(ClipPlane{});
 
@@ -523,17 +535,21 @@ void rebuildViewerCaches(const meshblock::Mesh& mesh,
     }
 }
 
+void checkClipCapacity(const meshblock::Mesh& mesh) {
+    GLint64 maxStorageBytes = 0;
+    glGetInteger64v(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &maxStorageBytes);
+    const auto maxBytes = static_cast<std::size_t>(maxStorageBytes);
+    if (mesh.cells().size() > maxBytes / sizeof(MeshBlock::Hex) ||
+        mesh.positions().size() > maxBytes / sizeof(glm::vec4)) {
+        throw std::runtime_error("Mesh exceeds the OpenGL storage buffer size limit for clipping");
+    }
+}
+
 void ensureClipResources(const meshblock::Mesh& mesh,
                          GpuClipper& clipper,
                          bool& available) {
     if (!available) {
-        GLint64 maxStorageBytes = 0;
-        glGetInteger64v(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &maxStorageBytes);
-        const auto maxBytes = static_cast<std::size_t>(maxStorageBytes);
-        if (mesh.cells().size() > maxBytes / sizeof(MeshBlock::Hex) ||
-            mesh.positions().size() > maxBytes / sizeof(glm::vec4)) {
-            throw std::runtime_error("Mesh exceeds the OpenGL storage buffer size limit for clipping");
-        }
+        checkClipCapacity(mesh);
         const auto source = buildRenderSource(mesh.positions(), mesh.cells(), RenderSourceMode::FullClipping);
         clipper = createGpuClipper(source);
         available = true;
@@ -794,7 +810,7 @@ void configureViewerFont() {
     if (glyphs.empty()) {
         ImFontGlyphRangesBuilder builder;
         builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
-        builder.AddText("轴阈…→");
+        builder.AddText("轴阈…→逐层剥离正在计算精确应用最大外壳不透明度");
         builder.BuildRanges(&glyphs);
     }
     for (const auto& path : fontPaths) {
@@ -1072,10 +1088,20 @@ in vec3 vColor;
 uniform vec3 uColor;
 uniform vec3 uCameraPosition;
 uniform int uUseLighting;
+uniform float uShellOpacity;
 
 out vec4 outColor;
 
 void main() {
+    if (uShellOpacity > 0.0) {
+        vec3 normal = normalize(cross(dFdx(vWorldPosition), dFdy(vWorldPosition)));
+        vec3 view = normalize(uCameraPosition - vWorldPosition);
+        float rim = pow(1.0 - clamp(abs(dot(normal, view)), 0.0, 1.0), 2.0);
+        float light = abs(dot(normal, normalize(vec3(0.35, 0.75, 0.55))));
+        vec3 tint = vec3(0.53, 0.78, 0.96) * (0.68 + 0.32 * light);
+        outColor = vec4(tint, min(1.0, uShellOpacity * (1.0 + 2.0 * rim)));
+        return;
+    }
     if (uUseLighting == 0) {
         outColor = vec4(uColor, 1.0);
         return;
@@ -1092,6 +1118,26 @@ void main() {
     outColor = vec4(color, 1.0);
 }
 )GLSL";
+
+void drawPeelShell(GLuint program, const GpuClipper& clipper, int opacity) {
+    const GLint location = glGetUniformLocation(program, "uShellOpacity");
+    glUniform1f(location, opacity / 100.0f);
+    glBindVertexArray(clipper.shellVao);
+
+    // Keep only the nearest surface so folds and back faces do not build up opacity.
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glDrawElements(GL_TRIANGLES, clipper.shellIndexCount, GL_UNSIGNED_INT, nullptr);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthFunc(GL_EQUAL);
+    glDepthMask(GL_FALSE);
+    glEnable(GL_BLEND);
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glDrawElements(GL_TRIANGLES, clipper.shellIndexCount, GL_UNSIGNED_INT, nullptr);
+    glDisable(GL_BLEND);
+    glDepthMask(GL_TRUE);
+    glDepthFunc(GL_LESS);
+    glUniform1f(location, 0.0f);
+}
 
 } // namespace
 
@@ -1231,6 +1277,11 @@ int main(int argc, char** argv) {
         GpuClipper gpuClipper;
         bool gpuClipperAvailable = false;
         ClipCacheKey lastClipKey = makeClipCacheKey(ClipPlane{});
+        struct PeelResult {
+            RenderSource source;
+            PeelData data;
+        };
+        std::future<PeelResult> peelJob;
         std::future<SubdivisionJobResult> subdivisionJob;
         bool subdivisionInProgress = false;
         std::future<SmoothingJobResult> smoothingJob;
@@ -1356,11 +1407,17 @@ int main(int argc, char** argv) {
 
         auto updateVisibleMesh = [&](const ClipPlane& clip, const std::vector<float>* values) {
             const auto* mask = refreshQualityThresholdMask();
-            if (clip.enabled || mask != nullptr) {
+            if (clip.enabled || mask != nullptr || state.activePeelLayers() > 0) {
                 ensureClipResources(document.mesh(), gpuClipper, gpuClipperAvailable);
                 render.bounds = renderSource.bounds;
-                updateGpuMeshWithClipCompute(gpuClipper, gpu, render, clip, values, mask);
+                updateGpuMeshWithClipCompute(gpuClipper, gpu, render, clip, values, mask, state.activePeelLayers());
             } else {
+                // The fast subdivision preview has no cell IDs for surface coloring.
+                if (values && !renderSource.faces.empty() &&
+                    renderSource.faces.front().sourceCell == std::numeric_limits<uint32_t>::max()) {
+                    renderSource = buildRenderSource(
+                        document.mesh().positions(), document.mesh().cells(), RenderSourceMode::SurfaceOnly);
+                }
                 rebuildSurfaceMesh(renderSource, render, values);
                 updateGpuMesh(gpu, render);
             }
@@ -1368,10 +1425,6 @@ int main(int argc, char** argv) {
 
         auto applyQualityValues = [&](const std::vector<float>& values) {
             state.surfaceColor = glm::vec3(1.0f);
-            if (!state.enableClip && !state.qualityThresholdEnabled) {
-                renderSource = buildRenderSource(
-                    document.mesh().positions(), document.mesh().cells(), RenderSourceMode::SurfaceOnly);
-            }
             const ClipPlane clip = state.enableClip ? makeActiveClipPlane(state, renderSource.bounds) : ClipPlane{};
             updateVisibleMesh(clip, &values);
         };
@@ -1404,6 +1457,34 @@ int main(int argc, char** argv) {
             }
             std::cout << "  quality filter: PASS\n";
 
+            const auto peelData = computePeelData(buildRenderSource(
+                document.mesh().positions(), document.mesh().cells(), RenderSourceMode::FullClipping));
+            const auto& depths = peelData.depths;
+            uploadPeelData(gpuClipper, peelData);
+            const int deepest = gpuClipper.maxPeelDepth;
+            for (int layers : {std::min(1, deepest), deepest + 1, deepest, 0}) {
+                updateGpuMeshWithClipCompute(gpuClipper, gpu, render, ClipPlane{}, nullptr, nullptr, layers);
+                const auto expected = std::count_if(depths.begin(), depths.end(),
+                    [layers](uint32_t depth) { return depth >= static_cast<uint32_t>(layers); });
+                if (layers == 0 && gpuClipper.shellIndexCount != gpu.triangleIndexCount) {
+                    throw std::runtime_error("Peel shell does not match the unfiltered boundary");
+                }
+                if (render.visibleCells != expected || (render.boundaryFaces == 0) != (expected == 0) ||
+                    (expected == 0 && (gpu.triangleIndexCount != 0 || gpu.lineIndexCount != 0))) {
+                    throw std::runtime_error("GPU peeling failed");
+                }
+                std::cout << "  peel " << layers << ": " << render.visibleCells
+                          << " cells, " << render.boundaryFaces << " faces\n";
+            }
+            for (size_t i = 0; i < filter.size(); ++i) {
+                filter[i] = depths[i] < static_cast<uint32_t>(deepest);
+            }
+            updateGpuMeshWithClipCompute(gpuClipper, gpu, render, smokeClip, nullptr, &filter, deepest);
+            if (render.visibleCells || render.boundaryFaces) {
+                throw std::runtime_error("GPU peeling with clipping and quality filtering failed");
+            }
+            std::cout << "  peel filter: PASS\n";
+
             destroyGpuClipper(gpuClipper);
             destroyGpuMesh(gpu);
             glDeleteProgram(program);
@@ -1431,6 +1512,20 @@ int main(int argc, char** argv) {
             ImGui_ImplOpenGL3_NewFrame();
             ImGui_ImplGlfw_NewFrame();
             ImGui::NewFrame();
+
+            if (peelJob.valid() && peelJob.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+                try {
+                    auto result = peelJob.get();
+                    if (!gpuClipperAvailable) {
+                        gpuClipper = createGpuClipper(result.source);
+                        gpuClipperAvailable = true;
+                    }
+                    uploadPeelData(gpuClipper, result.data);
+                } catch (const std::exception& e) {
+                    state.enablePeel = false;
+                    reportViewerError(state.operationStatus, "逐层剥离初始化失败", e);
+                }
+            }
 
             if (subdivisionInProgress &&
                 subdivisionJob.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
@@ -1571,7 +1666,7 @@ int main(int argc, char** argv) {
             if (state.showStats) {
                 ImGui::Begin(meshWindowTitle, &state.showStats);
                 const bool hasMesh = !document.mesh().positions().empty() && !document.mesh().cells().empty();
-                const bool operationBusy = subdivisionInProgress || smoothingInProgress;
+                const bool operationBusy = subdivisionInProgress || smoothingInProgress || peelJob.valid();
                 ImGui::Text("文件：%s", hasMesh ? document.path().c_str() : "无");
                 ImGui::Text("细分级别：%u", document.subdivisionLevel());
                 ImGui::Text("顶点数：%zu", document.mesh().positions().size());
@@ -1621,10 +1716,12 @@ int main(int argc, char** argv) {
                             state.qualityEnabled = false;
                             state.activeQualityMetric = QualityMetric::None;
                             renderSource = std::move(newSource);
+                            renderSource.cells = &document.mesh().cells();
                             render = std::move(newRender);
                             render.bounds = renderSource.bounds;
                             resetCameraToBounds(state, renderSource.bounds);
                             state.enableClip = false;
+                            state.enablePeel = false;
                             state.lockClipPlane = false;
                             gpu = uploadRenderMesh(render);
                             lastClipKey = makeClipCacheKey(ClipPlane{});
@@ -1676,6 +1773,7 @@ int main(int argc, char** argv) {
                                 gpuClipperAvailable);
                             if (document.mesh().positions().empty() || document.mesh().cells().empty()) {
                                 state.enableClip = false;
+                                state.enablePeel = false;
                                 state.lockClipPlane = false;
                                 lastClipKey = makeClipCacheKey(ClipPlane{});
                                 gpu = uploadRenderMesh(render);
@@ -1709,11 +1807,12 @@ int main(int argc, char** argv) {
                     try {
                         const std::size_t sourceVertexCount = document.mesh().positions().size();
                         const std::size_t sourceCellCount = document.mesh().cells().size();
-                        if (state.enableClip && !renderSource.positions.empty()) {
+                        if ((state.enableClip || state.activePeelLayers() > 0) && !renderSource.positions.empty()) {
                             rebuildSurfaceMesh(renderSource, render);
                             updateGpuMesh(gpu, render);
                         }
                         state.enableClip = false;
+                        state.enablePeel = false;
                         state.lockClipPlane = false;
                         saveQualityBeforeOperation();
                         clearQualityCache();
@@ -1772,11 +1871,12 @@ int main(int argc, char** argv) {
                         const bool smoothBoundary = state.smoothBoundary;
                         std::vector<std::array<uint32_t, 4>> boundaryFaces =
                             boundaryFacesFromRenderSource(renderSource);
-                        if (state.enableClip && !renderSource.positions.empty()) {
+                        if ((state.enableClip || state.activePeelLayers() > 0) && !renderSource.positions.empty()) {
                             rebuildSurfaceMesh(renderSource, render);
                             updateGpuMesh(gpu, render);
                         }
                         state.enableClip = false;
+                        state.enablePeel = false;
                         state.lockClipPlane = false;
                         saveQualityBeforeOperation();
                         clearQualityCache();
@@ -1844,11 +1944,12 @@ int main(int argc, char** argv) {
                         const bool smoothBoundary = state.smoothBoundary;
                         std::vector<std::array<uint32_t, 4>> boundaryFaces =
                             boundaryFacesFromRenderSource(renderSource);
-                        if (state.enableClip && !renderSource.positions.empty()) {
+                        if ((state.enableClip || state.activePeelLayers() > 0) && !renderSource.positions.empty()) {
                             rebuildSurfaceMesh(renderSource, render);
                             updateGpuMesh(gpu, render);
                         }
                         state.enableClip = false;
+                        state.enablePeel = false;
                         state.lockClipPlane = false;
                         saveQualityBeforeOperation();
                         clearQualityCache();
@@ -1925,7 +2026,7 @@ int main(int argc, char** argv) {
                             state.activeQualityMetric = QualityMetric::None;
                             state.qualityThresholdEnabled = false;
                             qualityThresholdMask.clear();
-                            if (!state.enableClip) {
+                            if (!state.enableClip && state.activePeelLayers() == 0) {
                                 rebuildSurfaceMesh(renderSource, render);
                                 updateGpuMesh(gpu, render);
                             } else {
@@ -2078,8 +2179,26 @@ int main(int argc, char** argv) {
                         state.lockClipPlane = false;
                     }
                 }
+                ImGui::SameLine();
+                if (ImGui::Checkbox("逐层剥离", &state.enablePeel) && state.enablePeel) {
+                    state.peelLayers = state.pendingPeelLayers = 0;
+                    if (!gpuClipper.peelDepthSsbo) {
+                        try {
+                            checkClipCapacity(document.mesh());
+                            // Mesh replacement and edits stay disabled while the worker borrows the mesh.
+                            peelJob = std::async(std::launch::async, [&mesh = document.mesh()] {
+                                PeelResult result;
+                                result.source = buildRenderSource(mesh.positions(), mesh.cells(), RenderSourceMode::FullClipping);
+                                result.data = computePeelData(result.source);
+                                return result;
+                            });
+                        } catch (const std::exception& e) {
+                            state.enablePeel = false;
+                            reportViewerError(state.operationStatus, "逐层剥离初始化失败", e);
+                        }
+                    }
+                }
                 if (state.enableClip) {
-                    ImGui::SameLine();
                     if (ImGui::Checkbox("锁定剖切平面", &state.lockClipPlane) && state.lockClipPlane) {
                         state.lockedClipNormal = makeViewClipNormal(state);
                     }
@@ -2096,9 +2215,29 @@ int main(int argc, char** argv) {
                     ImGui::SameLine();
                     ImGui::TextUnformatted("精确位置");
                 }
+                if (state.enablePeel) {
+                    if (peelJob.valid()) {
+                        ImGui::TextUnformatted("正在计算剥离层数…");
+                    } else {
+                        const int maximum = gpuClipper.maxPeelDepth + 1;
+                        if (ImGui::SliderInt("剥离层数", &state.peelLayers, 0, maximum, "%d", ImGuiSliderFlags_AlwaysClamp)) {
+                            state.pendingPeelLayers = state.peelLayers;
+                        }
+                        ImGui::SetNextItemWidth(195.0f);
+                        ImGui::InputInt("##PeelValue", &state.pendingPeelLayers, 1, 10);
+                        const bool enter = ImGui::IsItemDeactivated() &&
+                            (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter));
+                        ImGui::SameLine();
+                        if (ImGui::Button("应用##Peel") || enter) {
+                            state.peelLayers = std::clamp(state.pendingPeelLayers, 0, maximum);
+                            state.pendingPeelLayers = state.peelLayers;
+                        }
+                        ImGui::SameLine();
+                        ImGui::Text("最大 %d 层", maximum);
+                        ImGui::SliderInt("外壳不透明度", &state.shellOpacity, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+                    }
+                }
                 if (!hasMesh || operationBusy) {
-                    state.enableClip = false;
-                    state.lockClipPlane = false;
                     ImGui::EndDisabled();
                 }
                 ImGui::SliderFloat("线宽", &state.lineWidth, 1.0f, 4.0f, "%.1f");
@@ -2298,7 +2437,8 @@ int main(int argc, char** argv) {
             const ClipPlane currentClip = state.enableClip && hasClipSource
                 ? makeActiveClipPlane(state, renderSource.bounds)
                 : ClipPlane{};
-            const ClipCacheKey currentClipKey = makeClipCacheKey(currentClip);
+            ClipCacheKey currentClipKey = makeClipCacheKey(currentClip);
+            currentClipKey.peelLayers = state.activePeelLayers();
             const std::vector<float>* activeCellScalars = activeQualityDisplayValues();
             if (clipCacheChanged(lastClipKey, currentClipKey)) {
                 try {
@@ -2306,6 +2446,7 @@ int main(int argc, char** argv) {
                     lastClipKey = currentClipKey;
                 } catch (const std::exception& e) {
                     state.enableClip = false;
+                    state.enablePeel = false;
                     state.lockClipPlane = false;
                     lastClipKey = makeClipCacheKey(ClipPlane{});
                     reportViewerError(state.operationStatus, "剖切设置失败", e);
@@ -2318,7 +2459,9 @@ int main(int argc, char** argv) {
                                                     static_cast<float>(width) / static_cast<float>(height),
                                                     0.001f,
                                                     std::max(1000.0f, state.camera.distance * 20.0f));
-            const glm::vec3 modelCenter = hasPreviewMesh
+            const bool showPeelShell = state.activePeelLayers() > 0 &&
+                state.shellOpacity > 0 && gpuClipper.shellIndexCount > 0;
+            const glm::vec3 modelCenter = (hasPreviewMesh || showPeelShell)
                 ? 0.5f * (render.bounds.min + render.bounds.max)
                 : glm::vec3(0.0f);
             const glm::mat4 model =
@@ -2360,6 +2503,10 @@ int main(int argc, char** argv) {
                     glVertexArrayElementBuffer(gpu.vao, gpu.lineEbo);
                     glDrawElements(GL_LINES, gpu.lineIndexCount, GL_UNSIGNED_INT, nullptr);
                     glDepthFunc(GL_LESS);
+                }
+
+                if (showPeelShell) {
+                    drawPeelShell(program, gpuClipper, state.shellOpacity);
                 }
             };
 

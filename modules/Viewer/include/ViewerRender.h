@@ -82,6 +82,11 @@ struct GpuClipper {
     GLuint countersSsbo = 0;
     GLuint qualitySsbo = 0;
     GLuint cellMaskSsbo = 0;
+    GLuint peelDepthSsbo = 0;
+    GLuint shellVao = 0;
+    GLuint shellEbo = 0;
+    GLsizei shellIndexCount = 0;
+    int maxPeelDepth = 0;
     uint32_t cellCount = 0;
     uint32_t faceCount = 0;
     uint32_t qualityCellCount = 0;
@@ -101,6 +106,13 @@ GpuMesh uploadRenderMesh(const RenderMesh& render);
 void updateGpuMesh(GpuMesh& gpu, const RenderMesh& render);
 void destroyGpuMesh(GpuMesh& gpu);
 
+struct PeelData {
+    std::vector<uint32_t> depths;
+    std::vector<uint32_t> shellIndices;
+};
+
+PeelData computePeelData(const RenderSource& source);
+void uploadPeelData(GpuClipper& clipper, const PeelData& data);
 GpuClipper createGpuClipper(const RenderSource& source);
 void destroyGpuClipper(GpuClipper& clipper);
 void updateGpuClipperQuality(GpuClipper& clipper, const std::vector<float>* cellScalars);
@@ -109,6 +121,7 @@ void updateGpuMeshWithClipCompute(GpuClipper& clipper,
                                   RenderMesh& render,
                                   const ClipPlane& clip,
                                   const std::vector<float>* cellScalars = nullptr,
-                                  const std::vector<uint32_t>* cellMask = nullptr);
+                                  const std::vector<uint32_t>* cellMask = nullptr,
+                                  int peelLayers = 0);
 
 } // namespace meshblock::viewer

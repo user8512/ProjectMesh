@@ -565,6 +565,8 @@ layout(std430, binding = 3) buffer Counters { uint counters[]; };
 layout(std430, binding = 4) readonly buffer CellMask { uint cellMask[]; };
 
 uniform uint uCellCount;
+layout(std430, binding = 5) readonly buffer PeelDepths { uint peelDepths[]; };
+uniform uint uPeelLayers;
 uniform bool uUseCellMask;
 uniform bool uUseClipPlane;
 uniform vec3 uClipNormal;
@@ -578,6 +580,9 @@ void main() {
     }
 
     bool visible = !uUseCellMask || cellMask[cellId] != 0u;
+    if (uPeelLayers > 0u && peelDepths[cellId] < uPeelLayers) {
+        visible = false;
+    }
     uint cellBase = cellId * 8u;
     for (uint i = 0u; uUseClipPlane && visible && i < 8u; ++i) {
         uint vertexId = cells[cellBase + i];
@@ -777,6 +782,97 @@ void dispatchClipWork(uint32_t itemCount) {
     glDispatchCompute(groupsX, (groups - 1) / groupsX + 1, 1);
 }
 
+PeelData computePeelData(const RenderSource& source) {
+    if (!source.cells || source.faceCells.size() != source.cells->size() * 6) {
+        throw std::runtime_error("Peeling requires full hex face incidence");
+    }
+    const auto count = source.cells->size();
+    constexpr uint32_t unseen = std::numeric_limits<uint32_t>::max();
+    PeelData data;
+    auto& depths = data.depths;
+    depths.assign(count, unseen);
+    std::vector<std::array<uint32_t, 6>> cellFaces(count);
+    std::vector<uint8_t> degree(count, 0);
+    std::vector<uint32_t> queue;
+    queue.reserve(count);
+    for (uint32_t id = 0; id < source.faces.size(); ++id) {
+        const auto& face = source.faces[id];
+        for (uint32_t j = 0; j < face.incidentCount; ++j) {
+            const auto cell = source.faceCells[face.incidentOffset + j];
+            if (face.incidentCount == 1) {
+                const auto& v = face.verts;
+                data.shellIndices.insert(data.shellIndices.end(), {v[0], v[1], v[2], v[0], v[2], v[3]});
+                if (depths[cell] == unseen) {
+                    depths[cell] = 0;
+                    queue.push_back(cell);
+                }
+            } else {
+                cellFaces[cell][degree[cell]++] = id;
+            }
+        }
+    }
+
+    // Visit each shared face from its shallowest incident cell only.
+    std::vector<bool> visited(source.faces.size(), false);
+    for (size_t head = 0; head < queue.size(); ++head) {
+        const auto cell = queue[head];
+        for (unsigned i = 0; i < degree[cell]; ++i) {
+            const auto id = cellFaces[cell][i];
+            if (visited[id]) continue;
+            visited[id] = true;
+            const auto& face = source.faces[id];
+            for (uint32_t j = 0; j < face.incidentCount; ++j) {
+                const auto next = source.faceCells[face.incidentOffset + j];
+                if (depths[next] == unseen) {
+                    depths[next] = depths[cell] + 1;
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+    if (queue.size() != count) {
+        throw std::runtime_error("Mesh contains a component with no boundary faces");
+    }
+    return data;
+}
+
+void uploadPeelData(GpuClipper& clipper, const PeelData& data) {
+    const auto& depths = data.depths;
+    if (depths.empty() || depths.size() != clipper.cellCount) {
+        throw std::runtime_error("Invalid peel depth count");
+    }
+    if (data.shellIndices.size() > std::numeric_limits<GLsizei>::max()) {
+        throw std::runtime_error("Peel shell exceeds OpenGL draw count limits");
+    }
+    // Reuse the clipper's original positions, independent of the filtered mesh.
+    GLuint vao = 0, indices = 0, buffer = 0;
+    try {
+        buffer = createStorageBuffer(depths);
+        indices = createStorageBuffer(data.shellIndices);
+        glCreateVertexArrays(1, &vao);
+        glVertexArrayVertexBuffer(vao, 0, clipper.positionsSsbo, 0, sizeof(glm::vec4));
+        glEnableVertexArrayAttrib(vao, 0);
+        glVertexArrayAttribFormat(vao, 0, 3, GL_FLOAT, GL_FALSE, 0);
+        glVertexArrayElementBuffer(vao, indices);
+        if (glGetError() != GL_NO_ERROR) {
+            throw std::runtime_error("OpenGL could not initialize the peel shell");
+        }
+    } catch (...) {
+        glDeleteVertexArrays(1, &vao);
+        glDeleteBuffers(1, &indices);
+        glDeleteBuffers(1, &buffer);
+        throw;
+    }
+    glDeleteVertexArrays(1, &clipper.shellVao);
+    glDeleteBuffers(1, &clipper.shellEbo);
+    glDeleteBuffers(1, &clipper.peelDepthSsbo);
+    clipper.shellVao = vao;
+    clipper.shellEbo = indices;
+    clipper.shellIndexCount = static_cast<GLsizei>(data.shellIndices.size());
+    clipper.peelDepthSsbo = buffer;
+    clipper.maxPeelDepth = static_cast<int>(*std::max_element(depths.begin(), depths.end()));
+}
+
 GpuClipper createGpuClipper(const RenderSource& source) {
     GLint maxStorageBindings = 0;
     glGetIntegerv(GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS, &maxStorageBindings);
@@ -852,6 +948,9 @@ GpuClipper createGpuClipper(const RenderSource& source) {
 }
 
 void destroyGpuClipper(GpuClipper& clipper) {
+    glDeleteVertexArrays(1, &clipper.shellVao);
+    glDeleteBuffers(1, &clipper.shellEbo);
+    glDeleteBuffers(1, &clipper.peelDepthSsbo);
     glDeleteBuffers(1, &clipper.cellMaskSsbo);
     glDeleteBuffers(1, &clipper.qualitySsbo);
     glDeleteBuffers(1, &clipper.countersSsbo);
@@ -879,7 +978,7 @@ void bindGpuClipperSourceBuffers(const GpuClipper& clipper) {
 }
 
 uint32_t countGpuClipFaces(GpuClipper& clipper, const ClipPlane& clip, const Bounds& bounds, uint32_t& visibleCells,
-                           const std::vector<uint32_t>* cellMask) {
+                           const std::vector<uint32_t>* cellMask, int peelLayers) {
     const uint32_t zeroCounters[2] = {0, 0};
     glNamedBufferSubData(clipper.countersSsbo, 0, sizeof(zeroCounters), zeroCounters);
     bindGpuClipperSourceBuffers(clipper);
@@ -894,7 +993,11 @@ uint32_t countGpuClipFaces(GpuClipper& clipper, const ClipPlane& clip, const Bou
                           cellMask->data(), GL_DYNAMIC_DRAW);
     }
 
+    if (peelLayers > 0) {
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, clipper.peelDepthSsbo);
+    }
     glUseProgram(clipper.visibilityProgram);
+    glUniform1ui(glGetUniformLocation(clipper.visibilityProgram, "uPeelLayers"), peelLayers);
     glUniform1ui(glGetUniformLocation(clipper.visibilityProgram, "uCellCount"), clipper.cellCount);
     glUniform1i(glGetUniformLocation(clipper.visibilityProgram, "uUseCellMask"), cellMask != nullptr);
     glUniform1i(glGetUniformLocation(clipper.visibilityProgram, "uUseClipPlane"), clip.enabled);
@@ -905,6 +1008,7 @@ uint32_t countGpuClipFaces(GpuClipper& clipper, const ClipPlane& clip, const Bou
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, clipper.facesSsbo);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, clipper.faceIncidentsSsbo);
     glUseProgram(clipper.countProgram);
     glUniform1ui(glGetUniformLocation(clipper.countProgram, "uFaceCount"), clipper.faceCount);
     dispatchClipWork(clipper.faceCount);
@@ -974,10 +1078,11 @@ void updateGpuMeshWithClipCompute(GpuClipper& clipper,
                                   RenderMesh& render,
                                   const ClipPlane& clip,
                                   const std::vector<float>* cellScalars,
-                                  const std::vector<uint32_t>* cellMask) {
+                                  const std::vector<uint32_t>* cellMask,
+                                  int peelLayers) {
     updateGpuClipperQuality(clipper, cellScalars);
     uint32_t visibleCells = 0;
-    const uint32_t visibleFaces = countGpuClipFaces(clipper, clip, render.bounds, visibleCells, cellMask);
+    const uint32_t visibleFaces = countGpuClipFaces(clipper, clip, render.bounds, visibleCells, cellMask, peelLayers);
     if (visibleFaces > std::numeric_limits<uint32_t>::max() / 8) {
         throw std::runtime_error("Visible render mesh exceeds 32-bit index limits");
     }
