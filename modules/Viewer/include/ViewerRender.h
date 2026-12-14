@@ -49,6 +49,26 @@ struct RenderSource {
     Bounds bounds;
 };
 
+enum class SingularKind : size_t { Interior3, Interior5, InteriorOther, Boundary1, BoundaryOther, Node, Count };
+constexpr size_t singularKindCount = static_cast<size_t>(SingularKind::Count);
+using SingularSelection = std::array<bool, singularKindCount>;
+
+struct SingularGraph {
+    std::vector<glm::vec3> vertices;
+    std::array<GLsizei, singularKindCount> counts{};
+};
+
+struct GpuSingularGraph {
+    GLuint vao = 0;
+    GLuint vbo = 0;
+    std::array<GLsizei, singularKindCount> counts{};
+};
+
+SingularGraph buildSingularGraph(const std::vector<Vec3>& positions, const std::vector<MeshBlock::Hex>& cells,
+                                 const RenderSource& surface);
+void uploadSingularGraph(GpuSingularGraph& gpu, const SingularGraph& graph);
+void destroySingularGraph(GpuSingularGraph& gpu);
+
 struct ClipPlane {
     bool enabled = false;
     glm::vec3 normal = glm::vec3(0.0f, 0.0f, 1.0f);

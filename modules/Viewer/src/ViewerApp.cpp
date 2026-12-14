@@ -93,7 +93,25 @@ struct Camera {
     }
 };
 
+struct SingularStyle {
+    const char* label;
+    glm::vec3 color;
+};
+
+const std::array<SingularStyle, singularKindCount> singularStyles{{
+    {"内部边（3 价）", {0.08f, 0.42f, 1.0f}},
+    {"内部边（5 价）", {1.0f, 0.15f, 0.14f}},
+    {"内部边（其他奇异价数）", {0.70f, 0.26f, 1.0f}},
+    {"边界边（1 价）", {0.08f, 0.77f, 0.48f}},
+    {"边界边（其他奇异价数）", {1.0f, 0.52f, 0.09f}},
+    {"奇异节点", {1.0f, 0.85f, 0.05f}}
+}};
+
+constexpr SingularSelection defaultSingularSelection{true, true, true, true, true, true};
+
 struct ViewerState {
+    bool highlightSingular = false;
+    SingularSelection singularSelection = defaultSingularSelection;
     Camera camera;
     glm::quat modelRotation = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
     bool showSurface = true;
@@ -233,6 +251,8 @@ void resetDisplaySettings(ViewerState& state) {
     state.enableClip = false;
     state.enablePeel = false;
     state.shellOpacity = ViewerState::defaultShellOpacity;
+    state.highlightSingular = false;
+    state.singularSelection = defaultSingularSelection;
     state.lockClipPlane = false;
     state.clipPosition = -1.1f;
     state.pendingClipPosition = state.clipPosition;
@@ -811,6 +831,7 @@ void configureViewerFont() {
         ImFontGlyphRangesBuilder builder;
         builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
         builder.AddText("轴阈…→逐层剥离正在计算精确应用最大外壳不透明度");
+        builder.AddText("奇异高亮类型内部边界其他价数节点已选项全反清空失败（），");
         builder.BuildRanges(&glyphs);
     }
     for (const auto& path : fontPaths) {
@@ -1102,6 +1123,15 @@ void main() {
         outColor = vec4(tint, min(1.0, uShellOpacity * (1.0 + 2.0 * rim)));
         return;
     }
+    if (uUseLighting == 2) {
+        vec2 xy = gl_PointCoord * 2.0 - 1.0;
+        float r2 = dot(xy, xy);
+        if (r2 > 1.0) discard;
+        vec3 normal = vec3(xy, sqrt(1.0 - r2));
+        float light = max(dot(normal, normalize(vec3(-0.4, -0.55, 0.8))), 0.0);
+        outColor = vec4(uColor * (0.62 + 0.38 * light) + 0.32 * pow(light, 16.0), 1.0);
+        return;
+    }
     if (uUseLighting == 0) {
         outColor = vec4(uColor, 1.0);
         return;
@@ -1118,6 +1148,54 @@ void main() {
     outColor = vec4(color, 1.0);
 }
 )GLSL";
+
+void singularMenu(SingularSelection& selected, const GpuSingularGraph& graph) {
+    const auto count = std::count(selected.begin(), selected.end(), true);
+    const auto preview = "已选 " + std::to_string(count) + " / " + std::to_string(selected.size()) + " 项";
+    if (!ImGui::BeginCombo("奇异类型", preview.c_str(), ImGuiComboFlags_HeightLarge)) return;
+    if (ImGui::Button("全选")) selected.fill(true);
+    ImGui::SameLine();
+    if (ImGui::Button("清空")) selected.fill(false);
+    ImGui::SameLine();
+    if (ImGui::Button("反选")) {
+        for (bool& item : selected) item = !item;
+    }
+    ImGui::Separator();
+    for (size_t i = 0; i < selected.size(); ++i) {
+        const auto& style = singularStyles[i];
+        ImGui::PushID(static_cast<int>(i));
+        ImGui::ColorButton("##color", ImVec4(style.color.r, style.color.g, style.color.b, 1),
+                           ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop);
+        ImGui::SameLine();
+        ImGui::Checkbox(style.label, &selected[i]);
+        ImGui::SameLine();
+        const bool node = i == static_cast<size_t>(SingularKind::Node);
+        ImGui::TextDisabled("%d", graph.counts[i] / (node ? 1 : 2));
+        ImGui::PopID();
+    }
+    ImGui::EndCombo();
+}
+
+void drawSingularGraph(GLuint program, const GpuSingularGraph& graph, const SingularSelection& selected) {
+    // Keep the current mesh depth and include coincident surface edges and nodes.
+    glDepthFunc(GL_LEQUAL);
+    glBindVertexArray(graph.vao);
+    glLineWidth(3.0f);
+    glPointSize(10.0f);
+    GLint first = 0;
+    for (size_t i = 0; i < selected.size(); ++i) {
+        if (selected[i] && graph.counts[i]) {
+            const bool node = i == static_cast<size_t>(SingularKind::Node);
+            glUniform3fv(glGetUniformLocation(program, "uColor"), 1, glm::value_ptr(singularStyles[i].color));
+            glUniform1i(glGetUniformLocation(program, "uUseLighting"), node ? 2 : 0);
+            glDrawArrays(node ? GL_POINTS : GL_LINES, first, graph.counts[i]);
+        }
+        first += graph.counts[i];
+    }
+    glLineWidth(1.0f);
+    glPointSize(1.0f);
+    glDepthFunc(GL_LESS);
+}
 
 void drawPeelShell(GLuint program, const GpuClipper& clipper, int opacity) {
     const GLint location = glGetUniformLocation(program, "uShellOpacity");
@@ -1282,6 +1360,12 @@ int main(int argc, char** argv) {
             PeelData data;
         };
         std::future<PeelResult> peelJob;
+        std::future<SingularGraph> singularJob;
+        GpuSingularGraph singularGraph;
+        auto clearSingularGraph = [&]() {
+            state.highlightSingular = false;
+            destroySingularGraph(singularGraph);
+        };
         std::future<SubdivisionJobResult> subdivisionJob;
         bool subdivisionInProgress = false;
         std::future<SmoothingJobResult> smoothingJob;
@@ -1461,6 +1545,14 @@ int main(int argc, char** argv) {
                 document.mesh().positions(), document.mesh().cells(), RenderSourceMode::FullClipping));
             const auto& depths = peelData.depths;
             uploadPeelData(gpuClipper, peelData);
+            const auto graph = buildSingularGraph(document.mesh().positions(), document.mesh().cells(), renderSource);
+            uploadSingularGraph(singularGraph, graph);
+            std::cout << "  singular edges and nodes:";
+            for (size_t i = 0; i < singularKindCount; ++i) {
+                std::cout << ' ' << graph.counts[i] / (i == static_cast<size_t>(SingularKind::Node) ? 1 : 2);
+            }
+            std::cout << '\n';
+            clearSingularGraph();
             const int deepest = gpuClipper.maxPeelDepth;
             for (int layers : {std::min(1, deepest), deepest + 1, deepest, 0}) {
                 updateGpuMeshWithClipCompute(gpuClipper, gpu, render, ClipPlane{}, nullptr, nullptr, layers);
@@ -1513,6 +1605,14 @@ int main(int argc, char** argv) {
             ImGui_ImplGlfw_NewFrame();
             ImGui::NewFrame();
 
+            if (singularJob.valid() && singularJob.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+                try {
+                    uploadSingularGraph(singularGraph, singularJob.get());
+                } catch (const std::exception& e) {
+                    clearSingularGraph();
+                    reportViewerError(state.operationStatus, "奇异高亮计算失败", e);
+                }
+            }
             if (peelJob.valid() && peelJob.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
                 try {
                     auto result = peelJob.get();
@@ -1664,9 +1764,14 @@ int main(int argc, char** argv) {
             }
 
             if (state.showStats) {
+                const float controlsWidth = ImGui::CalcTextSize("视角剖切逐层剥离奇异高亮").x +
+                    3 * (ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x) +
+                    2 * (ImGui::GetStyle().ItemSpacing.x + ImGui::GetStyle().WindowPadding.x) +
+                    ImGui::GetStyle().ScrollbarSize;
+                ImGui::SetNextWindowSizeConstraints(ImVec2(controlsWidth, 0), ImVec2(FLT_MAX, FLT_MAX));
                 ImGui::Begin(meshWindowTitle, &state.showStats);
                 const bool hasMesh = !document.mesh().positions().empty() && !document.mesh().cells().empty();
-                const bool operationBusy = subdivisionInProgress || smoothingInProgress || peelJob.valid();
+                const bool operationBusy = subdivisionInProgress || smoothingInProgress || peelJob.valid() || singularJob.valid();
                 ImGui::Text("文件：%s", hasMesh ? document.path().c_str() : "无");
                 ImGui::Text("细分级别：%u", document.subdivisionLevel());
                 ImGui::Text("顶点数：%zu", document.mesh().positions().size());
@@ -1702,6 +1807,7 @@ int main(int argc, char** argv) {
                                 throw std::runtime_error("No boundary faces were extracted from the imported mesh");
                             }
 
+                            clearSingularGraph();
                             releaseRenderCaches(
                                 renderSource,
                                 render,
@@ -1765,6 +1871,7 @@ int main(int argc, char** argv) {
                             clearQualityCache();
                             state.qualityEnabled = false;
                             state.activeQualityMetric = QualityMetric::None;
+                            clearSingularGraph();
                             releaseRenderCaches(
                                 renderSource,
                                 render,
@@ -1819,6 +1926,7 @@ int main(int argc, char** argv) {
                         state.qualityEnabled = false;
                         state.activeQualityMetric = QualityMetric::None;
                         lastClipKey = makeClipCacheKey(ClipPlane{});
+                        clearSingularGraph();
                         releaseSubdivisionCaches(
                             renderSource,
                             gpuClipper,
@@ -1883,6 +1991,7 @@ int main(int argc, char** argv) {
                         state.qualityEnabled = false;
                         state.activeQualityMetric = QualityMetric::None;
                         lastClipKey = makeClipCacheKey(ClipPlane{});
+                        clearSingularGraph();
                         releaseSubdivisionCaches(
                             renderSource,
                             gpuClipper,
@@ -1956,6 +2065,7 @@ int main(int argc, char** argv) {
                         state.qualityEnabled = false;
                         state.activeQualityMetric = QualityMetric::None;
                         lastClipKey = makeClipCacheKey(ClipPlane{});
+                        clearSingularGraph();
                         releaseSubdivisionCaches(
                             renderSource,
                             gpuClipper,
@@ -2197,6 +2307,21 @@ int main(int argc, char** argv) {
                             reportViewerError(state.operationStatus, "逐层剥离初始化失败", e);
                         }
                     }
+                }
+                ImGui::SameLine();
+                if (ImGui::Checkbox("奇异高亮", &state.highlightSingular) && state.highlightSingular && !singularGraph.vao) {
+                    try {
+                        singularJob = std::async(std::launch::async, [&mesh = document.mesh(), &renderSource] {
+                            return buildSingularGraph(mesh.positions(), mesh.cells(), renderSource);
+                        });
+                    } catch (const std::exception& e) {
+                        state.highlightSingular = false;
+                        reportViewerError(state.operationStatus, "奇异高亮计算失败", e);
+                    }
+                }
+                if (state.highlightSingular) {
+                    if (singularJob.valid()) ImGui::TextUnformatted("正在计算奇异类型…");
+                    else singularMenu(state.singularSelection, singularGraph);
                 }
                 if (state.enableClip) {
                     if (ImGui::Checkbox("锁定剖切平面", &state.lockClipPlane) && state.lockClipPlane) {
@@ -2461,7 +2586,8 @@ int main(int argc, char** argv) {
                                                     std::max(1000.0f, state.camera.distance * 20.0f));
             const bool showPeelShell = state.activePeelLayers() > 0 &&
                 state.shellOpacity > 0 && gpuClipper.shellIndexCount > 0;
-            const glm::vec3 modelCenter = (hasPreviewMesh || showPeelShell)
+            const bool showSingular = state.highlightSingular && singularGraph.vao;
+            const glm::vec3 modelCenter = (hasPreviewMesh || showPeelShell || showSingular)
                 ? 0.5f * (render.bounds.min + render.bounds.max)
                 : glm::vec3(0.0f);
             const glm::mat4 model =
@@ -2505,6 +2631,10 @@ int main(int argc, char** argv) {
                     glDepthFunc(GL_LESS);
                 }
 
+                if (showSingular) {
+                    drawSingularGraph(program, singularGraph, state.singularSelection);
+                }
+                // The reference shell writes depth during its prepass, so draw it last.
                 if (showPeelShell) {
                     drawPeelShell(program, gpuClipper, state.shellOpacity);
                 }
@@ -2534,6 +2664,7 @@ int main(int argc, char** argv) {
 
 
 
+        clearSingularGraph();
         destroyGpuMesh(gpu);
         if (gpuClipperAvailable) {
             destroyGpuClipper(gpuClipper);

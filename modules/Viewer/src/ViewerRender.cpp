@@ -490,6 +490,110 @@ GLuint createStorageBuffer(const std::vector<T>& data) {
     return createClipBuffer(data.size() * sizeof(T), data.data(), GL_STATIC_DRAW);
 }
 
+SingularGraph buildSingularGraph(const std::vector<Vec3>& positions, const std::vector<MeshBlock::Hex>& cells,
+                                 const RenderSource& surface) {
+    auto key = [](uint32_t a, uint32_t b) {
+        return (uint64_t(std::min(a, b)) << 32) | std::max(a, b);
+    };
+    // Boundary-only previews after subdivision use local vertex numbering.
+    std::vector<uint64_t> boundary;
+    boundary.reserve(surface.faces.size() * 4);
+    for (const auto& face : surface.faces) {
+        if (face.incidentCount != 1) continue;
+        for (int i = 0; i < 4; ++i) {
+            boundary.push_back(key(surface.originalVertexIds[face.verts[i]],
+                                   surface.originalVertexIds[face.verts[(i + 1) % 4]]));
+        }
+    }
+    std::sort(boundary.begin(), boundary.end());
+
+    std::vector<uint64_t> edges;
+    edges.reserve(cells.size() * 12);
+    for (const auto& c : cells) {
+        const size_t start = edges.size();
+        for (int i = 0; i < 4; ++i) {
+            const int j = (i + 1) % 4;
+            edges.push_back(key(c[i], c[j]));
+            edges.push_back(key(c[i + 4], c[j + 4]));
+            edges.push_back(key(c[i], c[i + 4]));
+        }
+        // A collapsed hex must not count multiple times towards an edge's valence.
+        auto ids = c;
+        std::sort(ids.begin(), ids.end());
+        if (std::adjacent_find(ids.begin(), ids.end()) != ids.end()) {
+            std::sort(edges.begin() + start, edges.end());
+            edges.erase(std::unique(edges.begin() + start, edges.end()), edges.end());
+        }
+    }
+    std::sort(edges.begin(), edges.end());
+    struct Junction {
+        size_t type = 0;
+        uint32_t degree = 0;
+        bool changesType = false;
+    };
+    std::unordered_map<uint32_t, Junction> nodes;
+    std::array<std::vector<uint32_t>, singularKindCount> groups;
+    auto surfaceEdge = boundary.begin();
+    for (size_t first = 0, end = 0; first < edges.size(); first = end) {
+        const auto edge = edges[first];
+        while (end < edges.size() && edges[end] == edge) ++end;
+        const auto a = static_cast<uint32_t>(edge >> 32);
+        const auto b = static_cast<uint32_t>(edge);
+        if (a == b) continue;
+        while (surfaceEdge != boundary.end() && *surfaceEdge < edge) ++surfaceEdge;
+        const bool outer = surfaceEdge != boundary.end() && *surfaceEdge == edge;
+        const auto valence = end - first;
+        if (valence == (outer ? 2 : 4)) continue;
+        const auto kind = outer ? (valence == 1 ? SingularKind::Boundary1 : SingularKind::BoundaryOther)
+            : valence == 3 ? SingularKind::Interior3
+            : valence == 5 ? SingularKind::Interior5 : SingularKind::InteriorOther;
+        for (auto id : {a, b}) {
+            groups[static_cast<size_t>(kind)].push_back(id);
+            auto& node = nodes[id];
+            const size_t type = 2 * valence + outer;
+            if (node.degree && node.type != type) node.changesType = true;
+            node.type = type;
+            ++node.degree;
+        }
+    }
+    for (const auto& [id, node] : nodes) {
+        if (node.degree != 2 || node.changesType) {
+            groups[static_cast<size_t>(SingularKind::Node)].push_back(id);
+        }
+    }
+    SingularGraph graph;
+    size_t total = 0;
+    for (const auto& group : groups) total += group.size();
+    if (total > std::numeric_limits<GLsizei>::max()) throw std::runtime_error("Singularity graph too large");
+    graph.vertices.reserve(total);
+    for (size_t i = 0; i < groups.size(); ++i) {
+        graph.counts[i] = static_cast<GLsizei>(groups[i].size());
+        for (auto id : groups[i]) graph.vertices.push_back(toGlm(positions.at(id)));
+    }
+    return graph;
+}
+
+void destroySingularGraph(GpuSingularGraph& gpu) {
+    glDeleteVertexArrays(1, &gpu.vao);
+    glDeleteBuffers(1, &gpu.vbo);
+    gpu = {};
+}
+
+void uploadSingularGraph(GpuSingularGraph& gpu, const SingularGraph& graph) {
+    destroySingularGraph(gpu);
+    glCreateVertexArrays(1, &gpu.vao);
+    glCreateBuffers(1, &gpu.vbo);
+    glNamedBufferData(gpu.vbo, graph.vertices.size() * sizeof(glm::vec3), graph.vertices.data(), GL_STATIC_DRAW);
+    glVertexArrayVertexBuffer(gpu.vao, 0, gpu.vbo, 0, sizeof(glm::vec3));
+    glEnableVertexArrayAttrib(gpu.vao, 0);
+    glVertexArrayAttribFormat(gpu.vao, 0, 3, GL_FLOAT, GL_FALSE, 0);
+    if (glGetError() != GL_NO_ERROR) {
+        destroySingularGraph(gpu);
+        throw std::runtime_error("Failed to upload singularity graph");
+    }
+    gpu.counts = graph.counts;
+}
+
 GpuMesh uploadRenderMesh(const RenderMesh& render) {
     GpuMesh gpu;
     gpu.triangleIndexCount = static_cast<GLsizei>(render.triangleIndices.size());
