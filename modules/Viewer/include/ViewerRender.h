@@ -49,6 +49,18 @@ struct RenderSource {
     Bounds bounds;
 };
 
+// Host arrays matching the std430 layout used by the clipping shaders.
+struct ClipUpload {
+    std::vector<glm::vec4> positions;
+    std::vector<std::array<uint32_t, 4>> faceVerts;
+    std::vector<std::array<uint32_t, 2>> faceIncidents;
+};
+
+struct PreparedSource {
+    RenderSource source;
+    ClipUpload upload;
+};
+
 enum class SingularKind : size_t { Interior3, Interior5, InteriorOther, Boundary1, BoundaryOther, Node, Count };
 constexpr size_t singularKindCount = static_cast<size_t>(SingularKind::Count);
 using SingularSelection = std::array<bool, singularKindCount>;
@@ -89,7 +101,23 @@ struct GpuMesh {
     GLsizei lineIndexCount = 0;
 };
 
+// Zero denotes unversioned input and always forces an upload.
+struct ClipInputVersions {
+    uint64_t scalars = 0;
+    uint64_t mask = 0;
+};
+
+// GPU timestamps for replay only. Read the queries after the last measured frame.
+struct QualityGlTrace {
+    enum Mark { SourceBegin, SourceEnd, UploadBegin, UploadEnd, ComputeBegin, ComputeEnd,
+                DrawBegin, DrawEnd, Count };
+    std::array<GLuint, Count> queries{};
+    void mark(Mark point);
+    void writeAndRelease(uint64_t requestId);
+};
+
 struct GpuClipper {
+    ClipInputVersions uploaded;
     GLuint visibilityProgram = 0;
     GLuint countProgram = 0;
     GLuint emitProgram = 0;
@@ -133,15 +161,18 @@ struct PeelData {
 
 PeelData computePeelData(const RenderSource& source);
 void uploadPeelData(GpuClipper& clipper, const PeelData& data);
-GpuClipper createGpuClipper(const RenderSource& source);
+ClipUpload packClipUpload(const RenderSource& source);
+GpuClipper createGpuClipper(const RenderSource& source, QualityGlTrace* trace = nullptr,
+                            const ClipUpload* prepared = nullptr);
 void destroyGpuClipper(GpuClipper& clipper);
-void updateGpuClipperQuality(GpuClipper& clipper, const std::vector<float>* cellScalars);
 void updateGpuMeshWithClipCompute(GpuClipper& clipper,
                                   GpuMesh& gpu,
                                   RenderMesh& render,
                                   const ClipPlane& clip,
                                   const std::vector<float>* cellScalars = nullptr,
                                   const std::vector<uint32_t>* cellMask = nullptr,
-                                  int peelLayers = 0);
+                                  int peelLayers = 0,
+                                  ClipInputVersions versions = {},
+                                  QualityGlTrace* trace = nullptr);
 
 } // namespace meshblock::viewer

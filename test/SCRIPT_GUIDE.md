@@ -2,6 +2,71 @@
 
 以下命令均从仓库根目录执行。测试和实验脚本默认使用 `build` 目录下的 Release 版本。首次运行可由脚本配置 CMake 并编译。已有对应可执行文件时，可以加 `--skip-build`。构建环境见[项目构建说明](../README.md#构建)。
 
+## 论文实验
+
+系统操作见 [README 的质量分析与对比](../README.md#质量分析与对比)，开发方向见[后续开发计划](../README.md#后续开发计划)。
+
+- `run_mesh_validation.py` 支持用 `--stream-limit` 限制流式细分任务数，并输出冗余率与负载均衡度。
+- `run_quality_study.py` 使用已编译的 Release 可执行文件，需要 NumPy，输出逐指标数值对照、直方图、父子及同拓扑配对统计和新增低质单元坐标。
+- `run_quality_response.py` 使用同一查看器构建回放同步与异步操作，按步骤核对结果并汇总最长帧和结果等待时间。
+
+### 质量分析同步与异步对照
+
+默认异步。使用同一 Release 构建，基线仅增加 `--quality-sync`。手动查看时可加 `--quality-trace`，每次提交成功后向控制台输出一行 QUALITY 记录。
+
+```powershell
+cmake --build build --config Release --target meshblock_viewer meshblock_test --parallel 6
+python -B test/run_viewer.py cow.mesh --skip-build --quality-trace
+python -B test/run_viewer.py cow.mesh --skip-build --quality-sync --quality-trace
+python -B test/run_quality_response.py cow.mesh --repeat 3
+python -B test/run_quality_response.py input/original/bunny.mesh --subdivide --repeat 5
+```
+
+自动回放每轮分别启动同步、异步两个独立进程，偶数轮反转顺序。需要图形桌面，保持窗口可见，不要操作相机、窗口或控件。默认 1280×800、交换间隔 1，不读写个人 ImGui 布局。固定显示器刷新率、电源策略与其他 GPU 负载。每次启动先绘制 12 帧再请求，操作之间间隔 6 帧。
+
+| 步骤 | 请求 | 原值缓存 |
+|---|---|---|
+| 1 | 首次归一化 Jacobian 着色 | 未命中，可能含 CUDA 初始化 |
+| 2 | 重复同指标着色 | 命中，两模式均直接提交 |
+| 3 | 切换到偏斜度 | 未命中 |
+| 4 | 偏斜度直方图，阈值 0.5 | 命中，重新统计 |
+| 5 | 父子归一化 Jacobian 对比，阈值 0.5 | 仅子网格命中 |
+| 6 | 重复父子对比 | 父子均命中，重新统计 |
+
+默认只执行前四步。`--subdivide` 用 CLI 指定 32 块并细分一次，保留 child.mesh，各进程读取相同父子文件，前四步针对子网格。这样可避免每轮重新生成子网格带来的阈值附近计数差异。准备、加载和表面初始化不纳入请求计时。对大模型先评估八倍单元数量的内存和磁盘开销。
+
+每次运行在 `output/quality_response` 下新建目录。raw.csv 包含各轮数据，metric 的 1、2、3 分别对应归一化 Jacobian、长宽比、偏斜度。cached 表示所需原值全部命中。queue_ms 为排队至开始执行，compute_ms 含必要的质量计算与连接检查，stats_ms 为统计耗时。submit_ms 从请求计至主线程完成提交，present_ms 从请求计至提交帧的 glfwSwapBuffers 返回，不等同于物理显示延迟。longest_frame_ms 是请求帧到提交帧之间最慢一帧的墙钟时间，含交换等待。所有时间单位均为毫秒。
+
+脚本核对步骤、单元数、缓存状态、当前指标均值、直方图低质数和新增低质父区域数，摘要不一致则停止汇总。完整数组数值对照另用 run_quality_study.py。summary.csv 按步骤报告中位数、最近秩 P95、最大值。ratio = 同步中位数 / 异步中位数，大于 1 表示该项耗时下降。分别报告最长帧和结果等待倍率，不把最长帧改善写成算法加速。短任务可能因等待下一帧而增加延迟，少量复跑的 P95 往往就是最大值。
+
+### 异步稳定性与筛选回放
+
+```powershell
+cmake -S . -B build -DPROJECTMESH_BUILD_VIEWER=ON
+cmake --build build --config Release --target quality_queue_test meshblock_viewer meshblock_test --parallel 6
+ctest --test-dir build -C Release -R viewer_quality_queue --repeat until-fail:10 --output-on-failure
+build/Release/meshblock_viewer.exe input/cow.mesh --clip-compute-smoke
+python -B test/run_quality_response.py cow.mesh --subdivide --filters --repeat 3
+python -B test/run_quality_response.py input/original/bunny.mesh --filters --profile --repeat 1
+```
+
+CTest 使用自动生成的六面体网格和真实 CUDA 指标计算，可在没有图形窗口的环境运行。它会在结果提交前追加请求、切换文档或销毁任务队列，检查原值和着色数组、阈值标记、直方图分箱、父子关系及同拓扑配对。还覆盖撤销后重做同名同级别操作、错误连接、过期异常和重试。测试直接调用文档和调度接口，未模拟系统文件选择器或真实鼠标事件。
+
+`--filters` 在原序列末尾追加偏斜度阈值 0.50、0.35、0.65 三次筛选。每步等待上一步显示完成。第一步包括完整面表构建和剖切资源初始化，后两步复用已创建的资源。脚本核对 0.50 的显示单元数与直方图低质数、三次计数的单调性、跨模式的单元和暴露面数量。连续输入时的请求合并由 CTest 单独检查。大模型先检查内存和显存预算。
+
+raw.csv 的 prepare_ms 记录用于渲染的 CPU 数据准备，commit_ms 记录主线程取到结果后的提交耗时。threshold 为实际阈值，visible_cells 与 visible_faces 为结果帧的显示单元和暴露面计数。stats_ms 包含相应步骤的阈值标记或统计计算。以上分段不应另加到端到端时间上。
+
+性能主表建议关闭 `--profile`，另跑相同输入和操作序列采集资源数据。启用时会在提交帧插入 GL 时间戳，最后一帧结束后统一读取。raw.csv 增加以下数值，未发生的步骤留空。
+
+| 字段 | GL 时间戳区间，单位 ms |
+|---|---|
+| gl_source_ms | 首次创建剖切网格的存储缓冲 |
+| gl_upload_ms | 表面缓冲更新或筛选时的质量值、单元标记与计数器更新 |
+| gl_compute_ms | 可见性判断、暴露面计数与生成，含计数回读和输出缓冲分配之间的等待 |
+| gl_draw_ms | 结果帧的三维场景绘制，不含 ImGui 和交换缓冲 |
+
+GL 时间戳反映命令间的时间，可能包含主机提交间隔和驱动等待，不代表纯内核耗时。resources.csv 按整个查看器进程记录工作集和显存，包含加载与初始化。复用 run_full_pipeline 的采样器，每轮查询结束后等待 0.1 秒，实际频率受 nvidia-smi 耗时影响。gpu_memory_source 为 per-process 时使用进程采样，为 total-device-delta 时是整机设备相对启动前的增量，可能受其他进程影响。缺失值留空，样本过少时不要作峰值结论。
+
 ## 按目的选择
 
 | 要做什么 | 脚本 |

@@ -61,6 +61,8 @@ def main():
         action="store_true",
         help="Validate mesh loading and boundary extraction without opening a window.",
     )
+    parser.add_argument("--quality-sync", action="store_true", help="Run quality tasks on the UI thread.")
+    parser.add_argument("--quality-trace", action="store_true", help="Print quality request timings.")
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parents[1]
@@ -93,6 +95,10 @@ def main():
         cmd.append(str(mesh_path))
     if args.extract_only:
         cmd.append("--extract-only")
+    if args.quality_sync:
+        cmd.append("--quality-sync")
+    if args.quality_trace:
+        cmd.append("--quality-trace")
     run_command(cmd, cwd=root)
 
 

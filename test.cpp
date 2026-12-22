@@ -216,6 +216,8 @@ void printSubdivisionTiming(const meshblock::MeshSubdivisionTiming& timing) {
     std::cout << "  subdivide detail\n";
     std::cout << "    processed blocks:        " << timing.processedBlocks << '\n';
     std::cout << "    pipeline depth:          " << timing.pipelineDepth << '\n';
+    std::cout << "    local cells total:       " << timing.localCells << '\n';
+    std::cout << "    local cells max:         " << timing.largestLocalCells << '\n';
     std::cout << "    compute cell centroids [wall]:  " << timing.computeCellCentroidsMs << " ms\n";
     std::cout << "    AABB clustering [wall]:         " << timing.aabbClusteringMs << " ms\n";
     std::cout << "    build block structures [wall]:  " << timing.buildBlocksMs << " ms\n";
@@ -721,6 +723,38 @@ int main(int argc, char** argv) {
             std::stoul(optionValue(argc, argv, "--cae-iterations", "1"))));
         const float caeLambda = std::stof(optionValue(argc, argv, "--cae-lambda", "0.5"));
         const bool preserveCaeBoundary = !hasFlag(argc, argv, "--cae-move-boundary");
+        if (hasFlag(argc, argv, "--study-snapshots")) {
+            const meshblock::Mesh input(meshPath, params);
+            auto snapshot = [](const char* name, const meshblock::Mesh& mesh) {
+                const auto path = std::string(name) + ".bin";
+                if (std::filesystem::exists(path)) throw std::runtime_error("Snapshot already exists: " + path);
+                std::ofstream out(path, std::ios::binary);
+                out.exceptions(std::ios::badbit | std::ios::failbit);
+                const uint64_t sizes[] = {mesh.positions().size(), mesh.cells().size()};
+                out.write(reinterpret_cast<const char*>(sizes), sizeof sizes);
+                static_assert(sizeof(meshblock::Vec3) == 3 * sizeof(float));
+                static_assert(sizeof(meshblock::MeshBlock::Hex) == 8 * sizeof(uint32_t));
+                out.write(reinterpret_cast<const char*>(mesh.positions().data()), sizes[0] * sizeof(meshblock::Vec3));
+                out.write(reinterpret_cast<const char*>(mesh.cells().data()), sizes[1] * sizeof(meshblock::MeshBlock::Hex));
+                using namespace meshblock::quality;
+                for (auto compute : {computeScaledJacobianGpu, computeAspectRatioGpu, computeSkewnessGpu}) {
+                    const auto start = std::chrono::steady_clock::now();
+                    const auto result = compute(mesh.positions(), mesh.cells());
+                    const double ms = elapsedMs(start, std::chrono::steady_clock::now());
+                    out.write(reinterpret_cast<const char*>(&ms), sizeof ms);
+                    out.write(reinterpret_cast<const char*>(&result.degenerateCount), sizeof(uint32_t));
+                    out.write(reinterpret_cast<const char*>(result.rawValues.data()), sizes[1] * sizeof(float));
+                }
+                out.close();
+            };
+            snapshot("input", input);
+            const auto child = input.catmullClarkSubdivideGpu();
+            snapshot("child", child);
+            const auto& base = hasFlag(argc, argv, "--smooth-input") ? input : child;
+            snapshot("laplacian", base.laplacianSmoothGpu(smoothingIterations, smoothingLambda, preserveSmoothingBoundary));
+            snapshot("cae", base.caeOptimizeGpu(smoothingIterations, smoothingLambda, preserveSmoothingBoundary));
+            return 0;
+        }
         if (hasFlag(argc, argv, "--post-subdivision-quality-pilot")) {
             params.clusterCount = static_cast<uint32_t>(std::stoul(optionValue(argc, argv, "--clusters", "32")));
             const meshblock::Mesh source(meshPath, params);

@@ -222,6 +222,7 @@ def timed_run_command_with_memory(
     echo=True,
     print_captured=True,
     sample_interval_s=0.5,
+    timeout_s=None,
 ):
     if echo:
         print("[run]", " ".join(str(x) for x in cmd))
@@ -269,10 +270,16 @@ def timed_run_command_with_memory(
 
     monitor_thread = threading.Thread(target=monitor, daemon=True)
     monitor_thread.start()
-    output, _ = process.communicate()
-    elapsed_ms = (time.perf_counter() - begin) * 1000.0
-    stop_event.set()
-    monitor_thread.join(timeout=max(1.0, sample_interval_s * 2.0))
+    try:
+        output, _ = process.communicate(timeout=timeout_s)
+        elapsed_ms = (time.perf_counter() - begin) * 1000.0
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate()
+        raise
+    finally:
+        stop_event.set()
+        monitor_thread.join(timeout=max(1.0, sample_interval_s * 2.0))
 
     output = output or ""
     metrics["peak_cpu_working_set_mb"] = _bytes_to_mb(peak_working_set) if peak_working_set else None

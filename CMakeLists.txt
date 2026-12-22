@@ -161,6 +161,19 @@ if(PROJECTMESH_BUILD_VIEWER)
             glad
     )
 
+    add_library(viewer_quality STATIC
+        modules/Viewer/src/QualityQueue.cpp
+        modules/Viewer/include/QualityQueue.h
+    )
+    target_include_directories(viewer_quality PUBLIC modules/Viewer/include)
+    target_link_libraries(viewer_quality PUBLIC meshblock)
+
+    enable_testing()
+    add_executable(quality_queue_test test/quality_queue_test.cpp)
+    target_link_libraries(quality_queue_test PRIVATE viewer_quality)
+    add_test(NAME viewer_quality_queue COMMAND quality_queue_test)
+    set_tests_properties(viewer_quality_queue PROPERTIES TIMEOUT 60)
+
     add_executable(meshblock_viewer
         modules/Viewer/src/ViewerApp.cpp
         modules/Viewer/src/ViewerRender.cpp
@@ -174,7 +187,7 @@ if(PROJECTMESH_BUILD_VIEWER)
     )
     target_link_libraries(meshblock_viewer
         PRIVATE
-            meshblock
+            viewer_quality
             glfw
             glad
             imgui

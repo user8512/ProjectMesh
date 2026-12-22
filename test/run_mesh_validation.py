@@ -158,6 +158,11 @@ def operation_command(executable, mesh, clusters, args, mesh_output=None):
 
 def parse_operation_output(output, algorithm):
     timing = parse_breakdown_output(output, algorithm)
+    if algorithm == "subdivision":
+        for label in ("pipeline depth", "local cells total", "local cells max"):
+            match = re.search(rf"{label}:\s*(\d+)", output)
+            if match:
+                timing[label.replace(" ", "_")] = int(match[1])
     prefix = {"subdivision": "subdivided", "laplacian": "smoothed", "cae": "optimized"}[algorithm]
     for item in ("vertices", "cells"):
         key = f"{prefix}_{item}"
@@ -180,6 +185,9 @@ def check_run(record, output, clusters, args, previous_timing=None):
         record.update(status="error", reason="C++ 操作计时无效")
     elif timing["source_cells"] <= 0 or timing["output_vertices"] <= 0:
         record.update(status="error", reason="输入或输出网格为空")
+    elif subdivision and (timing.get("local_cells_total", 0) < timing["source_cells"]
+                          or timing.get("local_cells_max", 0) <= 0):
+        record.update(status="error", reason="缺少局部域统计或数据无效，请重新编译 meshblock_test")
     elif subdivision and timing["output_cells"] != timing["source_cells"] * 8:
         record.update(status="error", reason="输出网格不满足每个父单元对应八个子单元")
     elif not subdivision and (
@@ -287,10 +295,19 @@ def summarize_case(mesh, case, args, baseline=None):
     medians = {key: sample_median(run["timing"].get(key) for run in successful) for key in timing}
     iterations = 1 if args.algorithm == "subdivision" else args.iterations
     processed = timing.get("processed_blocks")
+    total = timing.get("local_cells_total")
+    largest = timing.get("local_cells_max")
+    source = timing.get("source_cells")
     row = {
         "mesh": str(mesh),
         "algorithm": args.algorithm,
         "requested_blocks": case["clusters"],
+        "stream_limit": args.stream_limit if args.algorithm == "subdivision" else None,
+        "pipeline_depth": timing.get("pipeline_depth"),
+        "local_cells_total": total,
+        "local_cells_max": largest,
+        "ribbon_ratio": (total - source) / source if total and source else None,
+        "load_imbalance": largest * processed / total if largest and processed and total else None,
         "actual_blocks": processed // iterations if processed is not None and processed % iterations == 0 else None,
         "performance_status": runs[-1]["status"],
         "correctness_status": correctness["status"],
@@ -438,7 +455,11 @@ def main():
     parser.add_argument("--config", default="Release")
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--output-dir", type=Path, help="Output root. Defaults to output/.")
+    parser.add_argument("--stream-limit", type=int, default=0, help="流式细分在途任务上限，0 保持默认不限制")
     args = parser.parse_args()
+    if args.stream_limit < 0 or (args.stream_limit and args.algorithm != "subdivision"):
+        parser.error("--stream-limit 仅用于细分，须为非负数")
+    os.environ["PROJECTMESH_STREAM_LIMIT"] = str(args.stream_limit)
     if any(not 2 <= count < 2**32 for count in args.clusters) or args.repeat < 1:
         parser.error("多块配置至少使用 2 块，重复次数至少为 1")
     if not 1 <= args.iterations < 2**32 or not 0 < args.step <= 1:

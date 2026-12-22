@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <iostream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -977,7 +978,40 @@ void uploadPeelData(GpuClipper& clipper, const PeelData& data) {
     clipper.maxPeelDepth = static_cast<int>(*std::max_element(depths.begin(), depths.end()));
 }
 
-GpuClipper createGpuClipper(const RenderSource& source) {
+void QualityGlTrace::mark(Mark point) {
+    glGenQueries(1, &queries[point]);
+    glQueryCounter(queries[point], GL_TIMESTAMP);
+}
+
+void QualityGlTrace::writeAndRelease(uint64_t requestId) {
+    std::cout << "QUALITY_GL," << requestId;
+    for (std::size_t i = 0; i < Count; i += 2) {
+        std::cout << ',';
+        if (!queries[i] || !queries[i + 1]) continue;
+        GLuint64 start = 0, end = 0;
+        glGetQueryObjectui64v(queries[i], GL_QUERY_RESULT, &start);
+        glGetQueryObjectui64v(queries[i + 1], GL_QUERY_RESULT, &end);
+        if (end >= start) std::cout << double(end - start) / 1e6;
+    }
+    std::cout << '\n';
+    glDeleteQueries(Count, queries.data());
+    queries = {};
+}
+
+ClipUpload packClipUpload(const RenderSource& source) {
+    ClipUpload upload;
+    upload.positions.reserve(source.positions.size());
+    for (const auto& p : source.positions) upload.positions.emplace_back(p, 1.0f);
+    upload.faceVerts.reserve(source.faces.size());
+    upload.faceIncidents.reserve(source.faces.size());
+    for (const auto& face : source.faces) {
+        upload.faceVerts.push_back(face.verts);
+        upload.faceIncidents.push_back({face.incidentOffset, face.incidentCount});
+    }
+    return upload;
+}
+
+GpuClipper createGpuClipper(const RenderSource& source, QualityGlTrace* trace, const ClipUpload* prepared) {
     GLint maxStorageBindings = 0;
     glGetIntegerv(GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS, &maxStorageBindings);
     if (maxStorageBindings < 11) {
@@ -1003,36 +1037,27 @@ GpuClipper createGpuClipper(const RenderSource& source) {
     clipper.cellCount = static_cast<uint32_t>(source.cells->size());
     clipper.faceCount = static_cast<uint32_t>(source.faces.size());
 
-    std::vector<glm::vec4> positions;
-    positions.reserve(source.positions.size());
-    for (const glm::vec3& p : source.positions) {
-        positions.emplace_back(p, 1.0f);
+    static_assert(sizeof(MeshBlock::Hex) == 8 * sizeof(uint32_t), "Expected packed hex indices");
+    ClipUpload local;
+    if (!prepared) {
+        local = packClipUpload(source);
+        prepared = &local;
     }
-
-    std::vector<uint32_t> cells;
-    cells.reserve(source.cells->size() * 8);
-    for (const MeshBlock::Hex& cell : *source.cells) {
-        cells.insert(cells.end(), cell.begin(), cell.end());
-    }
-
-    std::vector<uint32_t> faceVerts;
-    faceVerts.reserve(source.faces.size() * 4);
-    std::vector<uint32_t> faceIncidents;
-    faceIncidents.reserve(source.faces.size() * 2);
-    for (const SourceFace& face : source.faces) {
-        faceVerts.insert(faceVerts.end(), face.verts.begin(), face.verts.end());
-        faceIncidents.push_back(face.incidentOffset);
-        faceIncidents.push_back(face.incidentCount);
+    if (prepared->positions.size() != source.positions.size() ||
+        prepared->faceVerts.size() != source.faces.size() ||
+        prepared->faceIncidents.size() != source.faces.size()) {
+        throw std::runtime_error("Clip buffers do not match render source");
     }
 
     try {
         clipper.visibilityProgram = createComputeProgram(kVisibilityComputeShader);
         clipper.countProgram = createComputeProgram(kFaceCountComputeShader);
         clipper.emitProgram = createComputeProgram(kFaceEmitComputeShader);
-        clipper.positionsSsbo = createStorageBuffer(positions);
-        clipper.cellsSsbo = createStorageBuffer(cells);
-        clipper.facesSsbo = createStorageBuffer(faceVerts);
-        clipper.faceIncidentsSsbo = createStorageBuffer(faceIncidents);
+        if (trace) trace->mark(QualityGlTrace::SourceBegin);
+        clipper.positionsSsbo = createStorageBuffer(prepared->positions);
+        clipper.cellsSsbo = createStorageBuffer(*source.cells);
+        clipper.facesSsbo = createStorageBuffer(prepared->faceVerts);
+        clipper.faceIncidentsSsbo = createStorageBuffer(prepared->faceIncidents);
         clipper.faceCellsSsbo = createStorageBuffer(source.faceCells);
 
         clipper.visibleCellsSsbo = createClipBuffer(
@@ -1043,6 +1068,7 @@ GpuClipper createGpuClipper(const RenderSource& source) {
         clipper.qualitySsbo = createClipBuffer(sizeof(zeroQuality), &zeroQuality, GL_DYNAMIC_DRAW);
         const uint32_t zeroMask = 0;
         clipper.cellMaskSsbo = createClipBuffer(sizeof(zeroMask), &zeroMask, GL_DYNAMIC_DRAW);
+        if (trace) trace->mark(QualityGlTrace::SourceEnd);
     } catch (...) {
         destroyGpuClipper(clipper);
         throw;
@@ -1082,7 +1108,8 @@ void bindGpuClipperSourceBuffers(const GpuClipper& clipper) {
 }
 
 uint32_t countGpuClipFaces(GpuClipper& clipper, const ClipPlane& clip, const Bounds& bounds, uint32_t& visibleCells,
-                           const std::vector<uint32_t>* cellMask, int peelLayers) {
+                           const std::vector<uint32_t>* cellMask, int peelLayers, uint64_t maskVersion,
+                           QualityGlTrace* trace) {
     const uint32_t zeroCounters[2] = {0, 0};
     glNamedBufferSubData(clipper.countersSsbo, 0, sizeof(zeroCounters), zeroCounters);
     bindGpuClipperSourceBuffers(clipper);
@@ -1093,10 +1120,17 @@ uint32_t countGpuClipFaces(GpuClipper& clipper, const ClipPlane& clip, const Bou
         if (cellMask->size() != clipper.cellCount) {
             throw std::runtime_error("Quality filter size does not match the clipper cell count");
         }
-        setClipBufferData(clipper.cellMaskSsbo, cellMask->size() * sizeof(uint32_t),
-                          cellMask->data(), GL_DYNAMIC_DRAW);
+        if (!maskVersion || maskVersion != clipper.uploaded.mask) {
+            setClipBufferData(clipper.cellMaskSsbo, cellMask->size() * sizeof(uint32_t),
+                              cellMask->data(), GL_DYNAMIC_DRAW);
+            clipper.uploaded.mask = maskVersion;
+        }
     }
 
+    if (trace) {
+        trace->mark(QualityGlTrace::UploadEnd);
+        trace->mark(QualityGlTrace::ComputeBegin);
+    }
     if (peelLayers > 0) {
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, clipper.peelDepthSsbo);
     }
@@ -1183,15 +1217,23 @@ void updateGpuMeshWithClipCompute(GpuClipper& clipper,
                                   const ClipPlane& clip,
                                   const std::vector<float>* cellScalars,
                                   const std::vector<uint32_t>* cellMask,
-                                  int peelLayers) {
-    updateGpuClipperQuality(clipper, cellScalars);
+                                  int peelLayers,
+                                  ClipInputVersions versions,
+                                  QualityGlTrace* trace) {
+    if (trace) trace->mark(QualityGlTrace::UploadBegin);
+    if (!cellScalars || !versions.scalars || versions.scalars != clipper.uploaded.scalars) {
+        updateGpuClipperQuality(clipper, cellScalars);
+        clipper.uploaded.scalars = cellScalars ? versions.scalars : 0;
+    }
     uint32_t visibleCells = 0;
-    const uint32_t visibleFaces = countGpuClipFaces(clipper, clip, render.bounds, visibleCells, cellMask, peelLayers);
+    const uint32_t visibleFaces = countGpuClipFaces(clipper, clip, render.bounds, visibleCells,
+                                                    cellMask, peelLayers, versions.mask, trace);
     if (visibleFaces > std::numeric_limits<uint32_t>::max() / 8) {
         throw std::runtime_error("Visible render mesh exceeds 32-bit index limits");
     }
     const bool useQuality = cellScalars != nullptr && clipper.qualityCellCount == clipper.cellCount;
     emitGpuClipMesh(clipper, gpu, visibleFaces, useQuality);
+    if (trace) trace->mark(QualityGlTrace::ComputeEnd);
     render.visibleCells = visibleCells;
     render.boundaryFaces = visibleFaces;
 }

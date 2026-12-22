@@ -34,6 +34,12 @@ struct MeshSubdivisionTiming {
     double finalRawAssemblyMs = 0.0;
     uint32_t processedBlocks = 0;
     uint32_t pipelineDepth = 0;
+    uint64_t localCells = 0;
+    uint64_t largestLocalCells = 0;
+    void recordDomain(uint64_t cells) {
+        localCells += cells;
+        if (cells > largestLocalCells) largestLocalCells = cells;
+    }
 };
 
 struct MeshSmoothingTiming {

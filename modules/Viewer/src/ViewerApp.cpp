@@ -12,6 +12,7 @@
 #include "MeshDocument.h"
 #include "MeshQuality.h"
 #include "QualityStatistics.h"
+#include "QualityQueue.h"
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -65,14 +66,6 @@ using meshblock::Vec3;
 using namespace meshblock::quality;
 using namespace meshblock::viewer;
 
-constexpr std::array qualityMetrics{
-    QualityMetric::ScaledJacobian,
-    QualityMetric::Skewness,
-    QualityMetric::AspectRatio,
-};
-constexpr char subdivisionUndoLabel[] = "Subdiv";
-constexpr char laplacianUndoLabel[] = "Laplacian";
-constexpr char caeUndoLabel[] = "CAE_Optimize";
 constexpr char meshWindowTitle[] = "网格###Mesh";
 constexpr char histogramWindowTitle[] = "质量直方图###Quality histogram";
 constexpr char subdivisionQualityWindowTitle[] = "细分质量对比###Subdivision quality";
@@ -286,20 +279,6 @@ float defaultQualityThreshold(QualityMetric metric) {
     default:
         return 0.5f;
     }
-}
-
-HexQualityResult computeQuality(QualityMetric metric, const meshblock::Mesh& mesh) {
-    switch (metric) {
-    case QualityMetric::ScaledJacobian:
-        return computeScaledJacobianGpu(mesh.positions(), mesh.cells());
-    case QualityMetric::AspectRatio:
-        return computeAspectRatioGpu(mesh.positions(), mesh.cells());
-    case QualityMetric::Skewness:
-        return computeSkewnessGpu(mesh.positions(), mesh.cells());
-    case QualityMetric::None:
-        break;
-    }
-    throw std::invalid_argument("Select a quality metric");
 }
 
 double qualityPercent(std::size_t count, std::size_t total) {
@@ -830,7 +809,7 @@ void configureViewerFont() {
     if (glyphs.empty()) {
         ImFontGlyphRangesBuilder builder;
         builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
-        builder.AddText("轴阈…→逐层剥离正在计算精确应用最大外壳不透明度");
+        builder.AddText("轴阈…→逐层剥离正在计算精确应用最大外壳不透明度重试");
         builder.AddText("奇异高亮类型内部边界其他价数节点已选项全反清空失败（），");
         builder.BuildRanges(&glyphs);
     }
@@ -1238,6 +1217,9 @@ int main(int argc, char** argv) {
     const bool extractOnly = hasArgument("--extract-only");
     const bool clipComputeSmoke = hasArgument("--clip-compute-smoke");
     const bool subdivExtractSmoke = hasArgument("--subdiv-extract-smoke");
+    const bool benchmarkSubdivision = hasArgument("--quality-benchmark-subdivision");
+    const bool benchmark = benchmarkSubdivision || hasArgument("--quality-benchmark");
+    const bool benchmarkFilters = benchmark && hasArgument("--quality-filters");
     int guiClusterBlocks = 32;
     auto viewerClusteringParams = [&]() {
         meshblock::ClusteringParams params;
@@ -1248,7 +1230,7 @@ int main(int argc, char** argv) {
 
     try {
         const std::filesystem::path startupDirectory = std::filesystem::current_path();
-        if (currentMeshPath.empty() && (extractOnly || clipComputeSmoke || subdivExtractSmoke)) {
+        if (currentMeshPath.empty() && (benchmark || extractOnly || clipComputeSmoke || subdivExtractSmoke)) {
             throw std::runtime_error("Smoke/extract modes require an input mesh path");
         }
 
@@ -1258,6 +1240,15 @@ int main(int argc, char** argv) {
                 : meshblock::workbench::MeshDocument(
                     meshblock::Mesh(currentMeshPath, viewerClusteringParams()),
                     currentMeshPath.u8string());
+        if (benchmarkSubdivision) {
+            // All runs must use the same child coordinates, including values close to a threshold.
+            if (argc < 4 || std::string(argv[2]) != "--quality-benchmark-subdivision")
+                throw std::invalid_argument("Expected parent.mesh --quality-benchmark-subdivision child.mesh");
+            meshblock::Mesh child(argv[3], viewerClusteringParams());
+            if (child.cells().size() != 8 * document.mesh().cells().size())
+                throw std::invalid_argument("Unexpected subdivision size");
+            document.replaceCurrent({std::move(child), argv[3], 1}, subdivisionUndoLabel);
+        }
         RenderSource renderSource = currentMeshPath.empty()
             ? RenderSource{}
             : buildRenderSource(
@@ -1345,7 +1336,8 @@ int main(int argc, char** argv) {
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
         configureViewerFont();
-        loadViewerWindowSettings();
+        if (benchmark) ImGui::GetIO().IniFilename = nullptr;
+        else loadViewerWindowSettings();
         ImGui::StyleColorsDark();
         ImGui_ImplGlfw_InitForOpenGL(window, true);
         ImGui_ImplOpenGL3_Init("#version 450");
@@ -1372,21 +1364,17 @@ int main(int argc, char** argv) {
         bool smoothingInProgress = false;
         bool screenshotPending = false;
         std::string pendingScreenshotPath;
-        meshblock::quality::ScaledJacobianResult scaledJacobian;
-        meshblock::quality::AspectRatioResult aspectRatio;
-        meshblock::quality::SkewnessResult skewness;
-        bool hasScaledJacobian = false;
-        bool hasAspectRatio = false;
-        bool hasSkewness = false;
+        const bool synchronous = hasArgument("--quality-sync");
+        QualityQueue queue(document, synchronous);
+        const auto& cache = queue.cache();
+        std::string histogramError;
         std::vector<uint32_t> qualityThresholdMask;
+        ClipInputVersions appliedVersions;
         bool showQualityHistogram = false;
         QualityMetric histogramMetric = QualityMetric::None;
         std::optional<float> histogramThreshold;
         QualityHistogram histogram;
 
-        using BeforeQualityValues = std::array<std::vector<float>, qualityMetrics.size()>;
-        BeforeQualityValues pendingBeforeQuality;
-        BeforeQualityValues beforeQuality;
         QualityMetric pendingComparisonMetric = QualityMetric::None;
         float pendingComparisonThreshold = 0.0f;
         bool showOperationQuality = false;
@@ -1396,27 +1384,7 @@ int main(int argc, char** argv) {
         std::optional<SameTopologyQualityComparison> smoothingComparison;
         std::string comparisonError;
 
-        auto qualityCacheEntry = [&](QualityMetric metric) -> std::pair<HexQualityResult&, bool&> {
-            switch (metric) {
-            case QualityMetric::ScaledJacobian: return {scaledJacobian, hasScaledJacobian};
-            case QualityMetric::AspectRatio: return {aspectRatio, hasAspectRatio};
-            case QualityMetric::Skewness: return {skewness, hasSkewness};
-            case QualityMetric::None: break;
-            }
-            throw std::invalid_argument("Select a quality metric");
-        };
-
-        auto ensureQualityResult = [&](QualityMetric metric) -> const HexQualityResult& {
-            auto [result, available] = qualityCacheEntry(metric);
-            if (!available) {
-                result = computeQuality(metric, document.mesh());
-                available = true;
-            }
-            return result;
-        };
-
         auto clearOperationQuality = [&]() {
-            beforeQuality = {};
             showOperationQuality = false;
             subdivisionComparison.reset();
             smoothingComparison.reset();
@@ -1425,16 +1393,9 @@ int main(int argc, char** argv) {
         auto saveQualityBeforeOperation = [&]() {
             pendingComparisonMetric = state.activeQualityMetric;
             pendingComparisonThreshold = state.qualityThreshold;
-            for (std::size_t index = 0; index < qualityMetrics.size(); ++index) {
-                auto [result, available] = qualityCacheEntry(qualityMetrics[index]);
-                if (available) {
-                    pendingBeforeQuality[index] = std::move(result.rawValues);
-                }
-            }
         };
         auto installOperationQuality = [&]() {
             clearOperationQuality();
-            beforeQuality.swap(pendingBeforeQuality);
             comparisonMetric = pendingComparisonMetric == QualityMetric::None
                 ? QualityMetric::ScaledJacobian : pendingComparisonMetric;
             comparisonThreshold = pendingComparisonMetric == QualityMetric::None
@@ -1442,12 +1403,8 @@ int main(int argc, char** argv) {
         };
 
         auto clearQualityCache = [&]() {
-            scaledJacobian = {};
-            aspectRatio = {};
-            skewness = {};
-            hasScaledJacobian = false;
-            hasAspectRatio = false;
-            hasSkewness = false;
+            queue.cancelAll();
+            histogramError.clear();
             qualityThresholdMask.clear();
             state.qualityThresholdEnabled = false;
             histogramMetric = QualityMetric::None;
@@ -1457,44 +1414,26 @@ int main(int argc, char** argv) {
             if (!state.qualityEnabled || state.activeQualityMetric == QualityMetric::None) {
                 return nullptr;
             }
-            const auto [result, available] = qualityCacheEntry(state.activeQualityMetric);
-            return available ? &result.rawValues : nullptr;
+            const auto& result = cache[qualityIndex(state.activeQualityMetric)];
+            return result ? &result->rawValues : nullptr;
         };
 
         auto activeQualityDisplayValues = [&]() -> const std::vector<float>* {
             if (!state.qualityEnabled || state.activeQualityMetric == QualityMetric::None) {
                 return nullptr;
             }
-            const auto [result, available] = qualityCacheEntry(state.activeQualityMetric);
-            return available ? &result.values : nullptr;
+            const auto& result = cache[qualityIndex(state.activeQualityMetric)];
+            return result ? &result->values : nullptr;
         };
 
-        auto refreshQualityThresholdMask = [&]() -> const std::vector<uint32_t>* {
-            if (!state.qualityThresholdEnabled || state.activeQualityMetric == QualityMetric::None) {
-                qualityThresholdMask.clear();
-                return nullptr;
-            }
-            const std::vector<float>* rawValues = activeQualityRawValues();
-            if (rawValues == nullptr) {
-                qualityThresholdMask.clear();
-                return nullptr;
-            }
-            qualityThresholdMask.assign(rawValues->size(), 0);
-            for (std::size_t cellId = 0; cellId < rawValues->size(); ++cellId) {
-                qualityThresholdMask[cellId] = isWorseThanQualityThreshold(
-                    state.activeQualityMetric,
-                    (*rawValues)[cellId],
-                    state.qualityThreshold) ? 1u : 0u;
-            }
-            return &qualityThresholdMask;
-        };
-
-        auto updateVisibleMesh = [&](const ClipPlane& clip, const std::vector<float>* values) {
-            const auto* mask = refreshQualityThresholdMask();
+        auto updateVisibleMesh = [&](const ClipPlane& clip, const std::vector<float>* values,
+                                     const std::vector<uint32_t>* mask, ClipInputVersions versions,
+                                     QualityGlTrace* trace = nullptr) {
             if (clip.enabled || mask != nullptr || state.activePeelLayers() > 0) {
                 ensureClipResources(document.mesh(), gpuClipper, gpuClipperAvailable);
                 render.bounds = renderSource.bounds;
-                updateGpuMeshWithClipCompute(gpuClipper, gpu, render, clip, values, mask, state.activePeelLayers());
+                updateGpuMeshWithClipCompute(gpuClipper, gpu, render, clip, values, mask,
+                                             state.activePeelLayers(), versions, trace);
             } else {
                 // The fast subdivision preview has no cell IDs for surface coloring.
                 if (values && !renderSource.faces.empty() &&
@@ -1503,14 +1442,10 @@ int main(int argc, char** argv) {
                         document.mesh().positions(), document.mesh().cells(), RenderSourceMode::SurfaceOnly);
                 }
                 rebuildSurfaceMesh(renderSource, render, values);
+                if (trace) trace->mark(QualityGlTrace::UploadBegin);
                 updateGpuMesh(gpu, render);
+                if (trace) trace->mark(QualityGlTrace::UploadEnd);
             }
-        };
-
-        auto applyQualityValues = [&](const std::vector<float>& values) {
-            state.surfaceColor = glm::vec3(1.0f);
-            const ClipPlane clip = state.enableClip ? makeActiveClipPlane(state, renderSource.bounds) : ClipPlane{};
-            updateVisibleMesh(clip, &values);
         };
 
         if (clipComputeSmoke) {
@@ -1534,10 +1469,20 @@ int main(int argc, char** argv) {
             }
             if (!filter.empty()) {
                 filter.front() = 1;
-                updateGpuMeshWithClipCompute(gpuClipper, gpu, render, ClipPlane{}, nullptr, &filter);
+                std::vector<float> scalars(filter.size(), 0.25f);
+                updateGpuMeshWithClipCompute(gpuClipper, gpu, render, ClipPlane{}, &scalars, &filter, 0, {1, 1});
                 if (render.visibleCells != 1) {
                     throw std::runtime_error("GPU quality filter failed without a clip plane");
                 }
+                updateGpuMeshWithClipCompute(gpuClipper, gpu, render, smokeClip, &scalars, &filter, 0, {1, 1});
+                filter.front() = 0;
+                updateGpuMeshWithClipCompute(gpuClipper, gpu, render, ClipPlane{}, &scalars, &filter, 0, {1, 2});
+                if (render.visibleCells != 0) throw std::runtime_error("Stale GPU mask");
+                scalars.front() = 0.75f;
+                updateGpuMeshWithClipCompute(gpuClipper, gpu, render, ClipPlane{}, &scalars, &filter, 0, {2, 2});
+                float sample = 0;
+                glGetNamedBufferSubData(gpuClipper.qualitySsbo, 0, sizeof(sample), &sample);
+                if (sample != scalars.front()) throw std::runtime_error("Stale GPU quality values");
             }
             std::cout << "  quality filter: PASS\n";
 
@@ -1591,8 +1536,134 @@ int main(int argc, char** argv) {
         glEnable(GL_DEPTH_TEST);
         glDisable(GL_CULL_FACE);
 
+        const bool traceQuality = benchmark || hasArgument("--quality-trace");
+        const bool profileGl = benchmark && hasArgument("--quality-gl-profile");
+        std::vector<std::pair<uint64_t, QualityGlTrace>> glTraces;
+        QualityGlTrace* glTrace = nullptr;
+        QualityClock::time_point commitStarted;
+        int step = 0, settle = 12;
+        const int baseSteps = benchmarkSubdivision ? 6 : 4;
+        constexpr std::array filterThresholds{0.5f, 0.35f, 0.65f};
+        bool benchmarkFailed = false;
+        auto requestColor = [&](QualityMetric metric, std::optional<float> threshold = {}) {
+            PrepareSource prepare = nullptr;
+            if (threshold && !gpuClipperAvailable) {
+                try {
+                    checkClipCapacity(document.mesh());
+                } catch (const std::exception& error) {
+                    queue.cancel(Color);
+                    reportViewerError(state.operationStatus, "质量阈值筛选失败", error);
+                    benchmarkFailed = benchmark;
+                    return;
+                }
+                prepare = [](const meshblock::Mesh& mesh) {
+                    auto result = std::make_shared<PreparedSource>();
+                    result->source = buildRenderSource(mesh.positions(), mesh.cells(), RenderSourceMode::FullClipping);
+                    result->upload = packClipUpload(result->source);
+                    return result;
+                };
+            } else if (!threshold && !renderSource.faces.empty() &&
+                       renderSource.faces.front().sourceCell == std::numeric_limits<uint32_t>::max()) {
+                prepare = [](const meshblock::Mesh& mesh) {
+                    auto result = std::make_shared<PreparedSource>();
+                    result->source = buildRenderSource(mesh.positions(), mesh.cells(), RenderSourceMode::SurfaceOnly);
+                    return result;
+                };
+            }
+            queue.request(Color, metric, threshold, prepare);
+        };
+        auto processQuality = [&]() -> std::optional<QualityWork> {
+            // Singular graph extraction borrows renderSource until its future is consumed.
+            if (singularJob.valid()) return {};
+            try {
+                auto work = queue.poll();
+                if (!work) return {};
+                commitStarted = QualityClock::now();
+                const auto& req = work->request;
+                if (profileGl) {
+                    glTraces.emplace_back(req.id, QualityGlTrace{});
+                    glTrace = &glTraces.back().second;
+                }
+                if (req.action == Color) {
+                    if (work->source) {
+                        if (!req.threshold) {
+                            renderSource = std::move(work->source->source);
+                        } else if (!gpuClipperAvailable) {
+                            gpuClipper = createGpuClipper(work->source->source, glTrace, &work->source->upload);
+                            gpuClipperAvailable = true;
+                        }
+                        work->source.reset();
+                    }
+                    const auto clip = state.enableClip ? makeActiveClipPlane(state, renderSource.bounds) : ClipPlane{};
+                    ClipInputVersions versions = appliedVersions;
+                    if (state.activeQualityMetric != req.metric) versions.scalars = req.id;
+                    versions.mask = req.threshold ? req.id : 0;
+                    updateVisibleMesh(clip, &work->data->values, req.threshold ? &work->mask : nullptr,
+                                      versions, glTrace);
+                    appliedVersions = versions;
+                    lastClipKey = makeClipCacheKey(clip);
+                    lastClipKey.peelLayers = state.activePeelLayers();
+                    state.surfaceColor = glm::vec3(1.0f);
+                    if (state.activeQualityMetric != req.metric)
+                        state.qualityThreshold = defaultQualityThreshold(req.metric);
+                    state.activeQualityMetric = req.metric;
+                    state.qualityThresholdEnabled = req.threshold.has_value();
+                    if (req.threshold) state.qualityThreshold = *req.threshold;
+                    qualityThresholdMask = std::move(work->mask);
+                    const auto& pending = queue.pending(Histogram);
+                    if (pending && (pending->metric != req.metric || pending->threshold != state.qualityThreshold))
+                        queue.cancel(Histogram);
+                    histogramError.clear();
+                    std::ostringstream status;
+                    status << qualityMetricName(req.metric) << (work->cached ? "（已缓存）" : "（已计算）")
+                           << "：最小值 " << work->data->minValue << "，平均值 " << work->data->meanValue;
+                    if (req.metric != QualityMetric::ScaledJacobian)
+                        status << "，最大值 " << work->data->maxValue;
+                    state.operationStatus = status.str();
+                } else if (req.action == Histogram) {
+                    histogram = work->histogram;
+                    histogramMetric = req.metric;
+                    histogramThreshold = req.threshold;
+                } else {
+                    subdivisionComparison = work->subdivisionResult;
+                    smoothingComparison = work->smoothingResult;
+                }
+                return work;
+            } catch (const std::exception& e) {
+                const auto action = queue.runningAction();
+                auto& error = action == Compare ? comparisonError :
+                              action == Histogram ? histogramError : state.operationStatus;
+                reportViewerError(error, "质量分析失败", e);
+                if (benchmark) benchmarkFailed = true;
+                return {};
+            }
+        };
+
         while (!glfwWindowShouldClose(window)) {
+            const auto frameStart = QualityClock::now();
             glfwPollEvents();
+            if (benchmark && !queue.busy() && --settle == 0) {
+                state.qualityEnabled = true;
+                const int index = step++;
+                switch (index) {
+                case 0: case 1: requestColor(QualityMetric::ScaledJacobian); break;
+                case 2: requestColor(QualityMetric::Skewness); break;
+                case 3:
+                    showQualityHistogram = true;
+                    queue.request(Histogram, state.activeQualityMetric, state.qualityThreshold);
+                    break;
+                default:
+                    showQualityHistogram = false;
+                    showOperationQuality = index < baseSteps;
+                    if (showOperationQuality)
+                        queue.request(Compare, comparisonMetric, comparisonThreshold);
+                    else
+                        requestColor(QualityMetric::Skewness, filterThresholds.at(index - baseSteps));
+                }
+            }
+            glTrace = nullptr;
+            const auto submitted = processQuality();
+            const auto submittedAt = QualityClock::now();
 
             int width = 0;
             int height = 0;
@@ -1688,7 +1759,6 @@ int main(int argc, char** argv) {
                     }
                     reportViewerError(state.operationStatus, "细分失败", e);
                 }
-                pendingBeforeQuality = {};
                 subdivisionInProgress = false;
             }
 
@@ -1759,7 +1829,6 @@ int main(int argc, char** argv) {
                     }
                     reportViewerError(state.operationStatus, "优化失败", e);
                 }
-                pendingBeforeQuality = {};
                 smoothingInProgress = false;
             }
 
@@ -1783,7 +1852,7 @@ int main(int argc, char** argv) {
                 if (ImGui::InputInt("分块数", &editedClusterBlocks)) {
                     guiClusterBlocks = std::max(1, editedClusterBlocks);
                     if (hasMesh) {
-                        document.mesh().setClusteringParams(viewerClusteringParams());
+                        document.setClusteringParams(viewerClusteringParams());
                     }
                 }
                 ImGui::SameLine();
@@ -1931,7 +2000,7 @@ int main(int argc, char** argv) {
                             renderSource,
                             gpuClipper,
                             gpuClipperAvailable);
-                        document.mesh().setClusteringParams(viewerClusteringParams());
+                        document.setClusteringParams(viewerClusteringParams());
                         const meshblock::Mesh* sourceMesh = &document.mesh();
                         subdivisionJob = std::async(
                             std::launch::async,
@@ -1951,7 +2020,6 @@ int main(int argc, char** argv) {
                         subdivisionInProgress = true;
                         state.operationStatus = "正在细分…";
                     } catch (const std::exception& e) {
-                        pendingBeforeQuality = {};
                         if (gpu.vao == 0) {
                             try {
                                 rebuildViewerCaches(
@@ -1996,7 +2064,7 @@ int main(int argc, char** argv) {
                             renderSource,
                             gpuClipper,
                             gpuClipperAvailable);
-                        document.mesh().setClusteringParams(viewerClusteringParams());
+                        document.setClusteringParams(viewerClusteringParams());
                         const meshblock::Mesh* sourceMesh = &document.mesh();
                         smoothingJob = std::async(
                             std::launch::async,
@@ -2025,7 +2093,6 @@ int main(int argc, char** argv) {
                         smoothingInProgress = true;
                         state.operationStatus = "正在平滑…";
                     } catch (const std::exception& e) {
-                        pendingBeforeQuality = {};
                         if (gpu.vao == 0) {
                             try {
                                 rebuildViewerCaches(
@@ -2070,7 +2137,7 @@ int main(int argc, char** argv) {
                             renderSource,
                             gpuClipper,
                             gpuClipperAvailable);
-                        document.mesh().setClusteringParams(viewerClusteringParams());
+                        document.setClusteringParams(viewerClusteringParams());
                         const meshblock::Mesh* sourceMesh = &document.mesh();
                         smoothingJob = std::async(
                             std::launch::async,
@@ -2100,7 +2167,6 @@ int main(int argc, char** argv) {
                         smoothingInProgress = true;
                         state.operationStatus = "正在优化…";
                     } catch (const std::exception& e) {
-                        pendingBeforeQuality = {};
                         if (gpu.vao == 0) {
                             try {
                                 rebuildViewerCaches(
@@ -2133,6 +2199,8 @@ int main(int argc, char** argv) {
                     try {
                         state.qualityEnabled = qualityEnabled;
                         if (!state.qualityEnabled) {
+                            queue.cancel(Color);
+                            queue.cancel(Histogram);
                             state.activeQualityMetric = QualityMetric::None;
                             state.qualityThresholdEnabled = false;
                             qualityThresholdMask.clear();
@@ -2160,73 +2228,38 @@ int main(int argc, char** argv) {
                             if (!ImGui::Selectable(name, state.activeQualityMetric == metric)) {
                                 continue;
                             }
-                            try {
-                                const bool cached = qualityCacheEntry(metric).second;
-                                const auto begin = std::chrono::steady_clock::now();
-                                const auto& result = ensureQualityResult(metric);
-                                const double computeMs = elapsedMs(begin, std::chrono::steady_clock::now());
-
-                                if (state.activeQualityMetric != metric) {
-                                    state.qualityThreshold = defaultQualityThreshold(metric);
-                                }
-                                state.activeQualityMetric = metric;
-                                applyQualityValues(result.values);
-
-                                std::ostringstream status;
-                                status << name << (cached ? "（已缓存）" : "（已计算）")
-                                       << "：最小值 " << result.minValue << "，平均值 " << result.meanValue;
-                                if (metric != QualityMetric::ScaledJacobian) {
-                                    status << "，最大值 " << result.maxValue;
-                                }
-                                if (!cached) {
-                                    status << ", " << computeMs << " ms";
-                                }
-                                state.operationStatus = status.str();
-                            } catch (const std::exception& e) {
-                                state.activeQualityMetric = QualityMetric::None;
-                                reportViewerError(state.operationStatus, std::string(name) + " 计算或显示失败", e);
-                            }
+                            const float threshold = metric == state.activeQualityMetric
+                                ? state.qualityThreshold : defaultQualityThreshold(metric);
+                            requestColor(metric, state.qualityThresholdEnabled
+                                ? std::optional<float>{threshold} : std::nullopt);
                         }
                         ImGui::EndCombo();
                     }
                     if (state.activeQualityMetric != QualityMetric::None && activeQualityRawValues() != nullptr) {
                         if (ImGui::Button("质量直方图")) {
                             showQualityHistogram = true;
+                            histogramError.clear();
                         }
-                        bool thresholdEnabled = state.qualityThresholdEnabled;
-                        if (ImGui::Checkbox("质量阈值", &thresholdEnabled)) {
-                            try {
-                                state.qualityThresholdEnabled = thresholdEnabled;
-                                const std::vector<float>* values = activeQualityDisplayValues();
-                                if (values != nullptr) {
-                                    applyQualityValues(*values);
-                                }
-                                lastClipKey = ClipCacheKey{false, 999999.0f, glm::vec3(0.0f)};
-                            } catch (const std::exception& e) {
-                                state.qualityThresholdEnabled = false;
-                                qualityThresholdMask.clear();
-                                reportViewerError(state.operationStatus, "质量阈值筛选失败", e);
-                            }
-                        }
-                        if (state.qualityThresholdEnabled) {
+                        // Keep the applied metric and mask together until the latest request succeeds.
+                        const auto& pending = queue.pending(Color);
+                        const bool switching = pending && pending->metric != state.activeQualityMetric;
+                        if (switching) ImGui::BeginDisabled();
+                        bool enabled = pending ? pending->threshold.has_value() : state.qualityThresholdEnabled;
+                        float threshold = pending && pending->threshold ? *pending->threshold : state.qualityThreshold;
+                        bool changed = ImGui::Checkbox("质量阈值", &enabled);
+                        if (enabled) {
                             ImGui::SameLine();
                             ImGui::SetNextItemWidth(120.0f);
-                            if (ImGui::InputFloat("##QualityThresholdValue",
-                                                  &state.qualityThreshold,
-                                                  0.01f,
-                                                  0.1f,
-                                                  "%.4f")) {
-                                try {
-                                    const std::vector<float>* values = activeQualityDisplayValues();
-                                    if (values != nullptr) {
-                                        applyQualityValues(*values);
-                                    }
-                                    lastClipKey = ClipCacheKey{false, 999999.0f, glm::vec3(0.0f)};
-                                } catch (const std::exception& e) {
-                                    reportViewerError(state.operationStatus, "质量阈值筛选失败", e);
-                                }
-                            }
+                            changed |= ImGui::InputFloat("##QualityThresholdValue", &threshold, 0.01f, 0.1f, "%.4f");
                         }
+                        if (changed) {
+                            if (enabled && !std::isfinite(threshold))
+                                state.operationStatus = "请输入有限的质量阈值";
+                            else
+                                requestColor(state.activeQualityMetric,
+                                             enabled ? std::optional<float>{threshold} : std::nullopt);
+                        }
+                        if (switching) ImGui::EndDisabled();
                     }
                 }
                 if (document.previousState() && document.undoLabel() == subdivisionUndoLabel &&
@@ -2241,33 +2274,20 @@ int main(int argc, char** argv) {
                 if (qualityDisabled) {
                     ImGui::EndDisabled();
                 }
-                if (state.qualityEnabled &&
-                    state.activeQualityMetric == QualityMetric::ScaledJacobian &&
-                    hasScaledJacobian) {
-                    ImGui::Text("%s 最小值 %.4f  平均值 %.4f  倒置 %u  退化 %u",
-                                qualityMetricName(QualityMetric::ScaledJacobian),
-                                scaledJacobian.minValue,
-                                scaledJacobian.meanValue,
-                                scaledJacobian.invertedCount,
-                                scaledJacobian.degenerateCount);
-                }
-                if (state.qualityEnabled &&
-                    state.activeQualityMetric == QualityMetric::Skewness &&
-                    hasSkewness) {
-                    ImGui::Text("偏斜度 最小值 %.4f  平均值 %.4f  最大值 %.4f  退化 %u",
-                                skewness.minValue,
-                                skewness.meanValue,
-                                skewness.maxValue,
-                                skewness.degenerateCount);
-                }
-                if (state.qualityEnabled &&
-                    state.activeQualityMetric == QualityMetric::AspectRatio &&
-                    hasAspectRatio) {
-                    ImGui::Text("长宽比 最小值 %.4f  平均值 %.4f  最大值 %.4f  退化 %u",
-                                aspectRatio.minValue,
-                                aspectRatio.meanValue,
-                                aspectRatio.maxValue,
-                                aspectRatio.degenerateCount);
+                if (queue.pending(Color))
+                    ImGui::Text("正在计算%s…", qualityMetricName(queue.pending(Color)->metric));
+                if (state.qualityEnabled && state.activeQualityMetric != QualityMetric::None) {
+                    const auto metric = state.activeQualityMetric;
+                    const auto& result = cache[qualityIndex(metric)];
+                    if (result && metric == QualityMetric::ScaledJacobian) {
+                        ImGui::Text("%s 最小值 %.4f  平均值 %.4f  倒置 %u  退化 %u",
+                                    qualityMetricName(metric), result->minValue, result->meanValue,
+                                    result->invertedCount, result->degenerateCount);
+                    } else if (result) {
+                        ImGui::Text("%s 最小值 %.4f  平均值 %.4f  最大值 %.4f  退化 %u",
+                                    qualityMetricName(metric), result->minValue, result->meanValue,
+                                    result->maxValue, result->degenerateCount);
+                    }
                 }
                 ImGui::Separator();
                 ImGui::TextWrapped("状态：%s", state.operationStatus.c_str());
@@ -2372,9 +2392,13 @@ int main(int argc, char** argv) {
                     ImGui::BeginDisabled();
                 }
                 if (ImGui::Button("重置")) {
+                    queue.cancel(Color);
+                    queue.cancel(Histogram);
                     resetCameraToBounds(state, renderSource.bounds);
                     resetDisplaySettings(state);
-                    if ((hasScaledJacobian || hasAspectRatio || hasSkewness) && !renderSource.positions.empty()) {
+                    qualityThresholdMask.clear();
+                    if (std::any_of(cache.begin(), cache.end(), [](const auto& value) { return bool(value); }) &&
+                        !renderSource.positions.empty()) {
                         rebuildSurfaceMesh(renderSource, render);
                         updateGpuMesh(gpu, render);
                     }
@@ -2403,28 +2427,35 @@ int main(int argc, char** argv) {
                         const auto threshold = std::isfinite(state.qualityThreshold)
                             ? std::optional<float>{state.qualityThreshold} : std::nullopt;
                         if (histogramMetric != metric || histogramThreshold != threshold) {
-                            histogram = buildQualityHistogram(metric, *values, threshold);
-                            histogramMetric = metric;
-                            histogramThreshold = threshold;
-                        }
-                        if (threshold) {
-                            ImGui::Text("%s｜低质量判定：%s %.5g", qualityMetricName(metric),
-                                        metric == QualityMetric::ScaledJacobian ? "<" : ">", *threshold);
+                            const auto& pending = queue.pending(Histogram);
+                            if (!histogramError.empty()) {
+                                ImGui::TextWrapped("%s", histogramError.c_str());
+                                if (ImGui::Button("重试")) histogramError.clear();
+                            } else {
+                                if (!pending || pending->metric != metric || pending->threshold != threshold)
+                                    queue.request(Histogram, metric, threshold);
+                                ImGui::TextUnformatted("正在计算质量直方图…");
+                            }
                         } else {
-                            ImGui::Text("%s｜请输入有限的质量阈值", qualityMetricName(metric));
-                        }
-                        drawQualityHistogram("全网格", histogram, threshold, std::max(1.0, histogramPeak(histogram)));
-                        const auto& activeResult = qualityCacheEntry(metric).first;
-                        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.45f, 1.0f), "退化单元（%s）：%u（%.2f%%）",
-                                           qualityMetricName(metric), activeResult.degenerateCount,
-                                           qualityPercent(activeResult.degenerateCount, values->size()));
-                        if (hasScaledJacobian) {
-                            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.45f, 1.0f), "含倒置角点的单元：%u（%.2f%%）",
-                                               scaledJacobian.invertedCount,
-                                               qualityPercent(scaledJacobian.invertedCount, values->size()));
-                        } else {
-                            ImGui::TextWrapped("选择%s可检查单元是否含有倒置角点。",
-                                               qualityMetricName(QualityMetric::ScaledJacobian));
+                            if (threshold) {
+                                ImGui::Text("%s｜低质量判定：%s %.5g", qualityMetricName(metric),
+                                            metric == QualityMetric::ScaledJacobian ? "<" : ">", *threshold);
+                            } else {
+                                ImGui::Text("%s｜请输入有限的质量阈值", qualityMetricName(metric));
+                            }
+                            drawQualityHistogram("全网格", histogram, threshold, std::max(1.0, histogramPeak(histogram)));
+                            const auto& activeResult = *cache[qualityIndex(metric)];
+                            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.45f, 1.0f), "退化单元（%s）：%u（%.2f%%）",
+                                               qualityMetricName(metric), activeResult.degenerateCount,
+                                               qualityPercent(activeResult.degenerateCount, values->size()));
+                            if (cache[qualityIndex(QualityMetric::ScaledJacobian)]) {
+                                ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.45f, 1.0f), "含倒置角点的单元：%u（%.2f%%）",
+                                                   cache[qualityIndex(QualityMetric::ScaledJacobian)]->invertedCount,
+                                                   qualityPercent(cache[qualityIndex(QualityMetric::ScaledJacobian)]->invertedCount, values->size()));
+                            } else {
+                                ImGui::TextWrapped("选择%s可检查单元是否含有倒置角点。",
+                                                   qualityMetricName(QualityMetric::ScaledJacobian));
+                            }
                         }
                     } else {
                         ImGui::TextUnformatted("请启用质量分析并选择指标。");
@@ -2433,6 +2464,7 @@ int main(int argc, char** argv) {
                 ImGui::End();
             }
 
+            if (!showQualityHistogram) queue.cancel(Histogram);
             if (showOperationQuality) {
                 const bool isSubdivision = document.undoLabel() == subdivisionUndoLabel;
                 placeQualityWindow(580.0f, 720.0f, 64.0f);
@@ -2457,6 +2489,7 @@ int main(int argc, char** argv) {
                                     subdivisionComparison.reset();
                                     smoothingComparison.reset();
                                     comparisonError.clear();
+                                    queue.cancel(Compare);
                                 }
                             }
                             ImGui::EndCombo();
@@ -2470,36 +2503,18 @@ int main(int argc, char** argv) {
                             subdivisionComparison.reset();
                             smoothingComparison.reset();
                             comparisonError.clear();
+                            queue.cancel(Compare);
                         }
                         if (compareRequested) {
                             comparisonError.clear();
-                            try {
-                                if (!std::isfinite(comparisonThreshold)) {
-                                    throw std::invalid_argument("请输入有限的质量阈值");
-                                }
-                                if (!isSubdivision && before->mesh.cells() != document.mesh().cells()) {
-                                    throw std::runtime_error("操作前后的单元连接关系不同");
-                                }
-                                const auto metricIndex = std::find(qualityMetrics.begin(), qualityMetrics.end(),
-                                                                    comparisonMetric) - qualityMetrics.begin();
-                                auto& beforeValues = beforeQuality[metricIndex];
-                                if (beforeValues.empty()) {
-                                    beforeValues = computeQuality(comparisonMetric, before->mesh).rawValues;
-                                }
-                                const auto& afterValues = ensureQualityResult(comparisonMetric).rawValues;
-                                if (isSubdivision) {
-                                    subdivisionComparison = compareSubdivisionQuality(comparisonMetric, beforeValues,
-                                                                                      afterValues, comparisonThreshold);
-                                } else {
-                                    smoothingComparison = compareSameTopologyQuality(comparisonMetric, beforeValues,
-                                                                                     afterValues, comparisonThreshold);
-                                }
-                            } catch (const std::exception& e) {
-                                subdivisionComparison.reset();
-                                smoothingComparison.reset();
-                                reportViewerError(comparisonError, "质量对比失败，请检查指标和阈值", e);
-                            }
+                            subdivisionComparison.reset();
+                            smoothingComparison.reset();
+                            if (!std::isfinite(comparisonThreshold))
+                                comparisonError = "请输入有限的质量阈值";
+                            else
+                                queue.request(Compare, comparisonMetric, comparisonThreshold);
                         }
+                        if (queue.pending(Compare)) ImGui::TextUnformatted("正在计算质量对比…");
                         if (!comparisonError.empty()) {
                             ImGui::TextWrapped("%s", comparisonError.c_str());
                         }
@@ -2565,9 +2580,11 @@ int main(int argc, char** argv) {
             ClipCacheKey currentClipKey = makeClipCacheKey(currentClip);
             currentClipKey.peelLayers = state.activePeelLayers();
             const std::vector<float>* activeCellScalars = activeQualityDisplayValues();
+            if (!showOperationQuality) queue.cancel(Compare);
             if (clipCacheChanged(lastClipKey, currentClipKey)) {
                 try {
-                    updateVisibleMesh(currentClip, activeCellScalars);
+                    updateVisibleMesh(currentClip, activeCellScalars,
+                                      state.qualityThresholdEnabled ? &qualityThresholdMask : nullptr, appliedVersions);
                     lastClipKey = currentClipKey;
                 } catch (const std::exception& e) {
                     state.enableClip = false;
@@ -2652,7 +2669,9 @@ int main(int argc, char** argv) {
                 pendingScreenshotPath.clear();
             }
 
+            if (glTrace) glTrace->mark(QualityGlTrace::DrawBegin);
             drawMeshScene(glm::vec3(0.12f, 0.14f, 0.16f));
+            if (glTrace) glTrace->mark(QualityGlTrace::DrawEnd);
 
             drawQualityLegend(state.qualityEnabled ? state.activeQualityMetric : QualityMetric::None, width, height);
             drawAxisOverlay(view, state.modelRotation, width, height);
@@ -2660,10 +2679,41 @@ int main(int argc, char** argv) {
             ImGui::Render();
             ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
             glfwSwapBuffers(window);
+            const auto presented = QualityClock::now();
+            const double frameMs = elapsedMs(frameStart, presented);
+            queue.recordFrame(frameMs);
+            if (submitted) {
+                const auto& work = *submitted;
+                const auto& req = work.request;
+                if (traceQuality) {
+                    const char* actions[] = {"color", "histogram", "compare"};
+                    const bool filtering = req.action == Color && req.threshold;
+                    std::cout << std::setprecision(10) << "QUALITY," << (synchronous ? "sync" : "async") << ',' << req.id
+                              << ',' << (filtering ? "filter" : actions[req.action]) << ',' << static_cast<int>(req.metric)
+                              << ',' << work.current->mesh.cells().size() << ',' << work.cached
+                              << ',' << elapsedMs(req.requested, work.started)
+                              << ',' << elapsedMs(work.started, work.computed)
+                              << ',' << elapsedMs(work.computed, work.summarized)
+                              << ',' << elapsedMs(req.requested, submittedAt)
+                              << ',' << elapsedMs(req.requested, presented)
+                              << ',' << std::max(frameMs, req.longestFrame)
+                              << ',' << work.data->meanValue << ',' << work.histogram.lowQualityCount
+                              << ',' << (work.subdivisionResult ? work.subdivisionResult->newlyLowQualityRegions : 0)
+                              << ',' << elapsedMs(work.summarized, work.finished) << ',';
+                    if (req.threshold) std::cout << *req.threshold;
+                    std::cout << ',' << render.visibleCells << ',' << render.boundaryFaces
+                              << ',' << elapsedMs(commitStarted, submittedAt)
+                              << std::endl;
+                }
+                if (benchmark) {
+                    settle = 6;
+                    if (step == baseSteps + (benchmarkFilters ? filterThresholds.size() : 0))
+                        glfwSetWindowShouldClose(window, true);
+                }
+            }
+            if (benchmarkFailed) glfwSetWindowShouldClose(window, true);
         }
-
-
-
+        for (auto& entry : glTraces) entry.second.writeAndRelease(entry.first);
         clearSingularGraph();
         destroyGpuMesh(gpu);
         if (gpuClipperAvailable) {
@@ -2675,6 +2725,7 @@ int main(int argc, char** argv) {
         ImGui::DestroyContext();
         glfwDestroyWindow(window);
         glfwTerminate();
+        if (benchmarkFailed) return 1;
     } catch (const std::exception& e) {
         std::cerr << "error: " << e.what() << '\n';
         return 1;

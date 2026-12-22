@@ -721,6 +721,7 @@ Mesh singleBlockSubdivideFastPath(MeshBlock parent,
     timing.blocks.add(blockTiming);
     timing.processedBlocks = 1;
     timing.pipelineDepth = 1;
+    timing.recordDomain(parent.cellVerts.size());
     timing.finalRawAssemblyMs = elapsedMs(finalBuildBegin, finalBuildEnd);
     timing.totalMs = elapsedMs(totalBegin, std::chrono::steady_clock::now());
     timing.afterBlockBuildToFinishMs =
@@ -957,6 +958,9 @@ Mesh Mesh::catmullClarkSubdivideImpl(
 
         std::vector<std::future<ProcessedSubdivisionBlock>> pendingBlocks;
         std::mutex pendingMutex;
+        // Leave the production streaming path uncapped unless explicitly requested.
+        const char* limit = std::getenv("PROJECTMESH_STREAM_LIMIT");
+        const size_t streamLimit = limit ? std::stoul(limit) : 0;
         const auto blockPipelineBegin = std::chrono::steady_clock::now();
 
         ClusteredMeshBlockBuildTiming blockBuildTiming =
@@ -968,12 +972,21 @@ Mesh Mesh::catmullClarkSubdivideImpl(
                     if (block.cellVerts.empty()) {
                         return;
                     }
+                    std::unique_lock<std::mutex> lock(pendingMutex, std::defer_lock);
+                    if (streamLimit) {
+                        lock.lock();
+                        if (pendingBlocks.size() >= streamLimit) {
+                            pendingBlocks[pendingBlocks.size() - streamLimit].wait();
+                        }
+                    }
+                    const auto localCells = block.cellVerts.size();
                     std::future<ProcessedSubdivisionBlock> task = std::async(
                         std::launch::async,
                         processSubdivisionBlock,
                         std::move(block),
                         &globalIndex);
-                    std::lock_guard<std::mutex> lock(pendingMutex);
+                    if (!lock.owns_lock()) lock.lock();
+                    localTiming.recordDomain(localCells);
                     pendingBlocks.push_back(std::move(task));
                 });
 
@@ -984,7 +997,8 @@ Mesh Mesh::catmullClarkSubdivideImpl(
             std::lock_guard<std::mutex> lock(pendingMutex);
             tasks = std::move(pendingBlocks);
         }
-        localTiming.pipelineDepth = static_cast<uint32_t>(tasks.size());
+        localTiming.pipelineDepth = static_cast<uint32_t>(
+            streamLimit ? std::min(streamLimit, tasks.size()) : tasks.size());
 
         const auto afterBlockBuildBegin = std::chrono::steady_clock::now();
         double localGlobalRemapWallMs = 0.0;
@@ -1113,6 +1127,7 @@ Mesh Mesh::catmullClarkSubdivideImpl(
         if (nextBlock >= inputBlocks.size()) {
             return;
         }
+        localTiming.recordDomain(inputBlocks[nextBlock].cellVerts.size());
         pendingBlocks.push_back(std::async(
             std::launch::async,
             processSubdivisionBlock,
