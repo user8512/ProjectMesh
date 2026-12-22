@@ -26,7 +26,7 @@ QualityWork evaluate(QualityWork work) {
     work.started = QualityClock::now();
     const auto& req = work.request;
     const auto metric = req.metric;
-    if (req.action == Compare) {
+    if (req.needsPair()) {
         if (!work.subdivision && work.previous->mesh.cells() != work.current->mesh.cells())
             throw std::runtime_error("操作前后的单元连接关系不同");
         if (!work.before)
@@ -41,13 +41,34 @@ QualityWork evaluate(QualityWork work) {
         std::transform(raw.begin(), raw.end(), work.mask.begin(), [&](float v) {
             return isWorseThanQualityThreshold(metric, v, *req.threshold) ? 1u : 0u;
         });
+        if (req.view == QualityView::NewLow) {
+            for (std::size_t i = 0; i < raw.size(); ++i) {
+                const float before = work.before->at(work.subdivision ? i / 8 : i);
+                if (std::isnan(before) || isWorseThanQualityThreshold(metric, before, *req.threshold))
+                    work.mask[i] = 0;
+            }
+        }
     } else if (req.action == Histogram) {
         work.histogram = buildQualityHistogram(metric, raw, req.threshold);
-    } else if (req.action == Compare) {
-        if (work.subdivision)
-            work.subdivisionResult = compareSubdivisionQuality(metric, *work.before, raw, *req.threshold);
-        else
-            work.smoothingResult = compareSameTopologyQuality(metric, *work.before, raw, *req.threshold);
+    }
+    if (req.needsPair()) {
+        auto* changes = req.action == Color ? &work.changes : nullptr;
+        const float threshold = req.threshold.value_or(0);
+        if (work.subdivision) {
+            work.subdivisionResult = compareSubdivisionQuality(metric, *work.before, raw, threshold, changes);
+            work.changeScale = work.subdivisionResult->worstChildDifferences.histogram.upper;
+            if (changes) {
+                // Expand backwards so each parent is read before its entry is overwritten.
+                changes->resize(raw.size());
+                for (std::size_t p = work.before->size(); p-- > 0;) {
+                    const float delta = (*changes)[p];
+                    std::fill_n(changes->begin() + 8 * p, 8, delta);
+                }
+            }
+        } else {
+            work.smoothingResult = compareSameTopologyQuality(metric, *work.before, raw, threshold, changes);
+            work.changeScale = work.smoothingResult->differences.histogram.upper;
+        }
     }
     work.summarized = QualityClock::now();
     if (req.prepare && !work.source) work.source = req.prepare(work.current->mesh);
@@ -94,14 +115,15 @@ void QualityQueue::cancelAll() {
 }
 
 void QualityQueue::request(QualityAction action, QualityMetric metric, std::optional<float> threshold,
-                           PrepareSource prepare) {
+                           PrepareSource prepare, QualityView view) {
     syncDocument();
     qualityIndex(metric);
-    if (action == Compare && !threshold) throw std::invalid_argument("Missing comparison threshold");
+    if (view != QualityView::Current && action != Color) throw std::invalid_argument("Invalid quality view");
+    if ((action == Compare || view == QualityView::NewLow) && !threshold) throw std::invalid_argument("Missing comparison threshold");
     if (threshold && !std::isfinite(*threshold)) throw std::invalid_argument("Invalid quality threshold");
     if (action == Color && (!slots[Color] || slots[Color]->prepare != prepare)) pendingSource.reset();
     slots[action] = QualityRequest{action, metric, threshold, ++sequence, document.revision(),
-                                   QualityClock::now(), prepare};
+                                   QualityClock::now(), prepare, 0, view};
 }
 
 void QualityQueue::recordFrame(double ms) {
@@ -137,7 +159,7 @@ std::optional<QualityWork> QualityQueue::poll() {
             if (running.action == Color) work.source = std::move(pendingSource);
             const auto index = qualityIndex(running.metric);
             work.data = currentCache[index];
-            if (running.action == Compare) {
+            if (running.needsPair()) {
                 work.previous = document.previousSnapshot();
                 const auto& label = document.undoLabel();
                 work.subdivision = label == subdivisionUndoLabel;
@@ -145,8 +167,8 @@ std::optional<QualityWork> QualityQueue::poll() {
                     throw std::invalid_argument("没有可比较的网格操作");
                 work.before = previousCache[index];
             }
-            work.cached = work.data && (running.action != Compare || work.before);
-            const bool displayOnly = running.action == Color && work.cached && !running.threshold && !running.prepare;
+            work.cached = work.data && (!running.needsPair() || work.before);
+            const bool displayOnly = running.action == Color && !running.needsPair() && work.cached && !running.threshold && !running.prepare;
             if (!synchronous && !displayOnly) {
                 worker = std::async(std::launch::async, evaluate, std::move(work));
                 return {};
@@ -173,7 +195,7 @@ std::optional<QualityWork> QualityQueue::poll() {
     cancel(running.action);
     const auto index = qualityIndex(running.metric);
     currentCache[index] = work.data;
-    if (running.action == Compare) previousCache[index] = work.before;
+    if (running.needsPair()) previousCache[index] = work.before;
     return work;
 }
 

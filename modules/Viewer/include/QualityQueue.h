@@ -30,6 +30,7 @@ using PrepareSource = std::shared_ptr<PreparedSource> (*)(const Mesh&);
 
 std::size_t qualityIndex(QualityMetric metric);
 
+enum class QualityView { Current, Change, NewLow };
 enum QualityAction { Color, Histogram, Compare, ActionCount };
 struct QualityRequest {
     QualityAction action;
@@ -40,6 +41,8 @@ struct QualityRequest {
     QualityClock::time_point requested;
     PrepareSource prepare = nullptr;
     double longestFrame = 0;
+    QualityView view = QualityView::Current;
+    bool needsPair() const { return action == Compare || view != QualityView::Current; }
 };
 
 struct QualityWork {
@@ -51,6 +54,8 @@ struct QualityWork {
     RawQuality before;
     std::shared_ptr<PreparedSource> source;
     std::vector<uint32_t> mask;
+    std::vector<float> changes;
+    double changeScale = 0;
     quality::QualityHistogram histogram;
     std::optional<quality::SubdivisionQualityComparison> subdivisionResult;
     std::optional<quality::SameTopologyQualityComparison> smoothingResult;
@@ -64,7 +69,7 @@ public:
         : document(doc), synchronous(synchronous) {}
 
     void request(QualityAction action, QualityMetric metric, std::optional<float> threshold = {},
-                 PrepareSource prepare = nullptr);
+                 PrepareSource prepare = nullptr, QualityView view = QualityView::Current);
     void cancel(QualityAction action);
     void cancelAll();
     const std::optional<QualityRequest>& pending(QualityAction action) const { return slots[action]; }

@@ -87,6 +87,12 @@ glm::vec3 faceNormal(const std::array<glm::vec3, 4>& p) {
     return glm::normalize(n);
 }
 
+glm::vec3 changeColor(float value) {
+    if (!std::isfinite(value)) return glm::vec3(0.68f, 0.18f, 0.86f);
+    const auto end = value < 0 ? glm::vec3(0.92f, 0.12f, 0.08f) : glm::vec3(0.06f, 0.38f, 0.95f);
+    return glm::mix(glm::vec3(0.94f), end, std::sqrt(std::abs(value)));
+}
+
 glm::vec3 qualityColor(float value) {
     if (value < 0.0f) {
         return glm::vec3(0.45f, 0.12f, 0.58f);
@@ -114,13 +120,14 @@ glm::vec3 qualityColor(float value) {
     return stops.back().color;
 }
 
-glm::vec3 colorForFace(const SourceFace& face, const std::vector<float>* cellScalars) {
+glm::vec3 colorForFace(const SourceFace& face, const std::vector<float>* cellScalars, bool changes) {
     if (cellScalars == nullptr ||
         face.sourceCell == std::numeric_limits<uint32_t>::max() ||
         face.sourceCell >= cellScalars->size()) {
         return glm::vec3(1.0f);
     }
-    return qualityColor((*cellScalars)[face.sourceCell]);
+    const float value = (*cellScalars)[face.sourceCell];
+    return changes ? changeColor(value) : qualityColor(value);
 }
 
 std::vector<WorkRange> makeWorkRanges(std::size_t count, std::size_t minItemsPerThread) {
@@ -357,7 +364,7 @@ RenderSource buildRenderSourceFromBoundaryFaces(
 
 void rebuildSurfaceMesh(const RenderSource& source,
                         RenderMesh& render,
-                        const std::vector<float>* cellScalars) {
+                        const std::vector<float>* cellScalars, bool changes) {
     render.bounds = source.bounds;
     render.visibleCells = source.cells != nullptr ? static_cast<uint32_t>(source.cells->size()) : 0;
     if (source.faces.size() > std::numeric_limits<uint32_t>::max() / 8) {
@@ -393,7 +400,7 @@ void rebuildSurfaceMesh(const RenderSource& source,
             }
 
             const glm::vec3 n = faceNormal(p);
-            const glm::vec3 color = colorForFace(face, cellScalars);
+            const glm::vec3 color = colorForFace(face, cellScalars, changes);
             const uint32_t base = outputFace * 4;
             for (uint32_t i = 0; i < 4; ++i) {
                 render.vertices[base + i] = RenderVertex{p[i], n, color};
@@ -780,6 +787,11 @@ uint visibleIncidentCell(uint faceId, out uint visibleCount) {
 }
 
 vec3 qualityColor(float value) {
+    if (uUseQuality == 2) {
+        if (isnan(value) || isinf(value)) return vec3(0.68, 0.18, 0.86);
+        vec3 endpoint = value < 0.0 ? vec3(0.92, 0.12, 0.08) : vec3(0.06, 0.38, 0.95);
+        return mix(vec3(0.94), endpoint, sqrt(abs(value)));
+    }
     if (value < 0.0) {
         return vec3(0.45, 0.12, 0.58);
     }
@@ -1178,7 +1190,7 @@ void updateGpuClipperQuality(GpuClipper& clipper, const std::vector<float>* cell
     }
 }
 
-void emitGpuClipMesh(GpuClipper& clipper, GpuMesh& gpu, uint32_t visibleFaces, bool useQuality) {
+void emitGpuClipMesh(GpuClipper& clipper, GpuMesh& gpu, uint32_t visibleFaces, bool useQuality, bool changes) {
     const uint32_t zeroFaceCounter = 0;
     glNamedBufferSubData(clipper.countersSsbo, 0, sizeof(zeroFaceCounter), &zeroFaceCounter);
 
@@ -1204,7 +1216,7 @@ void emitGpuClipMesh(GpuClipper& clipper, GpuMesh& gpu, uint32_t visibleFaces, b
 
     glUseProgram(clipper.emitProgram);
     glUniform1ui(glGetUniformLocation(clipper.emitProgram, "uFaceCount"), clipper.faceCount);
-    glUniform1i(glGetUniformLocation(clipper.emitProgram, "uUseQuality"), useQuality ? 1 : 0);
+    glUniform1i(glGetUniformLocation(clipper.emitProgram, "uUseQuality"), useQuality ? (changes ? 2 : 1) : 0);
     dispatchClipWork(clipper.faceCount);
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT |
                     GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT |
@@ -1232,7 +1244,7 @@ void updateGpuMeshWithClipCompute(GpuClipper& clipper,
         throw std::runtime_error("Visible render mesh exceeds 32-bit index limits");
     }
     const bool useQuality = cellScalars != nullptr && clipper.qualityCellCount == clipper.cellCount;
-    emitGpuClipMesh(clipper, gpu, visibleFaces, useQuality);
+    emitGpuClipMesh(clipper, gpu, visibleFaces, useQuality, versions.changes);
     if (trace) trace->mark(QualityGlTrace::ComputeEnd);
     render.visibleCells = visibleCells;
     render.boundaryFaces = visibleFaces;

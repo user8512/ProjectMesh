@@ -58,7 +58,8 @@ void addSample(QualityHistogram& histogram, double value, bool lowQuality) {
 
 QualityDifferences comparePairedValues(QualityMetric metric,
                                        const std::vector<float>& before,
-                                       const std::vector<float>& after) {
+                                       const std::vector<float>& after,
+                                       std::vector<float>* normalizedChanges) {
     const auto differenceAt = [&](std::size_t cell) {
         if (!std::isfinite(before[cell]) || !std::isfinite(after[cell])) {
             return std::numeric_limits<double>::quiet_NaN();
@@ -91,8 +92,12 @@ QualityDifferences comparePairedValues(QualityMetric metric,
     }
     result.histogram.upper = maxDifference > 0.0 ? maxDifference : 1.0;
     result.histogram.lower = -result.histogram.upper;
+    if (normalizedChanges) normalizedChanges->resize(before.size());
     for (std::size_t cell = 0; cell < before.size(); ++cell) {
-        addSample(result.histogram, differenceAt(cell), false);
+        const double delta = differenceAt(cell);
+        addSample(result.histogram, delta, false);
+        if (normalizedChanges)
+            (*normalizedChanges)[cell] = static_cast<float>(delta / result.histogram.upper);
     }
     return result;
 }
@@ -129,7 +134,8 @@ QualityHistogram buildQualityHistogram(QualityMetric metric,
 SameTopologyQualityComparison compareSameTopologyQuality(QualityMetric metric,
                                                          const std::vector<float>& before,
                                                          const std::vector<float>& after,
-                                                         float threshold) {
+                                                         float threshold,
+                                                         std::vector<float>* normalizedChanges) {
     if (before.size() != after.size()) {
         throw std::invalid_argument("Quality comparison requires the same number of cells");
     }
@@ -140,14 +146,15 @@ SameTopologyQualityComparison compareSameTopologyQuality(QualityMetric metric,
         addSample(result.before, before[cell], isWorseThanQualityThreshold(metric, before[cell], threshold));
         addSample(result.after, after[cell], isWorseThanQualityThreshold(metric, after[cell], threshold));
     }
-    result.differences = comparePairedValues(metric, before, after);
+    result.differences = comparePairedValues(metric, before, after, normalizedChanges);
     return result;
 }
 
 SubdivisionQualityComparison compareSubdivisionQuality(QualityMetric metric,
                                                         const std::vector<float>& parents,
                                                         const std::vector<float>& children,
-                                                        float threshold) {
+                                                        float threshold,
+                                                        std::vector<float>* normalizedChanges) {
     SubdivisionQualityComparison comparison;
     const std::size_t childrenPerParent = comparison.parentsByLowQualityChildCount.size() - 1;
     if (children.size() % childrenPerParent != 0 || children.size() / childrenPerParent != parents.size()) {
@@ -193,7 +200,7 @@ SubdivisionQualityComparison compareSubdivisionQuality(QualityMetric metric,
             }
         }
     }
-    comparison.worstChildDifferences = comparePairedValues(metric, parents, worstChildValues);
+    comparison.worstChildDifferences = comparePairedValues(metric, parents, worstChildValues, normalizedChanges);
     return comparison;
 }
 

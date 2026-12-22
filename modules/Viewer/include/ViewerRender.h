@@ -105,6 +105,7 @@ struct GpuMesh {
 struct ClipInputVersions {
     uint64_t scalars = 0;
     uint64_t mask = 0;
+    bool changes = false;
 };
 
 // GPU timestamps for replay only. Read the queries after the last measured frame.
@@ -146,9 +147,10 @@ RenderSource buildRenderSource(const std::vector<Vec3>& positions,
 RenderSource buildRenderSourceFromBoundaryFaces(
     const std::vector<Vec3>& positions,
     const std::vector<std::array<uint32_t, 4>>& boundaryFaces);
+glm::vec3 changeColor(float value);
 void rebuildSurfaceMesh(const RenderSource& source,
                         RenderMesh& render,
-                        const std::vector<float>* cellScalars = nullptr);
+                        const std::vector<float>* cellScalars = nullptr, bool changes = false);
 
 GpuMesh uploadRenderMesh(const RenderMesh& render);
 void updateGpuMesh(GpuMesh& gpu, const RenderMesh& render);

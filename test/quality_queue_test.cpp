@@ -1,5 +1,7 @@
 #include "QualityQueue.h"
 
+#include <cmath>
+#include <limits>
 #include <iostream>
 #include <stdexcept>
 #include <thread>
@@ -104,6 +106,39 @@ void metricAndThreshold() {
     std::cout << "PASS metric switches, filter coalescing, histograms and cancellation\n";
 }
 
+void changeViews() {
+    for (auto metric : qualityMetrics) {
+        std::vector<float> changes;
+        const float inf = std::numeric_limits<float>::infinity();
+        compareSameTopologyQuality(metric, {1, 2, 3, inf}, {3, 1, 3, 1}, 1, &changes);
+        const float sign = metric == sj ? 1.f : -1.f;
+        check(changes[0] == sign && changes[1] == -0.5f * sign && changes[2] == 0 &&
+              std::isnan(changes[3]), "signed difference or nonfinite value");
+    }
+    MeshDocument doc(grid(1), "parent");
+    QualityQueue queue(doc);
+    doc.replaceCurrent({grid(2, 0.35f), "child", 1}, subdivisionUndoLabel);
+    queue.request(Color, sj, 1.f, nullptr, QualityView::NewLow);
+    auto child = finish(queue);
+    check(child.changes == std::vector<float>(8, -1.f) &&
+          child.mask == std::vector<uint32_t>({0,0,0,0,0,0,0,1}), "parent color or child threshold equality");
+    doc.replaceCurrent({grid(2, 0.5f), "smooth", 1}, laplacianUndoLabel);
+    queue.request(Color, sj, 1.f, nullptr, QualityView::NewLow);
+    auto smooth = finish(queue);
+    check(smooth.changes.back() == -1 && smooth.mask == std::vector<uint32_t>(8, 0),
+          "existing low quality counted again");
+    doc.replaceCurrent({grid(2), "optimized", 1}, caeUndoLabel);
+    queue.request(Color, sj, {}, nullptr, QualityView::Change);
+    auto optimized = finish(queue);
+    check(optimized.changes.back() == 1 && optimized.changes.front() == 0 &&
+          optimized.mask.empty(), "same topology change mapping");
+    queue.request(Color, sj, {}, nullptr, QualityView::Change);
+    check(!queue.poll() && queue.busy(), "change job not asynchronous");
+    doc.undo();
+    expectDiscard(queue);
+    std::cout << "PASS signed differences, parent mapping, individual masks and undo\n";
+}
+
 void documentChanges() {
     MeshDocument doc(grid(1), "parent");
     QualityQueue queue(doc);
@@ -177,6 +212,7 @@ void failureAndShutdown() {
 int main() {
     try {
         metricAndThreshold();
+        changeViews();
         documentChanges();
         failureAndShutdown();
     } catch (const std::exception& error) {

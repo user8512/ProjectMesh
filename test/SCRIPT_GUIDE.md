@@ -10,6 +10,19 @@
 - `run_quality_study.py` 使用已编译的 Release 可执行文件，需要 NumPy，输出逐指标数值对照、直方图、父子及同拓扑配对统计和新增低质单元坐标。
 - `run_quality_response.py` 使用同一查看器构建回放同步与异步操作，按步骤核对结果并汇总最长帧和结果等待时间。
 
+### 质量变化着色回归
+
+使用 Release 构建，以下最后一条命令中的 `child.mesh` 换成与输入配套的一次细分结果，可使用 `run_quality_response.py` 细分回放目录内的文件。查看器只检查单元数量关系，需确保父子编号对应。
+
+~~~powershell
+cmake --build build --config Release --target meshblock_viewer quality_queue_test --parallel 6
+ctest --test-dir build -C Release --output-on-failure
+build\Release\meshblock_viewer.exe input\cow.mesh --clip-compute-smoke
+build\Release\meshblock_viewer.exe input\cow.mesh --quality-benchmark-subdivision child.mesh --quality-change-smoke
+~~~
+
+队列测试覆盖差值方向、阈值相等、非有限值、父区域映射与撤销。剖切测试读取 GPU 顶点颜色并与普通表面配色比较。最后一条命令依次切换父区域变化、仅新增低质和当前质量。输出 `NEW_LOW,新增低质子单元数,去重父区域数`，使用归一化 Jacobian 阈值 0.5。可追加 `--quality-sync`。该回放仅作功能检查。
+
 ### 质量分析同步与异步对照
 
 默认异步。使用同一 Release 构建，基线仅增加 `--quality-sync`。手动查看时可加 `--quality-trace`，每次提交成功后向控制台输出一行 QUALITY 记录。

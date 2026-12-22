@@ -811,6 +811,7 @@ void configureViewerFont() {
         builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
         builder.AddText("轴阈…→逐层剥离正在计算精确应用最大外壳不透明度重试");
         builder.AddText("奇异高亮类型内部边界其他价数节点已选项全反清空失败（），");
+        builder.AddText("着色当前值质量变化父区域最差子单元改善劣化紫非有限仅新增低质阈筛选按");
         builder.BuildRanges(&glyphs);
     }
     for (const auto& path : fontPaths) {
@@ -998,12 +999,18 @@ ImU32 legendColor(float value) {
     return ImGui::ColorConvertFloat4ToU32(ImVec4(color.r, color.g, color.b, 1.0f));
 }
 
-void drawQualityLegend(QualityMetric metric, int width, int height) {
+void drawQualityLegend(QualityMetric metric, int width, int height, double changeScale) {
     if (metric == QualityMetric::None) {
         return;
     }
 
-    const float x = static_cast<float>(width) - 116.0f;
+    const bool changes = changeScale > 0;
+    const auto palette = [changes](float value) {
+        if (!changes) return legendColor(value);
+        const auto c = changeColor(value * 2 - 1);
+        return ImGui::ColorConvertFloat4ToU32(ImVec4(c.r, c.g, c.b, 1));
+    };
+    const float x = static_cast<float>(width) - (changes ? 174.0f : 116.0f);
     const float y = 24.0f;
     const float barWidth = 16.0f;
     const float bottomReserve = 150.0f;
@@ -1011,7 +1018,7 @@ void drawQualityLegend(QualityMetric metric, int width, int height) {
 
     ImDrawList* drawList = ImGui::GetForegroundDrawList();
     drawList->AddRectFilled(ImVec2(x - 10.0f, y - 10.0f),
-                            ImVec2(x + 92.0f, y + barHeight + 26.0f),
+                            ImVec2(x + (changes ? 158.0f : 92.0f), y + barHeight + (changes ? 43.0f : 26.0f)),
                             IM_COL32(18, 22, 26, 190),
                             4.0f);
 
@@ -1023,7 +1030,7 @@ void drawQualityLegend(QualityMetric metric, int width, int height) {
         drawList->AddRectFilled(
             ImVec2(x, y + t0 * barHeight),
             ImVec2(x + barWidth, y + t1 * barHeight + 1.0f),
-            legendColor(value));
+            palette(value));
     }
     drawList->AddRect(ImVec2(x, y), ImVec2(x + barWidth, y + barHeight), IM_COL32(245, 245, 245, 180));
     for (int tick = 0; tick <= 10; ++tick) {
@@ -1040,7 +1047,9 @@ void drawQualityLegend(QualityMetric metric, int width, int height) {
             labelValue = 5.0f - score * 4.0f;
         }
         char label[16];
-        if (metric == QualityMetric::AspectRatio && tick == 0) {
+        if (changes) {
+            std::snprintf(label, sizeof(label), "%.3g", (tick - 5) * changeScale / 5);
+        } else if (metric == QualityMetric::AspectRatio && tick == 0) {
             std::snprintf(label, sizeof(label), "5+");
         } else {
             std::snprintf(label, sizeof(label), "%.1f", labelValue);
@@ -1049,7 +1058,9 @@ void drawQualityLegend(QualityMetric metric, int width, int height) {
                           IM_COL32(235, 235, 235, 255),
                           label);
     }
-    if (metric == QualityMetric::ScaledJacobian) {
+    if (changes) {
+        drawList->AddText(ImVec2(x, y + barHeight + 10), IM_COL32(222, 152, 255, 255), "紫：非有限");
+    } else if (metric == QualityMetric::ScaledJacobian) {
         drawList->AddRectFilled(ImVec2(x, y + barHeight + 8.0f),
                                 ImVec2(x + barWidth, y + barHeight + 20.0f),
                                 legendColor(-1.0f));
@@ -1220,6 +1231,7 @@ int main(int argc, char** argv) {
     const bool benchmarkSubdivision = hasArgument("--quality-benchmark-subdivision");
     const bool benchmark = benchmarkSubdivision || hasArgument("--quality-benchmark");
     const bool benchmarkFilters = benchmark && hasArgument("--quality-filters");
+    const bool checkChanges = benchmarkSubdivision && hasArgument("--quality-change-smoke");
     int guiClusterBlocks = 32;
     auto viewerClusteringParams = [&]() {
         meshblock::ClusteringParams params;
@@ -1370,6 +1382,15 @@ int main(int argc, char** argv) {
         std::string histogramError;
         std::vector<uint32_t> qualityThresholdMask;
         ClipInputVersions appliedVersions;
+        QualityView appliedView = QualityView::Current;
+        std::vector<float> changeValues;
+        double changeScale = 0;
+        auto resetChanges = [&] {
+            appliedView = QualityView::Current;
+            std::vector<float>().swap(changeValues);
+            changeScale = 0;
+            appliedVersions = {};
+        };
         bool showQualityHistogram = false;
         QualityMetric histogramMetric = QualityMetric::None;
         std::optional<float> histogramThreshold;
@@ -1406,6 +1427,7 @@ int main(int argc, char** argv) {
             queue.cancelAll();
             histogramError.clear();
             qualityThresholdMask.clear();
+            resetChanges();
             state.qualityThresholdEnabled = false;
             histogramMetric = QualityMetric::None;
         };
@@ -1422,6 +1444,7 @@ int main(int argc, char** argv) {
             if (!state.qualityEnabled || state.activeQualityMetric == QualityMetric::None) {
                 return nullptr;
             }
+            if (appliedView != QualityView::Current) return &changeValues;
             const auto& result = cache[qualityIndex(state.activeQualityMetric)];
             return result ? &result->values : nullptr;
         };
@@ -1441,7 +1464,7 @@ int main(int argc, char** argv) {
                     renderSource = buildRenderSource(
                         document.mesh().positions(), document.mesh().cells(), RenderSourceMode::SurfaceOnly);
                 }
-                rebuildSurfaceMesh(renderSource, render, values);
+                rebuildSurfaceMesh(renderSource, render, values, versions.changes);
                 if (trace) trace->mark(QualityGlTrace::UploadBegin);
                 updateGpuMesh(gpu, render);
                 if (trace) trace->mark(QualityGlTrace::UploadEnd);
@@ -1483,6 +1506,20 @@ int main(int argc, char** argv) {
                 float sample = 0;
                 glGetNamedBufferSubData(gpuClipper.qualitySsbo, 0, sizeof(sample), &sample);
                 if (sample != scalars.front()) throw std::runtime_error("Stale GPU quality values");
+                filter.front() = 1;
+                for (float value : {-1.f, 0.f, 0.25f, std::numeric_limits<float>::quiet_NaN()}) {
+                    std::fill(scalars.begin(), scalars.end(), value);
+                    rebuildSurfaceMesh(renderSource, render, &scalars, true);
+                    const auto expected = render.vertices.front().color;
+                    updateGpuMeshWithClipCompute(gpuClipper, gpu, render, ClipPlane{}, &scalars, &filter,
+                                                 0, {0, 0, true});
+                    RenderVertex vertex;
+                    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+                    glGetNamedBufferSubData(gpu.vbo, 0, sizeof(vertex), &vertex);
+                    if (render.visibleCells != 1 || !(glm::length(vertex.color - expected) < 1e-5f))
+                        throw std::runtime_error("CPU/GPU quality change color mismatch");
+                }
+                std::cout << "  change palette: PASS\n";
             }
             std::cout << "  quality filter: PASS\n";
 
@@ -1521,6 +1558,18 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("GPU peeling with clipping and quality filtering failed");
             }
             std::cout << "  peel filter: PASS\n";
+            std::fill(filter.begin(), filter.end(), 1u);
+            std::vector<float> changes(filter.size(), -0.25f);
+            updateGpuMeshWithClipCompute(gpuClipper, gpu, render, smokeClip, &changes, &filter,
+                                         std::min(1, deepest), {0, 0, true});
+            if (render.boundaryFaces > 0) {
+                RenderVertex vertex;
+                glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+                glGetNamedBufferSubData(gpu.vbo, 0, sizeof(vertex), &vertex);
+                if (!(glm::length(vertex.color - changeColor(-0.25f)) < 1e-5f))
+                    throw std::runtime_error("Change palette lost on clipped peeled surface");
+                std::cout << "  clipped peel change color: PASS\n";
+            }
 
             destroyGpuClipper(gpuClipper);
             destroyGpuMesh(gpu);
@@ -1544,8 +1593,10 @@ int main(int argc, char** argv) {
         int step = 0, settle = 12;
         const int baseSteps = benchmarkSubdivision ? 6 : 4;
         constexpr std::array filterThresholds{0.5f, 0.35f, 0.65f};
+        const int changeStart = baseSteps + (benchmarkFilters ? static_cast<int>(filterThresholds.size()) : 0);
         bool benchmarkFailed = false;
-        auto requestColor = [&](QualityMetric metric, std::optional<float> threshold = {}) {
+        auto requestColor = [&](QualityMetric metric, std::optional<float> threshold = {},
+                                QualityView view = QualityView::Current) {
             PrepareSource prepare = nullptr;
             if (threshold && !gpuClipperAvailable) {
                 try {
@@ -1570,7 +1621,7 @@ int main(int argc, char** argv) {
                     return result;
                 };
             }
-            queue.request(Color, metric, threshold, prepare);
+            queue.request(Color, metric, threshold, prepare, view);
         };
         auto processQuality = [&]() -> std::optional<QualityWork> {
             // Singular graph extraction borrows renderSource until its future is consumed.
@@ -1596,11 +1647,17 @@ int main(int argc, char** argv) {
                     }
                     const auto clip = state.enableClip ? makeActiveClipPlane(state, renderSource.bounds) : ClipPlane{};
                     ClipInputVersions versions = appliedVersions;
-                    if (state.activeQualityMetric != req.metric) versions.scalars = req.id;
+                    versions.changes = req.view != QualityView::Current;
+                    if (state.activeQualityMetric != req.metric || appliedView != req.view || versions.changes)
+                        versions.scalars = req.id;
                     versions.mask = req.threshold ? req.id : 0;
-                    updateVisibleMesh(clip, &work->data->values, req.threshold ? &work->mask : nullptr,
+                    const auto& colors = versions.changes ? work->changes : work->data->values;
+                    updateVisibleMesh(clip, &colors, req.threshold ? &work->mask : nullptr,
                                       versions, glTrace);
                     appliedVersions = versions;
+                    appliedView = req.view;
+                    changeValues = std::move(work->changes);
+                    changeScale = work->changeScale;
                     lastClipKey = makeClipCacheKey(clip);
                     lastClipKey.peelLayers = state.activePeelLayers();
                     state.surfaceColor = glm::vec3(1.0f);
@@ -1655,6 +1712,13 @@ int main(int argc, char** argv) {
                 default:
                     showQualityHistogram = false;
                     showOperationQuality = index < baseSteps;
+                    if (checkChanges && index >= changeStart) {
+                        const auto sj = QualityMetric::ScaledJacobian;
+                        if (index == changeStart) requestColor(sj, {}, QualityView::Change);
+                        else if (index == changeStart + 1) requestColor(sj, 0.5f, QualityView::NewLow);
+                        else requestColor(sj);
+                        break;
+                    }
                     if (showOperationQuality)
                         queue.request(Compare, comparisonMetric, comparisonThreshold);
                     else
@@ -2204,6 +2268,7 @@ int main(int argc, char** argv) {
                             state.activeQualityMetric = QualityMetric::None;
                             state.qualityThresholdEnabled = false;
                             qualityThresholdMask.clear();
+                            resetChanges();
                             if (!state.enableClip && state.activePeelLayers() == 0) {
                                 rebuildSurfaceMesh(renderSource, render);
                                 updateGpuMesh(gpu, render);
@@ -2216,6 +2281,7 @@ int main(int argc, char** argv) {
                         state.activeQualityMetric = QualityMetric::None;
                         state.qualityThresholdEnabled = false;
                         qualityThresholdMask.clear();
+                        resetChanges();
                         reportViewerError(state.operationStatus, "质量显示更新失败", e);
                     }
                 }
@@ -2231,40 +2297,63 @@ int main(int argc, char** argv) {
                             const float threshold = metric == state.activeQualityMetric
                                 ? state.qualityThreshold : defaultQualityThreshold(metric);
                             requestColor(metric, state.qualityThresholdEnabled
-                                ? std::optional<float>{threshold} : std::nullopt);
+                                ? std::optional<float>{threshold} : std::nullopt, appliedView);
                         }
                         ImGui::EndCombo();
                     }
-                    if (state.activeQualityMetric != QualityMetric::None && activeQualityRawValues() != nullptr) {
-                        if (ImGui::Button("质量直方图")) {
-                            showQualityHistogram = true;
-                            histogramError.clear();
-                        }
-                        // Keep the applied metric and mask together until the latest request succeeds.
-                        const auto& pending = queue.pending(Color);
-                        const bool switching = pending && pending->metric != state.activeQualityMetric;
-                        if (switching) ImGui::BeginDisabled();
-                        bool enabled = pending ? pending->threshold.has_value() : state.qualityThresholdEnabled;
-                        float threshold = pending && pending->threshold ? *pending->threshold : state.qualityThreshold;
-                        bool changed = ImGui::Checkbox("质量阈值", &enabled);
-                        if (enabled) {
-                            ImGui::SameLine();
-                            ImGui::SetNextItemWidth(120.0f);
-                            changed |= ImGui::InputFloat("##QualityThresholdValue", &threshold, 0.01f, 0.1f, "%.4f");
-                        }
-                        if (changed) {
-                            if (enabled && !std::isfinite(threshold))
-                                state.operationStatus = "请输入有限的质量阈值";
-                            else
-                                requestColor(state.activeQualityMetric,
-                                             enabled ? std::optional<float>{threshold} : std::nullopt);
-                        }
-                        if (switching) ImGui::EndDisabled();
-                    }
                 }
-                if (document.previousState() && document.undoLabel() == subdivisionUndoLabel &&
-                    ImGui::Button("细分质量对比")) {
-                    showOperationQuality = true;
+                const bool showQualityControls = activeQualityRawValues() != nullptr;
+                if (document.previousState() && document.undoLabel() == subdivisionUndoLabel) {
+                    if (ImGui::Button("细分质量对比")) showOperationQuality = true;
+                    if (showQualityControls) ImGui::SameLine();
+                }
+                if (showQualityControls) {
+                    // Keep the applied metric and mask together until the latest request succeeds.
+                    const auto& pending = queue.pending(Color);
+                    const bool switching = pending && (pending->metric != state.activeQualityMetric ||
+                                                      pending->view != appliedView);
+                    if (switching) ImGui::BeginDisabled();
+                    bool enabled = pending ? pending->threshold.has_value() : state.qualityThresholdEnabled;
+                    float threshold = pending && pending->threshold ? *pending->threshold : state.qualityThreshold;
+                    const bool subdiv = document.undoLabel() == subdivisionUndoLabel;
+                    if (document.previousState() && (subdiv || document.undoLabel() == laplacianUndoLabel ||
+                                                     document.undoLabel() == caeUndoLabel)) {
+                        const char* modes[] = {"当前质量", subdiv ? "父区域质量变化" : "质量变化", "仅新增低质"};
+                        int mode = static_cast<int>(appliedView);
+                        ImGui::SetNextItemWidth(250.0f);
+                        if (ImGui::Combo("着色", &mode, modes, 3)) {
+                            const auto view = static_cast<QualityView>(mode);
+                            const bool filter = view == QualityView::NewLow ||
+                                                (enabled && appliedView != QualityView::NewLow);
+                            requestColor(state.activeQualityMetric, filter ? std::optional<float>{threshold}
+                                                                          : std::nullopt, view);
+                        }
+                    }
+                    if (switching) ImGui::EndDisabled();
+                    if (ImGui::Button("质量直方图")) {
+                        showQualityHistogram = true;
+                        histogramError.clear();
+                    }
+                    ImGui::SameLine();
+                    if (switching) ImGui::BeginDisabled();
+                    bool changed = false;
+                    if (appliedView == QualityView::NewLow)
+                        ImGui::TextUnformatted("新增低质阈值");
+                    else
+                        changed = ImGui::Checkbox("质量阈值", &enabled);
+                    if (enabled) {
+                        ImGui::SameLine();
+                        ImGui::SetNextItemWidth(120.0f);
+                        changed |= ImGui::InputFloat("##QualityThresholdValue", &threshold, 0.01f, 0.1f, "%.4f");
+                    }
+                    if (changed) {
+                        if (enabled && !std::isfinite(threshold))
+                            state.operationStatus = "请输入有限的质量阈值";
+                        else
+                            requestColor(state.activeQualityMetric,
+                                         enabled ? std::optional<float>{threshold} : std::nullopt, appliedView);
+                    }
+                    if (switching) ImGui::EndDisabled();
                 }
                 if (document.previousState() &&
                     (document.undoLabel() == laplacianUndoLabel || document.undoLabel() == caeUndoLabel) &&
@@ -2277,6 +2366,8 @@ int main(int argc, char** argv) {
                 if (queue.pending(Color))
                     ImGui::Text("正在计算%s…", qualityMetricName(queue.pending(Color)->metric));
                 if (state.qualityEnabled && state.activeQualityMetric != QualityMetric::None) {
+                    if (appliedView == QualityView::NewLow)
+                        ImGui::Text("当前显示新增低质单元 %u", render.visibleCells);
                     const auto metric = state.activeQualityMetric;
                     const auto& result = cache[qualityIndex(metric)];
                     if (result && metric == QualityMetric::ScaledJacobian) {
@@ -2397,6 +2488,7 @@ int main(int argc, char** argv) {
                     resetCameraToBounds(state, renderSource.bounds);
                     resetDisplaySettings(state);
                     qualityThresholdMask.clear();
+                    resetChanges();
                     if (std::any_of(cache.begin(), cache.end(), [](const auto& value) { return bool(value); }) &&
                         !renderSource.positions.empty()) {
                         rebuildSurfaceMesh(renderSource, render);
@@ -2513,6 +2605,17 @@ int main(int argc, char** argv) {
                                 comparisonError = "请输入有限的质量阈值";
                             else
                                 queue.request(Compare, comparisonMetric, comparisonThreshold);
+                        }
+                        if (std::isfinite(comparisonThreshold)) {
+                            if (ImGui::Button(isSubdivision ? "父区域质量变化着色" : "质量变化着色")) {
+                                state.qualityEnabled = true;
+                                requestColor(comparisonMetric, {}, QualityView::Change);
+                            }
+                            ImGui::SameLine();
+                            if (ImGui::Button("仅新增低质")) {
+                                state.qualityEnabled = true;
+                                requestColor(comparisonMetric, comparisonThreshold, QualityView::NewLow);
+                            }
                         }
                         if (queue.pending(Compare)) ImGui::TextUnformatted("正在计算质量对比…");
                         if (!comparisonError.empty()) {
@@ -2673,7 +2776,7 @@ int main(int argc, char** argv) {
             drawMeshScene(glm::vec3(0.12f, 0.14f, 0.16f));
             if (glTrace) glTrace->mark(QualityGlTrace::DrawEnd);
 
-            drawQualityLegend(state.qualityEnabled ? state.activeQualityMetric : QualityMetric::None, width, height);
+            drawQualityLegend(state.qualityEnabled ? state.activeQualityMetric : QualityMetric::None, width, height, changeScale);
             drawAxisOverlay(view, state.modelRotation, width, height);
 
             ImGui::Render();
@@ -2707,7 +2810,18 @@ int main(int argc, char** argv) {
                 }
                 if (benchmark) {
                     settle = 6;
-                    if (step == baseSteps + (benchmarkFilters ? filterThresholds.size() : 0))
+                    if (checkChanges && step > changeStart) {
+                        if (appliedView != req.view || (appliedView == QualityView::Current
+                                ? !changeValues.empty() || state.qualityThresholdEnabled
+                                : changeValues.size() != document.mesh().cells().size()))
+                            throw std::runtime_error("Change view state mismatch");
+                        if (appliedView == QualityView::NewLow) {
+                            const auto count = std::count(qualityThresholdMask.begin(), qualityThresholdMask.end(), 1u);
+                            if (render.visibleCells != count) throw std::runtime_error("New low count mismatch");
+                            std::cout << "NEW_LOW," << count << ',' << work.subdivisionResult->newlyLowQualityRegions << '\n';
+                        }
+                    }
+                    if (step == changeStart + (checkChanges ? 3 : 0))
                         glfwSetWindowShouldClose(window, true);
                 }
             }

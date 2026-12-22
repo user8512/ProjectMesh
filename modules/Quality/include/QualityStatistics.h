@@ -49,7 +49,8 @@ struct SameTopologyQualityComparison {
 SameTopologyQualityComparison compareSameTopologyQuality(QualityMetric metric,
                                                          const std::vector<float>& before,
                                                          const std::vector<float>& after,
-                                                         float threshold);
+                                                         float threshold,
+                                                         std::vector<float>* normalizedChanges = nullptr);
 
 struct SubdivisionQualityComparison {
     QualityHistogram parents;
@@ -66,6 +67,7 @@ struct SubdivisionQualityComparison {
 SubdivisionQualityComparison compareSubdivisionQuality(QualityMetric metric,
                                                         const std::vector<float>& parents,
                                                         const std::vector<float>& children,
-                                                        float threshold);
+                                                        float threshold,
+                                                        std::vector<float>* normalizedChanges = nullptr);
 
 } // namespace meshblock::quality
